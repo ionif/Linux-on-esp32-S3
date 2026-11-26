@@ -20,6 +20,26 @@ static bool registered;
 #define EPD_RX_MAX 64
 static struct sk_buff_head epd_rxq;
 static DECLARE_WAIT_QUEUE_HEAD(epd_rx_wait);
+// Writes are zero-copy: core 0 reads each packet from Linux memory and acks it later. Bound the
+// packets in flight so a fast writer (pixel mode) cannot use up memory, and allocate them with
+// GFP_KERNEL (process context) instead of esp_alloc_skb's atomic netdev allocation.
+#define EPD_TX_MAX 16
+static atomic_t epd_inflight=ATOMIC_INIT(0);
+static DECLARE_WAIT_QUEUE_HEAD(epd_tx_wait);
+static void epd_tx_done(struct sk_buff *skb)
+{
+    atomic_dec(&epd_inflight);wake_up(&epd_tx_wait);
+}
+static struct sk_buff *epd_alloc_skb(size_t len)
+{
+    struct sk_buff *skb=alloc_skb(len+INTERFACE_HEADER_PADDING,GFP_KERNEL);
+    u8 off;
+    if(!skb)return NULL;
+    off=((unsigned long)skb->data)&(SKB_DATA_ADDR_ALIGNMENT-1);
+    if(off)skb_reserve(skb,INTERFACE_HEADER_PADDING-off);
+    skb->destructor=epd_tx_done;atomic_inc(&epd_inflight);
+    return skb;
+}
 // Called from the esp32-ng RX path with the payload header already pulled and the skb trimmed to
 // the payload length: bytes from the on-screen keyboard on core 0.
 void esp_epd_rx(struct sk_buff *skb)
@@ -63,10 +83,14 @@ static ssize_t epd_write(struct file *file,const char __user *data,size_t count,
     count=min_t(size_t,count,512);
     if(mutex_lock_interruptible(&epd_lock))return -ERESTARTSYS;
     if(!epd_adapter || !epd_adapter->if_ops || !epd_adapter->if_ops->write){ret=-ENODEV;goto done;}
+    // Wait for room; if core 0 stops acking for 2 s, send anyway rather than hang the writer.
+    if(wait_event_interruptible_timeout(epd_tx_wait,atomic_read(&epd_inflight)<EPD_TX_MAX,2*HZ)<0){
+        ret=-ERESTARTSYS;goto done;
+    }
     pad=sizeof(*hdr);
     pad+=SKB_DATA_ADDR_ALIGNMENT-((count+pad)%SKB_DATA_ADDR_ALIGNMENT);
     size=pad+count;
-    skb=esp_alloc_skb(size);
+    skb=epd_alloc_skb(size);
     if(!skb){ret=-ENOMEM;goto done;}
     memset(skb_put(skb,size),0,size);
     hdr=(void*)skb->data;
