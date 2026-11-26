@@ -1,3 +1,17 @@
 #!/bin/sh
 # USB console auto-login (getty -n -l). Physical access only; telnet/ssh still need a password.
+#
+# Wait for boot to settle before starting the login shell. On the PaperS3 the background network
+# start-up (ifup -a: DHCP, wpa_supplicant) runs ~10-15 s into boot; starting bash at the same time
+# (each fork copies ~1.3 MB on this NOMMU kernel) ran out of contiguous memory and the OOM killer
+# took ifconfig/login. Wait until uptime >= 20 s and ifup has finished, at most until 45 s.
+while :; do
+	read up _ < /proc/uptime
+	up=${up%%.*}
+	[ "$up" -ge 45 ] && break
+	if [ "$up" -ge 20 ] && ! pidof ifup >/dev/null 2>&1; then
+		break
+	fi
+	sleep 1
+done
 exec /bin/login -f root

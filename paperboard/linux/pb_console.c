@@ -43,7 +43,9 @@ struct chunk { unsigned len; uint8_t bytes[128]; };
 static volatile int req_clk, req_clk_msg, req_rot=-1, req_win=-1, req_swap=-1;
 static volatile bool req_mem, req_clear, eng_wanted=true;
 static int cur_clk=5, fail_clk, last_err;
-static unsigned last_rows, err_count;
+static unsigned last_rows, err_count, dropped_chunks;
+static int64_t e_ready_at;   // when Linux had mapped PSRAM (engine starts E_START_DELAY_US later)
+#define E_START_DELAY_US 25000000   // let Linux's boot (Wi-Fi, login) settle before the handover
 static int64_t last_update_us;
 
 // ---- Fast e-ink engine ------------------------------------------------------------------------
@@ -327,8 +329,8 @@ static void pb_mem_line(char* out,size_t n) {
              (unsigned)heap_caps_get_largest_free_block(in),(unsigned)heap_caps_get_free_size(MALLOC_CAP_DMA),
              (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_DMA));
     if(len<0||(size_t)len>=n)return;
-    if(e_on)snprintf(out+len,n-len,"[eng] clk=%dMHz frames=%u last %u rows %u us rot=%d win=%d swap=%d\r\n",
-                     e_clk,e_frames,e_rows_last,(unsigned)e_frame_us,e_rot,e_col0,e_swap);
+    if(e_on)snprintf(out+len,n-len,"[eng] clk=%dMHz frames=%u last %u rows %u us rot=%d win=%d swap=%d dropped=%u\r\n",
+                     e_clk,e_frames,e_rows_last,(unsigned)e_frame_us,e_rot,e_col0,e_swap,dropped_chunks);
     else snprintf(out+len,n-len,"[epd] clk=%dMHz last update %u rows in %u ms, draw errors=%u\r\n",
                   cur_clk,last_rows,(unsigned)(last_update_us/1000),err_count);
 }
@@ -359,7 +361,8 @@ static void console_task(void* arg) {
         if(xQueueReceive(queue,&c,pdMS_TO_TICKS(20))==pdTRUE) {
             pb_feed(&current,c.bytes,c.len);pending=true;
         }
-        if(!e_on && !e_tried && eng_wanted && e_psram_ready()) {
+        if(!e_ready_at && e_psram_ready())e_ready_at=esp_timer_get_time();
+        if(!e_on && !e_tried && eng_wanted && e_ready_at && esp_timer_get_time()-e_ready_at>=E_START_DELAY_US) {
             e_tried=true;
             if(e_start(msg,sizeof(msg)))failed=false;
             pb_feed(&current,(const uint8_t*)msg,strlen(msg));pending=true;
@@ -422,7 +425,9 @@ void pb_console_write(const uint8_t* data,size_t len) {
     while(len) {
         struct chunk c={.len=len>128?128:len};
         memcpy(c.bytes,data,c.len);
-        xQueueSend(queue,&c,portMAX_DELAY);
+        // Never block the IPC receive task for long: a stalled core-0 console backs up Linux's
+        // packets into kernel memory. Drop (and count) text instead.
+        if(xQueueSend(queue,&c,pdMS_TO_TICKS(10))!=pdTRUE)++dropped_chunks;
         data+=c.len;len-=c.len;
     }
 }
@@ -516,7 +521,7 @@ void pb_console_init(void) {
         pb_feed(&current,(const uint8_t*)mem,strlen(mem));
         eng_wanted=false;e_crumb_magic=0;
     }
-    queue=xQueueCreate(8,sizeof(struct chunk));configASSERT(queue);
+    queue=xQueueCreate(32,sizeof(struct chunk));configASSERT(queue);
     configASSERT(xTaskCreatePinnedToCore(console_task,"paperboard",6144,NULL,2,NULL,0)==pdPASS);
     touch_test_init();
 }
