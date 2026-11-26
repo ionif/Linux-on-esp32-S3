@@ -7,6 +7,14 @@ int main(void) {
     PbTerminal a,b; uint8_t line[PB_WIDTH+2]; bool dirty[PB_HEIGHT];
     pb_init(&a);send(&a,"abc\rZ");assert(a.cells[0][0].ch=='Z'&&a.cells[0][1].ch=='b');
     send(&a,"\033[27;68HQ!");assert(a.cells[25][67].ch=='Q'&&a.cells[26][0].ch=='!');
+    {   // 80-column mode: wrap at 80, erase uses the new stride, switching back blanks and clamps
+        PbTerminal w;pb_init(&w);assert(w.cols==PB_COLS);
+        pb_set_cols(&w,80);send(&w,"\033[27;80HQ!");assert(w.cells[25][79].ch=='Q'&&w.cells[26][0].ch=='!');
+        send(&w,"\033[1;75Hxyz\033[1;76H\033[K");assert(w.cells[0][74].ch=='x'&&w.cells[0][75].ch==' ');
+        send(&w,"\033[2;79H");pb_set_cols(&w,PB_COLS);assert(w.cols==PB_COLS&&w.x==PB_COLS-1);
+        assert(w.cells[0][74].ch==' '&&w.cells[25][79].ch==' ');
+        pb_set_cols(&w,1000);assert(w.cols==PB_MAX_COLS);
+    }
     send(&a,"\033[2J\033[H\033[7mA\033[0mB");
     assert(a.cells[0][0].inverse&& !a.cells[0][1].inverse);
     send(&a,"\033[1;2H\033[K");assert(a.cells[0][1].ch==' '&&a.cells[0][0].ch=='A');
