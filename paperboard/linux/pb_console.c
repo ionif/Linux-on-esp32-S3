@@ -2,7 +2,7 @@
 //
 // Two renderers:
 //  * boot/fallback: epdiy procedural DU updates, landscape (the original Paperboard path);
-//  * engine (default once Linux has mapped PSRAM): PaperBoy-style continuous scan with per-pixel
+//  * engine (default, takes over at boot before Linux starts): PaperBoy-style continuous scan with
 //    push state, portrait 60x27 console in a 480x432 window. See "Fast e-ink engine" below.
 #include <string.h>
 #include <stdio.h>
@@ -23,9 +23,6 @@
 #include "driver/i2c.h"
 #define PB_FONT_STORAGE   // second copy of the 8x8 font stays in flash (terminal.c keeps one in DRAM)
 #include "font8x8_basic.h"
-#ifndef DR_REG_MMU_TABLE
-#define DR_REG_MMU_TABLE 0x600C5000
-#endif
 
 static PbTerminal current,shown;
 static bool dirty[PB_HEIGHT], batch[PB_HEIGHT];
@@ -44,8 +41,6 @@ static volatile int req_clk, req_clk_msg, req_rot=-1, req_win=-1, req_swap=-1;
 static volatile bool req_mem, req_clear, eng_wanted=true;
 static int cur_clk=5, fail_clk, last_err;
 static unsigned last_rows, err_count, dropped_chunks;
-static int64_t e_ready_at;   // when Linux had mapped PSRAM (engine starts E_START_DELAY_US later)
-#define E_START_DELAY_US 25000000   // let Linux's boot (Wi-Fi, login) settle before the handover
 static int64_t last_update_us;
 
 // ---- Fast e-ink engine ------------------------------------------------------------------------
@@ -64,7 +59,7 @@ static int64_t last_update_us;
 //   LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR
 //   OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 //   DEALINGS IN THE SOFTWARE.
-// Differences: state lives in bit planes (32 pixels per word op) in PSRAM reserved from Linux,
+// Differences: state lives in two bit planes (32 pixels per word op) in core-0 internal SRAM,
 // only rows with pending changes are computed, frames run only while something changes.
 #define E_PWR 45
 #define E_BST 46
@@ -79,8 +74,8 @@ static const int e_data_pins[8]={6,14,7,12,9,11,8,10};
 #define E_WCOLS 432                    // window: 432 panel columns (portrait height); col 0 = top edge with USB down
 #define E_SW 14                        // plane words per row (432 bits -> 54 bytes, padded to 56)
 #define E_PLANE (E_WROWS*E_SW)
-#define E_PSRAM_BASE 0x3dff2000u       // top 56 KiB of PSRAM, cut from Linux's memory node (DT patch 04)
-_Static_assert(2*E_PLANE*4<=0xE000,"engine planes exceed the reserved PSRAM");
+// Planes live in core-0 internal SRAM (2 x 26,880 B): with BLE off there is ~147 KB free, and
+// taking PSRAM from Linux broke its boot (Wi-Fi start-up peak ran out of contiguous memory).
 #define E_PUSH_FRAMES 4                // PaperBoy: push a changed pixel for 4 frames
 static uint32_t *eT,*eC;               // target image, image the panel holds (1 = black)
 static uint8_t *e_buf[2], *e_zero;
@@ -175,7 +170,7 @@ static esp_err_t e_bus_init(void) {
 }
 // One window row: push the pixels where the target differs from what the panel holds (PaperBoy's
 // rule at row granularity: a changed row gets E_PUSH_FRAMES frames, then the panel is assumed to
-// hold the target). Two bit planes instead of per-pixel counters keep the PSRAM cut from Linux small.
+// hold the target). Two bit planes instead of per-pixel counters keep the state at 54 KB.
 static void e_row(int r,uint8_t* out,bool last) {
     uint32_t *t=eT+r*E_SW,*c=eC+r*E_SW;
     for(int w=0;w<E_SW;++w) {
@@ -263,9 +258,6 @@ static void e_task_fn(void* arg) {
         if(++burst%8==0)vTaskDelay(1);   // let lower-priority core-0 tasks and IDLE run
     }
 }
-static bool e_psram_ready(void) {   // linux_boot's init_linux_mmap() maps PSRAM page 0x7f at entry 0x1ff
-    return ((volatile uint32_t*)DR_REG_MMU_TABLE)[0x1ff]==(0x8000|0x7f);
-}
 static void e_px(int r,int c,int on) {
     uint8_t* p=(uint8_t*)eT+r*E_SW*4+(c>>3);uint8_t m=(uint8_t)(1u<<(c&7));
     if(on)*p|=m;else *p&=(uint8_t)~m;
@@ -296,9 +288,10 @@ static void e_render(const PbTerminal* t) {
     e_shown_valid=true;
     if(changed && e_task)xTaskNotifyGive(e_task);
 }
-static bool e_start(char* msg,size_t n) {
-    // Clean full refresh with epdiy, then hand the bus to the engine.
-    e_crumb(1);epd_poweron();epd_clear();epd_poweroff();
+static bool e_start(char* msg,size_t n,bool clean) {
+    // Clean full refresh with epdiy (skipped right after boot, which just did one), then hand the
+    // bus to the engine.
+    e_crumb(1);if(clean){epd_poweron();epd_clear();epd_poweroff();}
     e_crumb(2);epd_deinit();
     e_crumb(3);esp_err_t err=e_bus_init();
     if(err!=ESP_OK) {
@@ -306,7 +299,16 @@ static bool e_start(char* msg,size_t n) {
         snprintf(msg,n,"engine: bus init failed (%s); staying on epdiy\r\n",esp_err_to_name(err));
         e_crumb_magic=0;return false;
     }
-    e_crumb(4);eT=(uint32_t*)E_PSRAM_BASE;eC=eT+E_PLANE;
+    e_crumb(4);
+    const uint32_t caps=MALLOC_CAP_INTERNAL|MALLOC_CAP_8BIT;   // after epd_deinit freed epdiy's buffers
+    if(!eT)eT=heap_caps_aligned_calloc(4,1,E_PLANE*4,caps);
+    if(!eC)eC=heap_caps_aligned_calloc(4,1,E_PLANE*4,caps);
+    if(!eT||!eC) {
+        epd_init(&m5_papers3,&ED047TC1,EPD_LUT_1K|EPD_FEED_QUEUE_32);epd_set_lcd_pixel_clock_MHz(cur_clk);
+        snprintf(msg,n,"engine: no internal SRAM for planes (%u free); staying on epdiy\r\n",
+                 (unsigned)heap_caps_get_free_size(caps));
+        e_crumb_magic=0;return false;
+    }
     memset(eT,0,E_PLANE*4);e_state_white();
     e_crumb(5);e_build_luts();cur_clk=e_clk;e_shown_valid=false;
     if(xTaskCreatePinnedToCore(e_task_fn,"epd-engine",4096,NULL,1,&e_task,0)!=pdPASS) {
@@ -356,10 +358,9 @@ static void console_task(void* arg) {
         if(xQueueReceive(queue,&c,pdMS_TO_TICKS(20))==pdTRUE) {
             pb_feed(&current,c.bytes,c.len);pending=true;
         }
-        if(!e_ready_at && e_psram_ready())e_ready_at=esp_timer_get_time();
-        if(!e_on && !e_tried && eng_wanted && e_ready_at && esp_timer_get_time()-e_ready_at>=E_START_DELAY_US) {
+        if(!e_on && !e_tried && eng_wanted) {   // retry after ESC]pbeng=1 BEL
             e_tried=true;
-            if(e_start(msg,sizeof(msg)))failed=false;
+            if(e_start(msg,sizeof(msg),true))failed=false;
             pb_feed(&current,(const uint8_t*)msg,strlen(msg));pending=true;
         }
         if(e_on) {
@@ -496,7 +497,7 @@ void pb_console_init(void) {
     // Must run on core 0 BEFORE linux_boot takes over core 1. No external-RAM malloc.
     configASSERT(xPortGetCoreID()==0);
     // PaperS3: no software VCOM (fixed in hardware). Boot renderer at 5 MHz (Paperboard default);
-    // the engine takes over once Linux has mapped PSRAM.
+    // the engine takes over right after this clean refresh, before Linux boots.
     epd_init(&m5_papers3,&ED047TC1,EPD_LUT_1K|EPD_FEED_QUEUE_32);
     epd_set_lcd_pixel_clock_MHz(5);
     // build/package-final.py checks for this marker (UART0 only; nothing is connected there).
@@ -508,7 +509,7 @@ void pb_console_init(void) {
     pb_feed(&current,(const uint8_t*)banner,strlen(banner));
     char mem[256];pb_mem_line(mem,sizeof(mem));pb_feed(&current,(const uint8_t*)mem,strlen(mem));
     if(e_crumb_magic==E_CRUMB_MAGIC) {
-        static const char* steps[]={"?","epd_clear","epd_deinit","i80 bus init","PSRAM planes","task start","engine started","frames"};
+        static const char* steps[]={"?","epd_clear","epd_deinit","i80 bus init","plane alloc","task start","engine started","frames"};
         uint32_t st=e_crumb_step<8?e_crumb_step:0;
         snprintf(mem,sizeof(mem),"engine: previous boot crashed at step %u (%s), reset reason %d.\r\n"
                  "engine: disabled this boot; write ESC]pbeng=1 BEL to /dev/epd to retry.\r\n",
@@ -517,6 +518,11 @@ void pb_console_init(void) {
         eng_wanted=false;e_crumb_magic=0;
     }
     queue=xQueueCreate(32,sizeof(struct chunk));configASSERT(queue);
+    if(eng_wanted) {   // hand over before Linux boots: the boot terminal is drawn by the engine
+        e_tried=true;
+        e_start(mem,sizeof(mem),false);
+        pb_feed(&current,(const uint8_t*)mem,strlen(mem));
+    }
     configASSERT(xTaskCreatePinnedToCore(console_task,"paperboard",6144,NULL,2,NULL,0)==pdPASS);
     touch_test_init();
 }

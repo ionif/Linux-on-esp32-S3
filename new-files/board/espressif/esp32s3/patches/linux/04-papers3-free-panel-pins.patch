@@ -1,16 +1,6 @@
 --- a/arch/xtensa/boot/dts/esp32s3-devkit-c1.dts	2026-11-26 03:10:57.539769215 +0000
 +++ b/arch/xtensa/boot/dts/esp32s3-devkit-c1.dts	2026-11-26 03:10:57.557461757 +0000
-@@ -8,7 +8,8 @@
- / {
- 	memory@0 {
- 		device_type = "memory";
--		reg = <0x3d800000 0x00800000>;
-+		/* PaperS3: top 56 KiB (0x3dff2000..0x3dffffff) belongs to the core-0 e-ink engine. */
-+		reg = <0x3d800000 0x007f2000>;
- 	};
- 
- 	i2c0 {
-@@ -15,6 +16,8 @@
+@@ -15,6 +15,8 @@
  		#address-cells = <1>;
  		#size-cells = <0>;
  		compatible = "i2c-gpio";
@@ -19,7 +9,7 @@
  
  		sda-gpios = <&gpio0 6 (GPIO_ACTIVE_HIGH | GPIO_OPEN_DRAIN)>;
  		scl-gpios = <&gpio0 7 (GPIO_ACTIVE_HIGH | GPIO_OPEN_DRAIN)>;
-@@ -92,7 +95,8 @@
+@@ -92,7 +94,8 @@
  &spi2 {
  	pinctrl-0 = <&spi2_pins>;
  	pinctrl-names = "default";
