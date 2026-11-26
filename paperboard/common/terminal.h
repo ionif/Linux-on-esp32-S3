@@ -2,10 +2,11 @@
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
-#define PB_COLS 75
-#define PB_ROWS 34
-#define PB_WIDTH 1200
-#define PB_HEIGHT 825
+// M5Stack PaperS3 / ED047TC1: 960x540, 16x24 px cells -> 60x22 (528 px used, 12 px blank)
+#define PB_COLS 60
+#define PB_ROWS 22
+#define PB_WIDTH 960
+#define PB_HEIGHT 540
 #ifdef __cplusplus
 extern "C" {
 #endif

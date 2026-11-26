@@ -5,7 +5,7 @@
  
  	chosen {
 -		bootargs = "earlycon=esp32s3uart,mmio32,0x60000000,115200n8,40000000 console=ttyS0,115200n8 debug rw root=mtd:rootfs no_hash_pointers ";
-+		bootargs = "earlycon=esp32s3uart,mmio32,0x60000000,115200n8,40000000 console=ttyS0,115200n8 rw root=mtd:rootfs no_hash_pointers ";
++		bootargs = "earlycon=esp32s3acm,mmio32,0x60038000 console=ttyACM1 rw root=mtd:rootfs no_hash_pointers ";
  	};
  
  	aliases {

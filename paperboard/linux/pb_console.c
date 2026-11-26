@@ -61,13 +61,15 @@ void pb_console_write(const uint8_t* data,size_t len) {
 void pb_console_init(void) {
     // Must run on core 0 BEFORE linux_boot takes over core 1. No external-RAM malloc.
     configASSERT(xPortGetCoreID()==0);
-    epd_init(&sverio_paperboard_v1,&ED097TC2,EPD_LUT_1K|EPD_FEED_QUEUE_32);
-    epd_set_vcom(1500);epd_set_lcd_pixel_clock_MHz(5);
+    // PaperS3: no software VCOM (fixed in hardware). 5 MHz pixel clock kept from the
+    // Paperboard V3 config for stability under Linux PSRAM load; PaperBoy runs 24 MHz.
+    epd_init(&m5_papers3,&ED047TC1,EPD_LUT_1K|EPD_FEED_QUEUE_32);
+    epd_set_lcd_pixel_clock_MHz(5);
     printf("paperboard v3: core=%d clock=5MHz feed_rows=64 batch_rows=48 prebuffered=1 internal_free=%u\n",
            xPortGetCoreID(), (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL));
     pb_init(&current);pb_init(&shown);shown.cursor_visible=false;
     epd_poweron();epd_clear();epd_poweroff();
-    const char* banner="Paperboard / ED097TC2\r\nLinux console: run epd-shell over serial.\r\n\r\n";
+    const char* banner="M5Stack PaperS3 / ED047TC1\r\nLinux console: run epd-shell over serial.\r\n\r\n";
     pb_feed(&current,(const uint8_t*)banner,strlen(banner));
     queue=xQueueCreate(8,sizeof(struct chunk));configASSERT(queue);
     configASSERT(xTaskCreatePinnedToCore(console_task,"paperboard",6144,NULL,2,NULL,0)==pdPASS);
