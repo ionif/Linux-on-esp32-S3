@@ -77,7 +77,8 @@ static const int e_data_pins[8]={6,14,7,12,9,11,8,10};
 #define E_WCOLS 432                    // window: 432 panel columns (portrait height)
 #define E_SW 14                        // plane words per row (432 bits -> 54 bytes, padded to 56)
 #define E_PLANE (E_WROWS*E_SW)
-#define E_PSRAM_BASE 0x3dfc0000u       // top 256 KiB of PSRAM, cut from Linux's memory node (DT patch 04)
+#define E_PSRAM_BASE 0x3dfde000u       // top 136 KiB of PSRAM, cut from Linux's memory node (DT patch 04)
+_Static_assert(5*E_PLANE*4<=0x22000,"engine planes exceed the reserved PSRAM");
 static uint32_t *eT,*eC,*eK0,*eK1,*eK2;   // target, driven color, 3-bit push counter
 static uint8_t *e_buf[2], *e_zero;
 static volatile bool e_dma_done=true;
@@ -87,7 +88,7 @@ static volatile uint8_t e_dirty[E_WROWS];
 static uint8_t e_need[E_WROWS];
 static uint16_t e_lutb[256], e_lutw[256];
 static bool e_on, e_tried, e_powered;
-static int e_col0=432, e_rot=0, e_swap=0, e_clk=12, e_dc=-2;
+static int e_col0=432, e_rot=1, e_swap=0, e_clk=12, e_dc=-2;   // rot=1: un-mirrors text on the PaperS3 (user, first boot)
 static TaskHandle_t e_task;
 static unsigned e_frames, e_rows_last;
 static int64_t e_frame_us;
