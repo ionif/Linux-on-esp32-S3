@@ -15,17 +15,53 @@ static PbTerminal current,shown;
 static bool dirty[PB_HEIGHT], batch[PB_HEIGHT];
 static QueueHandle_t queue;
 struct chunk { unsigned len; uint8_t bytes[128]; };
+// De-risk controls, written by Linux straight to /dev/epd (never reach the terminal):
+//   ESC ] pbclk=N BEL   set the LCD pixel clock to N MHz between updates (1..40)
+//   ESC ] pbmem BEL     print internal SRAM and last-update stats on the panel
+static volatile int req_clk;
+static volatile bool req_mem;
+static int cur_clk=5, fail_clk, last_err;
+static unsigned last_rows, err_count;
+static int64_t last_update_us;
+static void pb_mem_line(char* out,size_t n) {
+    const uint32_t in=MALLOC_CAP_INTERNAL|MALLOC_CAP_8BIT;
+    snprintf(out,n,"[mem] internal free=%u min=%u largest=%u dma free=%u largest=%u\r\n"
+             "[epd] clk=%dMHz last update %u rows in %u ms, draw errors=%u\r\n",
+             (unsigned)heap_caps_get_free_size(in),(unsigned)heap_caps_get_minimum_free_size(in),
+             (unsigned)heap_caps_get_largest_free_block(in),(unsigned)heap_caps_get_free_size(MALLOC_CAP_DMA),
+             (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_DMA),cur_clk,last_rows,
+             (unsigned)(last_update_us/1000),err_count);
+}
+static bool pb_control(const uint8_t* d,size_t n) {
+    if(n<5 || d[0]!=0x1b || d[1]!=']' || d[2]!='p' || d[3]!='b' || d[n-1]!=0x07)return false;
+    if(n>9 && !memcmp(d+4,"clk=",4)) {int v=0;for(size_t i=8;i<n-1&&d[i]>='0'&&d[i]<='9';++i)v=v*10+d[i]-'0';req_clk=v;}
+    else if(n==8 && !memcmp(d+4,"mem",3)) req_mem=true;
+    return true;
+}
 static void console_task(void* arg) {
     (void)arg;
     TickType_t last=xTaskGetTickCount();
     bool pending=true,failed=false;
     unsigned updates=0;
+    char msg[224];
     for(;;) {
         struct chunk c;
         if(xQueueReceive(queue,&c,pdMS_TO_TICKS(20))==pdTRUE) {
             pb_feed(&current,c.bytes,c.len);pending=true;
         }
+        if(req_clk) {
+            int v=req_clk;req_clk=0;
+            if(v>=1 && v<=40) {
+                epd_set_lcd_pixel_clock_MHz(v);
+                if(failed)snprintf(msg,sizeof(msg),"[epd] draw failed at %dMHz (0x%x); now %dMHz\r\n",fail_clk,last_err,v);
+                else snprintf(msg,sizeof(msg),"[epd] pixel clock %d -> %d MHz\r\n",cur_clk,v);
+                cur_clk=v;failed=false;
+            } else snprintf(msg,sizeof(msg),"[epd] pbclk=%d out of range (1..40)\r\n",v);
+            pb_feed(&current,(const uint8_t*)msg,strlen(msg));pending=true;
+        }
+        if(req_mem) {req_mem=false;pb_mem_line(msg,sizeof(msg));pb_feed(&current,(const uint8_t*)msg,strlen(msg));pending=true;}
         if(!pending || failed || xTaskGetTickCount()-last<pdMS_TO_TICKS(500))continue;
+        int64_t t0=esp_timer_get_time();
         epd_poweron();
         if(updates && updates%100==0) {
             epd_clear();pb_init(&shown);shown.cursor_visible=false;
@@ -34,10 +70,10 @@ static void console_task(void* arg) {
         enum EpdDrawError error=EPD_DRAW_SUCCESS;
         // At most 48 active rows fit entirely in the 64-slot internal ring.
         // Each batch completes all stock DU phases before advancing.
-        unsigned count=0;
+        unsigned count=0,rows=0;
         memset(batch,0,sizeof(batch));
         for (int y=0;y<PB_HEIGHT;++y) {
-            if (dirty[y]) {batch[y]=true;++count;}
+            if (dirty[y]) {batch[y]=true;++count;++rows;}
             if (count==48 || (y==PB_HEIGHT-1 && count)) {
                 error=epd_draw_procedural(pb_raster_line,&r,batch,MODE_DU,25);
                 if (error) break;
@@ -45,15 +81,18 @@ static void console_task(void* arg) {
             }
         }
         epd_poweroff();
+        last_update_us=esp_timer_get_time()-t0;last_rows=rows;
         if(error) {
-            ESP_LOGE("paperboard","draw failed 0x%x; display stopped until reboot",error);
-            failed=true;
+            // Stops drawing until a pbclk= request (or reboot); that request reports the failure.
+            ESP_LOGE("paperboard","draw failed 0x%x at %dMHz",error,cur_clk);
+            failed=true;fail_clk=cur_clk;last_err=error;++err_count;
         } else {shown=current;++updates;}
         last=xTaskGetTickCount();pending=false;
     }
 }
 void pb_console_write(const uint8_t* data,size_t len) {
     if(!queue)return;
+    if(pb_control(data,len))return;
     while(len) {
         struct chunk c={.len=len>128?128:len};
         memcpy(c.bytes,data,c.len);
@@ -140,6 +179,7 @@ void pb_console_init(void) {
     epd_poweron();epd_clear();epd_poweroff();
     const char* banner="M5Stack PaperS3 / ED047TC1\r\nLinux console: run epd-shell over serial.\r\n\r\n";
     pb_feed(&current,(const uint8_t*)banner,strlen(banner));
+    char mem[224];pb_mem_line(mem,sizeof(mem));pb_feed(&current,(const uint8_t*)mem,strlen(mem));
     queue=xQueueCreate(8,sizeof(struct chunk));configASSERT(queue);
     configASSERT(xTaskCreatePinnedToCore(console_task,"paperboard",6144,NULL,2,NULL,0)==pdPASS);
     touch_test_init();
