@@ -76,7 +76,7 @@ static int64_t last_update_us;
 static const int e_data_pins[8]={6,14,7,12,9,11,8,10};
 #define E_ROW_BYTES (960/4+16)        // 240 bytes of 2-bit codes + PaperBoy's EPD_LINE_PAD
 #define E_WROWS 480                    // window: panel rows 30..509 (portrait width)
-#define E_WCOLS 432                    // window: 432 panel columns (portrait height)
+#define E_WCOLS 432                    // window: 432 panel columns (portrait height); col 0 = top edge with USB down
 #define E_SW 14                        // plane words per row (432 bits -> 54 bytes, padded to 56)
 #define E_PLANE (E_WROWS*E_SW)
 #define E_PSRAM_BASE 0x3dff2000u       // top 56 KiB of PSRAM, cut from Linux's memory node (DT patch 04)
@@ -91,7 +91,7 @@ static volatile uint8_t e_dirty[E_WROWS];
 static uint8_t e_rowcnt[E_WROWS];      // frames of pushing left per row
 static uint16_t e_lutb[256], e_lutw[256];
 static bool e_on, e_tried, e_powered;
-static int e_col0=432, e_rot=1, e_swap=0, e_clk=12, e_dc=-2;   // rot=1: un-mirrors text on the PaperS3 (user, first boot)
+static int e_col0=0, e_rot=1, e_swap=0, e_clk=12, e_dc=-2;   // rot=1: un-mirrors text on the PaperS3 (user, first boot)
 static TaskHandle_t e_task;
 static unsigned e_frames, e_rows_last;
 static int64_t e_frame_us;
