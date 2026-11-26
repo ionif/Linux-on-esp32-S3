@@ -1,56 +1,369 @@
 // ESP-IDF side of the Paperboard text console. All renderer work stays on core 0.
+//
+// Two renderers:
+//  * boot/fallback: epdiy procedural DU updates, landscape (the original Paperboard path);
+//  * engine (default once Linux has mapped PSRAM): PaperBoy-style continuous scan with per-pixel
+//    push state, portrait 60x27 console in a 480x432 window. See "Fast e-ink engine" below.
 #include <string.h>
+#include <stdio.h>
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "freertos/queue.h"
 #include "esp_log.h"
 #include "esp_heap_caps.h"
-#include <stdio.h>
+#include "esp_timer.h"
+#include "esp_rom_sys.h"
+#include "esp_lcd_panel_io.h"
+#include "soc/soc.h"
 #include "epd_procedural.h"
 #include "terminal.h"
 #include "driver/gpio.h"
 #include "driver/i2c.h"
-#include "esp_timer.h"
+#define PB_FONT_STORAGE   // second copy of the 8x8 font stays in flash (terminal.c keeps one in DRAM)
+#include "font8x8_basic.h"
+#ifndef DR_REG_MMU_TABLE
+#define DR_REG_MMU_TABLE 0x600C5000
+#endif
+
 static PbTerminal current,shown;
 static bool dirty[PB_HEIGHT], batch[PB_HEIGHT];
 static QueueHandle_t queue;
 struct chunk { unsigned len; uint8_t bytes[128]; };
-// De-risk controls, written by Linux straight to /dev/epd (never reach the terminal):
-//   ESC ] pbclk=N BEL   set the LCD pixel clock to N MHz between updates (1..40)
-//   ESC ] pbmem BEL     print internal SRAM and last-update stats on the panel
-static volatile int req_clk;
-static volatile bool req_mem;
+
+// ---- Runtime controls, written by Linux straight to /dev/epd (never reach the terminal) ------
+//   ESC ] pbclk=N BEL   pixel clock in MHz (1..40); engine: rebuilds the bus between frames
+//   ESC ] pbmem BEL     print core-0 SRAM, renderer and engine stats on the panel
+//   ESC ] pbrot=N BEL   engine: bit0 flips the window's row axis, bit1 its column axis
+//   ESC ] pbwin=N BEL   engine: window start column on the panel (multiple of 8, 0..528)
+//   ESC ] pbswap=N BEL  engine: bit0 swaps black/white push codes, bit1 reverses pixel order in a byte
+//   ESC ] pbclear BEL   engine: flashing clean refresh of the window, then redraw
+//   ESC ] pbeng=N BEL   0 keeps the epdiy renderer (only before the engine has started)
+static volatile int req_clk, req_clk_msg, req_rot=-1, req_win=-1, req_swap=-1;
+static volatile bool req_mem, req_clear, eng_wanted=true;
 static int cur_clk=5, fail_clk, last_err;
 static unsigned last_rows, err_count;
 static int64_t last_update_us;
+
+// ---- Fast e-ink engine ------------------------------------------------------------------------
+// Adapted from PaperBoyS3 main/msg/msg.c (frame/gate sequence, 8-bit i80 bus setup, power
+// sequence, push codes, 4-frame per-pixel push state machine, 480x432 window placement):
+//   Copyright 2026 Wenting Zhang
+//   Permission is hereby granted, free of charge, to any person obtaining a copy of this software
+//   and associated documentation files (the "Software"), to deal in the Software without
+//   restriction, including without limitation the rights to use, copy, modify, merge, publish,
+//   distribute, sublicense, and/or sell copies of the Software, and to permit persons to whom the
+//   Software is furnished to do so, subject to the following conditions: The above copyright
+//   notice and this permission notice shall be included in all copies or substantial portions of
+//   the Software. THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+//   IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A
+//   PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE
+//   LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR
+//   OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
+//   DEALINGS IN THE SOFTWARE.
+// Differences: state lives in bit planes (32 pixels per word op) in PSRAM reserved from Linux,
+// only rows with pending changes are computed, frames run only while something changes.
+#define E_PWR 45
+#define E_BST 46
+#define E_SDCE 13
+#define E_SDLE 15
+#define E_SDCK 16
+#define E_GDSP 17
+#define E_GDCK 18
+static const int e_data_pins[8]={6,14,7,12,9,11,8,10};
+#define E_ROW_BYTES (960/4+16)        // 240 bytes of 2-bit codes + PaperBoy's EPD_LINE_PAD
+#define E_WROWS 480                    // window: panel rows 30..509 (portrait width)
+#define E_WCOLS 432                    // window: 432 panel columns (portrait height)
+#define E_SW 14                        // plane words per row (432 bits -> 54 bytes, padded to 56)
+#define E_PLANE (E_WROWS*E_SW)
+#define E_PSRAM_BASE 0x3dfc0000u       // top 256 KiB of PSRAM, cut from Linux's memory node (DT patch 04)
+static uint32_t *eT,*eC,*eK0,*eK1,*eK2;   // target, driven color, 3-bit push counter
+static uint8_t *e_buf[2], *e_zero;
+static volatile bool e_dma_done=true;
+static esp_lcd_i80_bus_handle_t e_bus;
+static esp_lcd_panel_io_handle_t e_io;
+static volatile uint8_t e_dirty[E_WROWS];
+static uint8_t e_need[E_WROWS];
+static uint16_t e_lutb[256], e_lutw[256];
+static bool e_on, e_tried, e_powered;
+static int e_col0=432, e_rot=0, e_swap=0, e_clk=12, e_dc=-2;
+static TaskHandle_t e_task;
+static unsigned e_frames, e_rows_last;
+static int64_t e_frame_us;
+static PbCell e_shown[PB_ROWS][PB_COLS];
+static bool e_shown_valid;
+
+static void e_build_luts(void) {
+    for(int v=0;v<256;++v) {
+        uint16_t b=0,w=0;
+        for(int k=0;k<8;++k) if((v>>k)&1) {
+            int pos=(e_swap&2)?(k&3):(3-(k&3));          // PaperBoy: leftmost pixel in the top bits
+            int sh=8*(k>>2)+2*pos;
+            b|=(uint16_t)((e_swap&1)?2:1)<<sh;            // 01 pushes black, 10 pushes white
+            w|=(uint16_t)((e_swap&1)?1:2)<<sh;
+        }
+        e_lutb[v]=b;e_lutw[v]=w;
+    }
+}
+static IRAM_ATTR bool e_trans_done(esp_lcd_panel_io_handle_t io,esp_lcd_panel_io_event_data_t* ed,void* ctx) {
+    (void)io;(void)ed;(void)ctx;e_dma_done=true;return false;
+}
+static void e_send(const uint8_t* row) {
+    while(!e_dma_done){}
+    gpio_set_level(E_GDCK,0);gpio_set_level(E_SDLE,1);gpio_set_level(E_SDLE,0);gpio_set_level(E_GDCK,1);
+    e_dma_done=false;
+    esp_lcd_panel_io_tx_color(e_io,-1,row,E_ROW_BYTES);
+}
+static void e_power(bool on) {
+    if(on==e_powered)return;
+    if(on) {
+        gpio_set_level(E_PWR,1);esp_rom_delay_us(100);gpio_set_level(E_BST,1);esp_rom_delay_us(100);
+        gpio_set_level(E_GDCK,1);gpio_set_level(E_GDSP,1);vTaskDelay(1);
+    } else {
+        gpio_set_level(E_GDCK,0);gpio_set_level(E_GDSP,0);
+        gpio_set_level(E_BST,0);esp_rom_delay_us(100);gpio_set_level(E_PWR,0);esp_rom_delay_us(100);
+    }
+    e_powered=on;
+}
+static esp_err_t e_io_init(void) {
+    esp_lcd_panel_io_i80_config_t ic={
+        .cs_gpio_num=E_SDCE,.pclk_hz=e_clk*1000000,.trans_queue_depth=4,
+        .on_color_trans_done=e_trans_done,.lcd_cmd_bits=8,.lcd_param_bits=8,
+        .dc_levels={.dc_idle_level=0,.dc_cmd_level=0,.dc_dummy_level=0,.dc_data_level=1},
+    };
+    return esp_lcd_new_panel_io_i80(e_bus,&ic,&e_io);
+}
+static esp_err_t e_bus_init(void) {
+    gpio_config_t cfg={.mode=GPIO_MODE_OUTPUT,
+        .pin_bit_mask=(1ULL<<E_PWR)|(1ULL<<E_BST)|(1ULL<<E_SDCE)|(1ULL<<E_SDLE)|(1ULL<<E_SDCK)|
+                      (1ULL<<E_GDSP)|(1ULL<<E_GDCK)};
+    gpio_config(&cfg);
+    gpio_set_level(E_PWR,0);gpio_set_level(E_BST,0);gpio_set_level(E_GDCK,0);gpio_set_level(E_GDSP,0);
+    // The i80 bus wants a DC pin the panel doesn't have. PaperBoy passes 49; fall back to the
+    // (currently unused) microSD CS pin if this ESP-IDF rejects it.
+    static const int dcs[]={49,47};
+    esp_err_t err=ESP_FAIL;
+    for(unsigned i=0;i<sizeof(dcs)/sizeof(dcs[0]) && err!=ESP_OK;++i) {
+        esp_lcd_i80_bus_config_t bc={
+            .dc_gpio_num=dcs[i],.wr_gpio_num=E_SDCK,.clk_src=LCD_CLK_SRC_PLL160M,
+            .bus_width=8,.max_transfer_bytes=E_ROW_BYTES,
+        };
+        for(int d=0;d<8;++d)bc.data_gpio_nums[d]=e_data_pins[d];
+        err=esp_lcd_new_i80_bus(&bc,&e_bus);
+        if(err==ESP_OK)e_dc=dcs[i];
+    }
+    if(err!=ESP_OK)return err;
+    if((err=e_io_init())!=ESP_OK)return err;
+    for(int i=0;i<2;++i) {
+        e_buf[i]=heap_caps_aligned_calloc(16,1,E_ROW_BYTES+16,MALLOC_CAP_DMA);
+        if(!e_buf[i])return ESP_ERR_NO_MEM;
+    }
+    e_zero=heap_caps_aligned_calloc(16,1,E_ROW_BYTES+16,MALLOC_CAP_DMA);
+    return e_zero?ESP_OK:ESP_ERR_NO_MEM;
+}
+// One window row: advance the push state of its 432 pixels and write their 2-bit codes.
+// Returns whether any pixel in the row still needs pushing.
+static bool e_row(int r,uint8_t* out) {
+    uint32_t *t=eT+r*E_SW,*c=eC+r*E_SW,*a=eK0+r*E_SW,*b=eK1+r*E_SW,*d=eK2+r*E_SW;
+    uint32_t busy=0;
+    for(int w=0;w<E_SW;++w) {
+        uint32_t tv=t[w],av=a[w],bv=b[w],dv=d[w];
+        uint32_t chg=tv^c[w];                       // target moved: restart the 4-frame push
+        av&=~chg;bv&=~chg;dv&=~chg;
+        uint32_t drv=~dv;                           // counter < 4 -> still pushing
+        uint32_t blk=drv&tv, wht=drv&~tv;
+        uint32_t na=av^drv, k1=av&drv, nb=bv^k1, nd=dv|(bv&k1);
+        c[w]=tv;a[w]=na;b[w]=nb;d[w]=nd;
+        int nbytes=(w==E_SW-1)?2:4;
+        busy|=~nd&((w==E_SW-1)?0x0000ffffu:0xffffffffu);
+        for(int j=0;j<nbytes;++j) {
+            uint16_t v=e_lutb[(blk>>(8*j))&255]|e_lutw[(wht>>(8*j))&255];
+            *out++=(uint8_t)v;*out++=(uint8_t)(v>>8);
+        }
+    }
+    return busy!=0;
+}
+static void e_frame_start(void) {
+    gpio_set_level(E_GDCK,1);esp_rom_delay_us(7);gpio_set_level(E_GDSP,0);esp_rom_delay_us(10);
+    gpio_set_level(E_GDCK,0);gpio_set_level(E_GDCK,1);esp_rom_delay_us(8);gpio_set_level(E_GDSP,1);
+    esp_rom_delay_us(10);gpio_set_level(E_GDCK,0);
+    for(int i=0;i<2;++i){gpio_set_level(E_GDCK,1);gpio_set_level(E_GDCK,0);}
+    for(int i=0;i<28;++i)e_send(e_zero);
+}
+static void e_frame_end(void) {
+    for(int i=0;i<33;++i)e_send(e_zero);
+    while(!e_dma_done){}
+}
+static void e_frame(void) {
+    int64_t t0=esp_timer_get_time();
+    unsigned rows=0;int k=0;
+    e_frame_start();
+    for(int r=0;r<E_WROWS;++r) {
+        if(e_dirty[r]||e_need[r]) {
+            e_dirty[r]=0;
+            uint8_t* b=e_buf[k];
+            e_need[r]=e_row(r,b+e_col0/4);
+            e_send(b);k^=1;++rows;
+        } else e_send(e_zero);
+    }
+    e_frame_end();
+    e_frame_us=esp_timer_get_time()-t0;e_rows_last=rows;++e_frames;
+}
+// Push the whole window to one color for n frames (code 0x55 black, 0xAA white).
+static void e_push(uint8_t code,int n) {
+    for(int i=0;i<2;++i){memset(e_buf[i],0,E_ROW_BYTES);memset(e_buf[i]+e_col0/4,code,E_WCOLS/4);}
+    for(int f=0;f<n;++f){e_frame_start();for(int r=0;r<E_WROWS;++r)e_send(e_buf[r&1]);e_frame_end();}
+    for(int i=0;i<2;++i)memset(e_buf[i],0,E_ROW_BYTES);
+}
+static void e_state_white(void) {   // panel window is white and settled
+    memset(eC,0,E_PLANE*4);memset(eK0,0,E_PLANE*4);memset(eK1,0,E_PLANE*4);memset(eK2,0xff,E_PLANE*4);
+    memset(e_need,0,sizeof(e_need));for(int r=0;r<E_WROWS;++r)e_dirty[r]=1;
+}
+static void e_task_fn(void* arg) {
+    (void)arg;
+    int64_t idle_since=esp_timer_get_time();
+    unsigned burst=0;
+    for(;;) {
+        if(req_clk && !e_powered) {
+            int v=req_clk;req_clk=0;
+            if(v<1||v>40)v=e_clk;
+            esp_lcd_panel_io_del(e_io);e_clk=v;
+            if(e_io_init()!=ESP_OK){e_clk=12;e_io_init();}
+            cur_clk=e_clk;
+        }
+        if(req_win>=0 && !e_powered) {
+            e_col0=req_win;req_win=-1;for(int i=0;i<2;++i)memset(e_buf[i],0,E_ROW_BYTES);e_state_white();
+        }
+        if(req_clear) {
+            req_clear=false;e_power(true);
+            const uint8_t B=(e_swap&1)?0xAA:0x55, W=(e_swap&1)?0x55:0xAA;
+            e_push(W,8);e_push(B,8);e_push(W,8);e_state_white();
+            idle_since=esp_timer_get_time();
+        }
+        bool any=false;
+        for(int r=0;r<E_WROWS && !any;++r)any=e_dirty[r]||e_need[r];
+        if(!any) {
+            if(e_powered && esp_timer_get_time()-idle_since>1000000)e_power(false);
+            burst=0;
+            ulTaskNotifyTake(pdTRUE,pdMS_TO_TICKS(50));
+            continue;
+        }
+        e_power(true);
+        e_frame();
+        idle_since=esp_timer_get_time();
+        if(++burst%8==0)vTaskDelay(1);   // let lower-priority core-0 tasks and IDLE run
+    }
+}
+static bool e_psram_ready(void) {   // linux_boot's init_linux_mmap() maps PSRAM page 0x7f at entry 0x1ff
+    return ((volatile uint32_t*)DR_REG_MMU_TABLE)[0x1ff]==(0x8000|0x7f);
+}
+static void e_px(int r,int c,int on) {
+    uint8_t* p=(uint8_t*)eT+r*E_SW*4+(c>>3);uint8_t m=(uint8_t)(1u<<(c&7));
+    if(on)*p|=m;else *p&=(uint8_t)~m;
+}
+// Portrait cell (cx,cy): 8x16 px, the 8x8 font doubled vertically. Portrait x runs along the
+// window's 480 rows, portrait y along its 432 columns; pbrot flips either axis.
+static void e_cell(int cx,int cy,uint8_t ch,bool inv) {
+    const unsigned char* g=font8x8_basic[ch<128?ch:'?'];
+    for(int gx=0;gx<8;++gx) {
+        int px=cx*8+gx, r=(e_rot&1)?(E_WROWS-1-px):px;
+        for(int gy=0;gy<16;++gy) {
+            int py=cy*16+gy, c=(e_rot&2)?(E_WCOLS-1-py):py;
+            e_px(r,c,(((g[gy>>1]>>gx)&1)^(inv?1:0)));
+        }
+        e_dirty[r]=1;
+    }
+}
+static void e_render(const PbTerminal* t) {
+    unsigned cx=t->x<PB_COLS?t->x:PB_COLS-1, cy=t->y<PB_ROWS?t->y:PB_ROWS-1;
+    bool changed=false;
+    for(unsigned y=0;y<PB_ROWS;++y) for(unsigned x=0;x<PB_COLS;++x) {
+        PbCell want=t->cells[y][x];
+        if(t->cursor_visible && x==cx && y==cy)want.inverse=!want.inverse;
+        want.inverse=want.inverse?1:0;
+        if(e_shown_valid && e_shown[y][x].ch==want.ch && e_shown[y][x].inverse==want.inverse)continue;
+        e_cell((int)x,(int)y,want.ch,want.inverse);e_shown[y][x]=want;changed=true;
+    }
+    e_shown_valid=true;
+    if(changed && e_task)xTaskNotifyGive(e_task);
+}
+static bool e_start(char* msg,size_t n) {
+    // Clean full refresh with epdiy, then hand the bus to the engine.
+    epd_poweron();epd_clear();epd_poweroff();
+    epd_deinit();
+    esp_err_t err=e_bus_init();
+    if(err!=ESP_OK) {
+        epd_init(&m5_papers3,&ED047TC1,EPD_LUT_1K|EPD_FEED_QUEUE_32);epd_set_lcd_pixel_clock_MHz(cur_clk);
+        snprintf(msg,n,"engine: bus init failed (%s); staying on epdiy\r\n",esp_err_to_name(err));
+        return false;
+    }
+    eT=(uint32_t*)E_PSRAM_BASE;eC=eT+E_PLANE;eK0=eC+E_PLANE;eK1=eK0+E_PLANE;eK2=eK1+E_PLANE;
+    memset(eT,0,E_PLANE*4);e_state_white();
+    e_build_luts();cur_clk=e_clk;e_shown_valid=false;
+    if(xTaskCreatePinnedToCore(e_task_fn,"epd-engine",4096,NULL,1,&e_task,0)!=pdPASS) {
+        snprintf(msg,n,"engine: task create failed\r\n");return false;
+    }
+    e_on=true;
+    snprintf(msg,n,"engine: on, portrait %dx%d, clk %dMHz, dc pin %d\r\n",PB_COLS,PB_ROWS,e_clk,e_dc);
+    return true;
+}
+
 static void pb_mem_line(char* out,size_t n) {
     const uint32_t in=MALLOC_CAP_INTERNAL|MALLOC_CAP_8BIT;
-    snprintf(out,n,"[mem] internal free=%u min=%u largest=%u dma free=%u largest=%u\r\n"
-             "[epd] clk=%dMHz last update %u rows in %u ms, draw errors=%u\r\n",
+    int len=snprintf(out,n,"[mem] internal free=%u min=%u largest=%u dma free=%u largest=%u\r\n",
              (unsigned)heap_caps_get_free_size(in),(unsigned)heap_caps_get_minimum_free_size(in),
              (unsigned)heap_caps_get_largest_free_block(in),(unsigned)heap_caps_get_free_size(MALLOC_CAP_DMA),
-             (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_DMA),cur_clk,last_rows,
-             (unsigned)(last_update_us/1000),err_count);
+             (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_DMA));
+    if(len<0||(size_t)len>=n)return;
+    if(e_on)snprintf(out+len,n-len,"[eng] clk=%dMHz frames=%u last %u rows %u us rot=%d win=%d swap=%d\r\n",
+                     e_clk,e_frames,e_rows_last,(unsigned)e_frame_us,e_rot,e_col0,e_swap);
+    else snprintf(out+len,n-len,"[epd] clk=%dMHz last update %u rows in %u ms, draw errors=%u\r\n",
+                  cur_clk,last_rows,(unsigned)(last_update_us/1000),err_count);
+}
+static int pb_num(const uint8_t* d,size_t i,size_t end) {
+    int v=0;for(;i<end&&d[i]>='0'&&d[i]<='9';++i)v=v*10+d[i]-'0';return v;
 }
 static bool pb_control(const uint8_t* d,size_t n) {
     if(n<5 || d[0]!=0x1b || d[1]!=']' || d[2]!='p' || d[3]!='b' || d[n-1]!=0x07)return false;
-    if(n>9 && !memcmp(d+4,"clk=",4)) {int v=0;for(size_t i=8;i<n-1&&d[i]>='0'&&d[i]<='9';++i)v=v*10+d[i]-'0';req_clk=v;}
-    else if(n==8 && !memcmp(d+4,"mem",3)) req_mem=true;
+    const uint8_t* p=d+4;size_t m=n-5;   // between "ESC]pb" and BEL
+    if(m>4 && !memcmp(p,"clk=",4)){req_clk=pb_num(d,8,n-1);req_clk_msg=req_clk;}
+    else if(m==3 && !memcmp(p,"mem",3))req_mem=true;
+    else if(m>4 && !memcmp(p,"rot=",4))req_rot=pb_num(d,8,n-1)&3;
+    else if(m>4 && !memcmp(p,"win=",4)){int v=pb_num(d,8,n-1)&~7;req_win=v>960-E_WCOLS?960-E_WCOLS:v;}
+    else if(m>5 && !memcmp(p,"swap=",5))req_swap=pb_num(d,9,n-1)&3;
+    else if(m==5 && !memcmp(p,"clear",5))req_clear=true;
+    else if(m>4 && !memcmp(p,"eng=",4))eng_wanted=pb_num(d,8,n-1)!=0;
     return true;
 }
+
 static void console_task(void* arg) {
     (void)arg;
     TickType_t last=xTaskGetTickCount();
     bool pending=true,failed=false;
     unsigned updates=0;
-    char msg[224];
+    char msg[256];
     for(;;) {
         struct chunk c;
         if(xQueueReceive(queue,&c,pdMS_TO_TICKS(20))==pdTRUE) {
             pb_feed(&current,c.bytes,c.len);pending=true;
         }
+        if(!e_on && !e_tried && eng_wanted && e_psram_ready()) {
+            e_tried=true;
+            if(e_start(msg,sizeof(msg)))failed=false;
+            pb_feed(&current,(const uint8_t*)msg,strlen(msg));pending=true;
+        }
+        if(e_on) {
+            if(req_clk_msg) {
+                snprintf(msg,sizeof(msg),"[eng] pixel clock -> %d MHz (applied when idle)\r\n",req_clk_msg);
+                req_clk_msg=0;pb_feed(&current,(const uint8_t*)msg,strlen(msg));pending=true;
+            }
+            if(req_rot>=0){e_rot=req_rot;req_rot=-1;memset(eT,0,E_PLANE*4);e_shown_valid=false;pending=true;}
+            if(req_swap>=0){e_swap=req_swap;req_swap=-1;e_build_luts();}
+            if(req_mem){req_mem=false;pb_mem_line(msg,sizeof(msg));pb_feed(&current,(const uint8_t*)msg,strlen(msg));pending=true;}
+            if(pending && uxQueueMessagesWaiting(queue)==0){e_render(&current);pending=false;}
+            continue;
+        }
         if(req_clk) {
-            int v=req_clk;req_clk=0;
+            int v=req_clk;req_clk=0;req_clk_msg=0;
             if(v>=1 && v<=40) {
                 epd_set_lcd_pixel_clock_MHz(v);
                 if(failed)snprintf(msg,sizeof(msg),"[epd] draw failed at %dMHz (0x%x); now %dMHz\r\n",fail_clk,last_err,v);
@@ -92,7 +405,7 @@ static void console_task(void* arg) {
 }
 void pb_console_write(const uint8_t* data,size_t len) {
     if(!queue)return;
-    if(pb_control(data,len))return;
+    if(pb_control(data,len)){if(e_task)xTaskNotifyGive(e_task);return;}
     while(len) {
         struct chunk c={.len=len>128?128:len};
         memcpy(c.bytes,data,c.len);
@@ -169,17 +482,15 @@ static void touch_test_init(void) {
 void pb_console_init(void) {
     // Must run on core 0 BEFORE linux_boot takes over core 1. No external-RAM malloc.
     configASSERT(xPortGetCoreID()==0);
-    // PaperS3: no software VCOM (fixed in hardware). 5 MHz pixel clock kept from the
-    // Paperboard V3 config for stability under Linux PSRAM load; PaperBoy runs 24 MHz.
+    // PaperS3: no software VCOM (fixed in hardware). Boot renderer at 5 MHz (Paperboard default);
+    // the engine takes over once Linux has mapped PSRAM.
     epd_init(&m5_papers3,&ED047TC1,EPD_LUT_1K|EPD_FEED_QUEUE_32);
     epd_set_lcd_pixel_clock_MHz(5);
-    printf("paperboard v3: core=%d clock=5MHz feed_rows=64 batch_rows=48 prebuffered=1 internal_free=%u\n",
-           xPortGetCoreID(), (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL));
     pb_init(&current);pb_init(&shown);shown.cursor_visible=false;
     epd_poweron();epd_clear();epd_poweroff();
     const char* banner="M5Stack PaperS3 / ED047TC1\r\nLinux console: run epd-shell over serial.\r\n\r\n";
     pb_feed(&current,(const uint8_t*)banner,strlen(banner));
-    char mem[224];pb_mem_line(mem,sizeof(mem));pb_feed(&current,(const uint8_t*)mem,strlen(mem));
+    char mem[256];pb_mem_line(mem,sizeof(mem));pb_feed(&current,(const uint8_t*)mem,strlen(mem));
     queue=xQueueCreate(8,sizeof(struct chunk));configASSERT(queue);
     configASSERT(xTaskCreatePinnedToCore(console_task,"paperboard",6144,NULL,2,NULL,0)==pdPASS);
     touch_test_init();

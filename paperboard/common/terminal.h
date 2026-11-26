@@ -2,9 +2,10 @@
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
-// M5Stack PaperS3 / ED047TC1: 960x540, 16x24 px cells -> 60x22 (528 px used, 12 px blank)
+// M5Stack PaperS3 / ED047TC1. Engine: portrait 480x432 window, 8x16 cells -> 60x27.
+// The epdiy boot/fallback renderer keeps landscape 16x24 cells and shows only the first 22 rows.
 #define PB_COLS 60
-#define PB_ROWS 22
+#define PB_ROWS 27
 #define PB_WIDTH 960
 #define PB_HEIGHT 540
 #ifdef __cplusplus

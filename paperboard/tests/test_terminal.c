@@ -6,7 +6,7 @@ static void send(PbTerminal* t,const char* s){pb_feed(t,(const uint8_t*)s,strlen
 int main(void) {
     PbTerminal a,b; uint8_t line[PB_WIDTH+2]; bool dirty[PB_HEIGHT];
     pb_init(&a);send(&a,"abc\rZ");assert(a.cells[0][0].ch=='Z'&&a.cells[0][1].ch=='b');
-    send(&a,"\033[22;60HQ!");assert(a.cells[20][59].ch=='Q'&&a.cells[21][0].ch=='!');
+    send(&a,"\033[27;60HQ!");assert(a.cells[25][59].ch=='Q'&&a.cells[26][0].ch=='!');
     send(&a,"\033[2J\033[H\033[7mA\033[0mB");
     assert(a.cells[0][0].inverse&& !a.cells[0][1].inverse);
     send(&a,"\033[1;2H\033[K");assert(a.cells[0][1].ch==' '&&a.cells[0][0].ch=='A');
