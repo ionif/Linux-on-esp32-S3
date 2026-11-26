@@ -10,5 +10,6 @@ clang "${flags[@]}" -DCONFIG_IDF_TARGET_ESP32S3=1 -I tests/stubs -I epdiy/src \
     tests/test_queue.c epdiy/src/output_common/line_queue.c -o "$tmp/queue"
 "$tmp/queue"
 clang -std=c11 -Wall -Wextra -Werror -Wno-deprecated-declarations -fsyntax-only linux/epd-shell.c
+clang -std=c11 -Wall -Wextra -Werror -fsyntax-only linux/gfxdemo.c
 
 python3 tests/test_login_mirror.py

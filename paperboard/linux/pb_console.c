@@ -44,6 +44,7 @@ void pb_console_write(const uint8_t* data,size_t len);
 //   ESC ] pbeng=N BEL   0 keeps the epdiy renderer (only before the engine has started)
 //   ESC ] pbcols=N BEL  terminal width 68 (7-px cells) or 80 (6-px cells, 5x7 font); see termwidth
 //   ESC ] pbpoweroff BEL  finish drawing, power the panel down, pulse the PaperS3 power-hold pin
+//   ESC ] pbgfx=N BEL   engine: 1 = pixel mode (ESC _ px packets draw the window), 0 = terminal
 static volatile int req_clk, req_clk_msg, req_rot=-1, req_win=-1, req_swap=-1, req_cols=-1;
 static volatile bool req_mem, req_clear, eng_wanted=true, req_poweroff;
 static volatile int64_t req_poweroff_at;
@@ -674,6 +675,42 @@ static void e_render(const PbTerminal* t) {
     e_shown_valid=true;
     if(changed && e_task)xTaskNotifyGive(e_task);
 }
+// ---- pixel mode -----------------------------------------------------------------------------
+// ESC ] pbgfx=1 BEL: pixels own the 480x432 portrait window (white to start); the terminal keeps
+// its text but stops drawing. ESC ] pbgfx=0 BEL: back to the terminal, redrawn in full.
+// Pixel packet = one /dev/epd write: "ESC _ p x", u16 x0, u8 yb, u8 nb, u16 ncols (little endian),
+// then ncols columns of nb bytes. Column i is portrait x = x0+i; bit k of its byte j is the pixel at
+// portrait y = (yb+j)*8+k; 1 = black. A portrait column is one engine row, so a column copies
+// straight into the target plane; only columns that differ are marked for pushing.
+static volatile bool e_gfx, req_term_redraw;
+static unsigned gfx_pkts, gfx_cols, gfx_bad;
+static bool pb_pixels(const uint8_t* d,size_t n) {
+    if(n<10 || d[0]!=0x1b || d[1]!='_' || d[2]!='p' || d[3]!='x')return false;
+    if(!e_on || !e_gfx){++gfx_bad;return true;}
+    unsigned x0=d[4]|(unsigned)d[5]<<8, yb=d[6], nb=d[7], nc=d[8]|(unsigned)d[9]<<8;
+    const uint8_t* p=d+10;
+    if(!nb || n-10<(size_t)nc*nb || (yb+nb)*8>E_WCOLS || x0+nc>E_WROWS){++gfx_bad;return true;}
+    for(unsigned i=0;i<nc;++i,p+=nb) {
+        int px=(int)(x0+i), r=(e_rot&1)?(E_WROWS-1-px):px;
+        uint8_t* row=(uint8_t*)eT+r*E_SW*4;
+        if(!(e_rot&2)) {
+            if(!memcmp(row+yb,p,nb))continue;
+            memcpy(row+yb,p,nb);
+        } else {
+            for(unsigned b=0;b<nb*8;++b)e_px(r,E_WCOLS-1-(int)(yb*8+b),(p[b>>3]>>(b&7))&1);
+        }
+        e_dirty[r]=1;++gfx_cols;
+    }
+    ++gfx_pkts;
+    if(e_task)xTaskNotifyGive(e_task);
+    return true;
+}
+static void pb_gfx(bool on) {   // IPC task: same task as the pixel packets, so ordering holds
+    if(!e_on || on==e_gfx)return;
+    e_gfx=on;
+    if(on){memset(eT,0,E_PLANE*4);for(int r=0;r<E_WROWS;++r)e_dirty[r]=1;}
+    else req_term_redraw=true;
+}
 static bool e_start(char* msg,size_t n,bool clean) {
     // Clean full refresh with epdiy (skipped right after boot, which just did one), then hand the
     // bus to the engine.
@@ -714,8 +751,10 @@ static void pb_mem_line(char* out,size_t n) {
              (unsigned)heap_caps_get_largest_free_block(in),(unsigned)heap_caps_get_free_size(MALLOC_CAP_DMA),
              (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_DMA));
     if(len<0||(size_t)len>=n)return;
-    if(e_on)snprintf(out+len,n-len,"[eng] clk=%dMHz frames=%u last %u rows %u us push=%d tidy=%dms/%u rot=%d win=%d dropped=%u keys-dropped=%u\r\n",
-                     e_clk,e_frames,e_rows_last,(unsigned)e_frame_us,e_push_frames,e_tidy_ms,e_tidies,e_rot,e_col0,dropped_chunks,kb_dropped);
+    if(e_on)snprintf(out+len,n-len,"[eng] clk=%dMHz frames=%u last %u rows %u us push=%d tidy=%dms/%u rot=%d win=%d dropped=%u keys-dropped=%u\r\n"
+                     "[gfx] mode=%d packets=%u columns=%u rejected=%u\r\n",
+                     e_clk,e_frames,e_rows_last,(unsigned)e_frame_us,e_push_frames,e_tidy_ms,e_tidies,e_rot,e_col0,dropped_chunks,kb_dropped,
+                     e_gfx?1:0,gfx_pkts,gfx_cols,gfx_bad);
     else snprintf(out+len,n-len,"[epd] clk=%dMHz last update %u rows in %u ms, draw errors=%u\r\n",
                   cur_clk,last_rows,(unsigned)(last_update_us/1000),err_count);
 }
@@ -735,6 +774,7 @@ static bool pb_control(const uint8_t* d,size_t n) {
     else if(m>5 && !memcmp(p,"cols=",5)){int v=pb_num(d,9,n-1);if(v==PB_COLS||v==PB_MAX_COLS)req_cols=v;}
     else if(m>7 && !memcmp(p,"frames=",7)){int v=pb_num(d,11,n-1);if(v>=1&&v<=15)e_push_frames=v;}
     else if(m>5 && !memcmp(p,"tidy=",5)){int v=pb_num(d,9,n-1);e_tidy_ms=v>60000?60000:v;}
+    else if(m>4 && !memcmp(p,"gfx=",4))pb_gfx(pb_num(d,8,n-1)!=0);
     else if(m>4 && !memcmp(p,"eng=",4)){eng_wanted=pb_num(d,8,n-1)!=0;if(eng_wanted&&!e_on)e_tried=false;}
     return true;
 }
@@ -744,7 +784,7 @@ static void console_task(void* arg) {
     TickType_t last=xTaskGetTickCount();
     bool pending=true,failed=false;
     unsigned updates=0;
-    char msg[256];
+    char msg[512];
     for(;;) {
         struct chunk c;
         if(xQueueReceive(queue,&c,pdMS_TO_TICKS(20))==pdTRUE) {
@@ -764,7 +804,8 @@ static void console_task(void* arg) {
             if(req_cols>0){pb_set_cols(&current,(unsigned)req_cols);req_cols=-1;memset(eT,0,E_PLANE*4);e_shown_valid=false;pending=true;}
             if(req_swap>=0){e_swap=req_swap;req_swap=-1;e_build_luts();}
             if(req_mem){req_mem=false;pb_mem_line(msg,sizeof(msg));pb_feed(&current,(const uint8_t*)msg,strlen(msg));pending=true;}
-            if(pending && uxQueueMessagesWaiting(queue)==0){e_render(&current);pending=false;}
+            if(req_term_redraw){req_term_redraw=false;memset(eT,0,E_PLANE*4);e_shown_valid=false;pending=true;}
+            if(pending && !e_gfx && uxQueueMessagesWaiting(queue)==0){e_render(&current);pending=false;}
             continue;
         }
         if(req_clk) {
@@ -815,6 +856,7 @@ static void console_task(void* arg) {
 }
 void pb_console_write(const uint8_t* data,size_t len) {
     if(!queue)return;
+    if(pb_pixels(data,len))return;
     if(pb_control(data,len)){if(e_task)xTaskNotifyGive(e_task);return;}
     while(len) {
         struct chunk c={.len=len>128?128:len};
