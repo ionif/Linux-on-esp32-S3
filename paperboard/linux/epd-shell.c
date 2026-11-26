@@ -27,6 +27,16 @@ static int write_all(int fd,const void* data,size_t len) {
     }
     return 0;
 }
+// The serial side is the ESP32-S3 USB-Serial-JTAG: it only drains while a USB host reads it. On
+// battery nothing reads it, so never block on it; drop what does not fit. The panel comes first.
+static void write_serial(const char* p,size_t len) {
+    while(len) {
+        ssize_t n=write(STDOUT_FILENO,p,len);
+        if(n<0&&errno==EINTR&&!stopped)continue;
+        if(n<=0)return;
+        p+=n;len-=(size_t)n;
+    }
+}
 int main(int argc,char** argv) {
     int master,display,status=0;
     char slave[128];
@@ -65,6 +75,7 @@ int main(int argc,char** argv) {
         _exit(127);
     }
     if(child<0){perror("vfork");return 1;}
+    fcntl(STDOUT_FILENO,F_SETFL,fcntl(STDOUT_FILENO,F_GETFL)|O_NONBLOCK);
     if(write_all(display,"\033[2J\033[H",7)) {perror("clear display");stopped=1;}
     struct pollfd fds[3]={{STDIN_FILENO,POLLIN,0},{master,POLLIN,0},{display,POLLIN,0}};
     while(!stopped) {
@@ -74,7 +85,8 @@ int main(int argc,char** argv) {
         if(fds[1].revents&(POLLIN|POLLHUP|POLLERR)) {
             ssize_t n=read(master,buf,sizeof(buf));
             if(n<=0)break;
-            if(write_all(STDOUT_FILENO,buf,n)||write_all(display,buf,n))break;
+            if(write_all(display,buf,n))break;
+            write_serial(buf,(size_t)n);
         }
         if(fds[0].revents&(POLLIN|POLLHUP|POLLERR)) {
             ssize_t n=read(STDIN_FILENO,buf,sizeof(buf));

@@ -1,0 +1,33 @@
+--- a/drivers/tty/serial/esp32_acm.c
++++ b/drivers/tty/serial/esp32_acm.c
+@@ -136,17 +136,26 @@
+ 	esp32s3_acm_write(port, USB_SERIAL_JTAG_EP1_REG, c);
+ }
+ 
++/*
++ * USB-Serial-JTAG only drains when a USB host reads it. Without a host (e.g. the PaperS3 on
++ * battery) the TX FIFO stays full, and the old jiffies-based timeout never fired for the early
++ * console (jiffies do not advance yet), hanging the boot; later every character took 1 s.
++ * Wait a bounded, timer-independent time, then drop console output until the FIFO has room again.
++ */
++static bool esp32s3_acm_no_host;
++
+ static void esp32s3_acm_put_char_sync(struct uart_port *port, u8 c)
+ {
+-	unsigned long timeout = jiffies + HZ;
++	unsigned int us = esp32s3_acm_no_host ? 0 : 2000;
+ 
+ 	while (!esp32s3_acm_tx_fifo_free(port)) {
+-		if (time_after(jiffies, timeout)) {
+-			dev_warn(port->dev, "timeout waiting for TX FIFO\n");
++		if (!us--) {
++			esp32s3_acm_no_host = true;
+ 			return;
+ 		}
+-		cpu_relax();
++		udelay(1);
+ 	}
++	esp32s3_acm_no_host = false;
+ 	esp32s3_acm_put_char(port, c);
+ 	esp32s3_acm_push(port);
+ }
