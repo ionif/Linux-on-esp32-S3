@@ -1,0 +1,3 @@
+#!/bin/sh
+# USB console auto-login (getty -n -l). Physical access only; telnet/ssh still need a password.
+exec /bin/login -f root
