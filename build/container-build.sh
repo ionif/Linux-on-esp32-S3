@@ -146,6 +146,12 @@ userspace() {
         -Os -Wall -Wextra "$repo/paperboard/linux/epd-shell.c" -o "$exp/out/programs/epd-shell"
     "$base/crosstool-NG/builds/xtensa-esp32s3-linux-uclibcfdpic/bin/xtensa-esp32s3-linux-uclibcfdpic-gcc" \
         -Os -Wall -Wextra "$repo/paperboard/linux/gfxdemo.c" -o "$exp/out/programs/gfxdemo"
+    # Doom (doomgeneric, GPL-2.0) for the panel window; pinned in paperboard/doom/build-doom.sh.
+    doom_rev=$(sed -n 's/^DOOMGENERIC_REV=//p' "$repo/paperboard/doom/build-doom.sh")
+    clone_locked https://github.com/ozkl/doomgeneric "$doom_rev" "$exp/out/doomgeneric-src"
+    test "$(git -C "$exp/out/doomgeneric-src" rev-parse HEAD)" = "$doom_rev"
+    bash "$repo/paperboard/doom/build-doom.sh" "$exp/out/doomgeneric-src" "$exp/out/programs/doom"
+    cp "$exp/out/doomgeneric-src/LICENSE" "$exp/out/programs/doomgeneric-LICENSE"
     python3 "$exp/programs/image-profiles.py" build --profile all --output "$work/artifacts/rootfs.cramfs"
     python3 "$exp/programs/test-cron-image.py" "$work/artifacts/rootfs.cramfs"
     python3 "$exp/programs/test-process-tools.py"

@@ -1,0 +1,33 @@
+--- a/doomgeneric/i_system.c	2026-11-26 10:35:48
++++ b/doomgeneric/i_system.c	2026-11-26 10:35:48
+@@ -142,6 +142,19 @@
+     // Specify the heap size, in MiB (default 16).
+     //
+ 
++    // PaperS3: -kb <KiB> sets the zone in KiB (8 MB of RAM in all, no MMU: one contiguous block).
++    p = M_CheckParmWithArgs("-kb", 1);
++
++    if (p > 0)
++    {
++        *size = atoi(myargv[p+1]) * 1024;
++        zonemem = malloc(*size);
++        if (zonemem == NULL)
++            I_Error("Unable to allocate %i KiB of RAM for zone", atoi(myargv[p+1]));
++        printf("zone memory: %p, %x allocated for zone\n", zonemem, *size);
++        return zonemem;
++    }
++
+     p = M_CheckParmWithArgs("-mb", 1);
+ 
+     if (p > 0)
+--- a/doomgeneric/doomgeneric.c	2026-11-26 10:35:48
++++ b/doomgeneric/doomgeneric.c	2026-11-26 10:35:48
+@@ -18,7 +18,7 @@
+ 
+ 	M_FindResponseFile();
+ 
+-	DG_ScreenBuffer = malloc(DOOMGENERIC_RESX * DOOMGENERIC_RESY * 4);
++	DG_ScreenBuffer = malloc(DOOMGENERIC_RESX * DOOMGENERIC_RESY * sizeof(pixel_t));
+ 
+ 	DG_Init();
+ 

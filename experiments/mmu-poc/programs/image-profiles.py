@@ -16,7 +16,8 @@ REPO = EXP.parent.parent
 BUILD = (REPO.parent / 'refs/esp32-linux-build/build').resolve()
 HOST = BUILD / 'build-buildroot-esp32s3_devkit_c1_16m/host'
 LIMIT = 0x780000
-PROFILES = {'all': ['bash', 'dash', 'make', 'micropython', 'socat'],
+# 'all' dropped micropython for Doom (PaperS3): the image had 32 KiB free and Doom must run from flash.
+PROFILES = {'all': ['bash', 'dash', 'make', 'socat'],
             'bash-red': ['bash', 'dash', 'make', 'socat'],
             'python-automatizacion': ['dash', 'make', 'micropython'], 'base': []}
 PACKAGES = {
@@ -93,6 +94,9 @@ def pack(selected, output):
             remove(path)
             path.symlink_to('../../bin/busybox')
         install(PROGRAMS / 'epd-shell', tree / 'usr/bin/epd-shell')
+        if (PROGRAMS / 'doom').exists():   # doomgeneric for the PaperS3 panel (paperboard/doom)
+            install(PROGRAMS / 'doom', tree / 'usr/bin/doom')
+            install(PROGRAMS / 'doomgeneric-LICENSE', tree / 'usr/share/licenses/doomgeneric/LICENSE', 0o644)
         install(PROGRAMS / 'gfxdemo', tree / 'usr/bin/gfxdemo')
         install(PROGRAMS / 'dtach', tree / 'usr/bin/dtach')
         install(PROGRAMS / 'dtach-b027c27b2439081064d07a86883c8e0b20a183c9/COPYING',
