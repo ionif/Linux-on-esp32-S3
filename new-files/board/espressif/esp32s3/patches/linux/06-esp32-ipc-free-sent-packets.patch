@@ -1,0 +1,94 @@
+diff -Naur a/drivers/misc/esp32-ipc.c b/drivers/misc/esp32-ipc.c
+--- a/drivers/misc/esp32-ipc.c	2026-11-26 09:51:11
++++ b/drivers/misc/esp32-ipc.c	2026-11-26 09:51:11
+@@ -84,6 +84,17 @@
+ }
+ EXPORT_SYMBOL(esp32_ipc_tx);
+ 
++/* Read index of the Linux->firmware queue: entries before it have been consumed by the firmware. */
++u32 esp32_ipc_tx_read(void *ipc)
++{
++	struct esp32_ipc *hw = ipc;
++	u32 r = READ_ONCE(hw->hw_q[ESP32_IPC_WRITE_HW_Q].read);
++
++	rmb();
++	return r;
++}
++EXPORT_SYMBOL(esp32_ipc_tx_read);
++
+ static irqreturn_t esp32_ipc_irq_handler(int irq, void *dev)
+ {
+ 	struct esp32_ipc *hw = dev;
+diff -Naur a/drivers/net/wireless/espressif/esp32-ng/esp_shmem.c b/drivers/net/wireless/espressif/esp32-ng/esp_shmem.c
+--- a/drivers/net/wireless/espressif/esp32-ng/esp_shmem.c	2026-11-26 09:51:11
++++ b/drivers/net/wireless/espressif/esp32-ng/esp_shmem.c	2026-11-26 09:51:11
+@@ -33,6 +33,7 @@
+ 	struct esp_adapter adapter;
+ 	struct sk_buff_head rx_q[MAX_PRIORITY_QUEUES];
+ 	struct sk_buff_head tx_q;
++	spinlock_t tx_lock;	/* esp_wifi_shmem_handle_tx: IPC thread and writers */
+ 	void *ipc;
+ 	u32 ipc_addr;
+ 	bool esp_reset_after_module_load;
+@@ -52,6 +53,8 @@
+ 	return skb;
+ }
+ 
++static void esp_wifi_shmem_handle_tx(struct esp_wifi_shmem *hw, u32 tag);
++
+ static int write_packet(struct esp_adapter *adapter, struct sk_buff *skb)
+ {
+ 	u32 max_pkt_size = SHMEM_BUF_SIZE - sizeof(struct esp_payload_header);
+@@ -72,6 +75,13 @@
+ 		return -EPERM;
+ 	}
+ 
++	/*
++	 * Sent packets were only freed when the firmware sent Linux something (rx_batch_done), so a
++	 * one-way stream (/dev/epd pixels) piled up until memory ran out. Free what the firmware has
++	 * already consumed - the same test rx_batch_done applies.
++	 */
++	esp_wifi_shmem_handle_tx(hw, esp32_ipc_tx_read(hw->ipc));
++
+ 	if (esp32_ipc_tx(hw->ipc, hw->ipc_addr, skb->data, &cb->tag)) {
+ 		pr_debug("%s: write queue full\n", __func__);
+ 		if (cb->cb.priv)
+@@ -186,7 +196,9 @@
+ {
+ 	struct sk_buff *skb;
+ 	bool resumed = false;
++	unsigned long flags;
+ 
++	spin_lock_irqsave(&hw->tx_lock, flags);
+ 	while ((skb = skb_dequeue(&hw->tx_q))) {
+ 		struct esp_skb_shmem_cb *cb = (struct esp_skb_shmem_cb *)skb->cb;
+ 
+@@ -199,8 +211,9 @@
+ 				resumed = true;
+ 			}
+ 		}
+-		dev_kfree_skb(skb);
++		dev_kfree_skb_any(skb);
+ 	}
++	spin_unlock_irqrestore(&hw->tx_lock, flags);
+ }
+ 
+ static int esp_wifi_shmem_rx_handler(void *dev, void *data)
+@@ -229,6 +242,7 @@
+ 	for (i = 0; i < MAX_PRIORITY_QUEUES; ++i)
+ 		skb_queue_head_init(&hw->rx_q[i]);
+ 	skb_queue_head_init(&hw->tx_q);
++	spin_lock_init(&hw->tx_lock);
+ 
+ 	hw->ipc = platform_get_drvdata(to_platform_device(pdev->dev.parent));
+ 	ret = of_property_read_u32(pdev->dev.of_node, "reg", &hw->ipc_addr);
+diff -Naur a/include/linux/esp32-ipc-api.h b/include/linux/esp32-ipc-api.h
+--- a/include/linux/esp32-ipc-api.h	2026-11-26 09:51:11
++++ b/include/linux/esp32-ipc-api.h	2026-11-26 09:51:11
+@@ -9,5 +9,6 @@
+ 			  int (*rx)(void *p, void *data),
+ 			  void (*rx_batch_done)(void *p, u32 tag));
+ int esp32_ipc_tx(void *ipc, u32 addr, void *info, u32 *tag);
++u32 esp32_ipc_tx_read(void *ipc);
+ 
+ #endif
