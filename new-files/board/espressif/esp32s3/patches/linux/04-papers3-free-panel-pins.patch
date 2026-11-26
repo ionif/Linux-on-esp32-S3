@@ -1,0 +1,21 @@
+--- a/arch/xtensa/boot/dts/esp32s3-devkit-c1.dts	2026-11-26 03:10:57.539769215 +0000
++++ b/arch/xtensa/boot/dts/esp32s3-devkit-c1.dts	2026-11-26 03:10:57.557461757 +0000
+@@ -15,6 +15,8 @@
+ 		#address-cells = <1>;
+ 		#size-cells = <0>;
+ 		compatible = "i2c-gpio";
++		/* PaperS3: GPIO6/7 are e-paper data D0/D2, owned by core 0. */
++		status = "disabled";
+ 
+ 		sda-gpios = <&gpio0 6 (GPIO_ACTIVE_HIGH | GPIO_OPEN_DRAIN)>;
+ 		scl-gpios = <&gpio0 7 (GPIO_ACTIVE_HIGH | GPIO_OPEN_DRAIN)>;
+@@ -92,7 +94,8 @@
+ &spi2 {
+ 	pinctrl-0 = <&spi2_pins>;
+ 	pinctrl-names = "default";
+-	status = "ok";
++	/* PaperS3: GPIO10-13 are e-paper D7/D5/D3/SDCE; SD slot is on 47/39/38/40. */
++	status = "disabled";
+ 
+ 	mmc_spi@0 {
+ 		compatible = "mmc-spi-slot";
