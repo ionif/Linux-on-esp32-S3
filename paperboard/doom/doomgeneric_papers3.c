@@ -13,8 +13,8 @@
 //   1-7 weapons  y n menu answers; any other printable key goes through as itself.
 //
 // Environment: DOOM_GAMMA (default 0.55; lower = brighter), DOOM_FRAME_MS, DOOM_HOLD_MS.
-// Defaults: the IWAD is looked for in /home/doom (DOOMWADDIR), and the zone is 2048 KiB unless -kb or
-// -mb is given (no MMU: the zone is one contiguous block out of 8 MB shared with Linux and Wi-Fi).
+// Defaults: the IWAD is looked for in /home/doom (DOOMWADDIR), and the zone is 2048 KiB in all unless
+// -kb or -mb is given (no MMU: -kb takes it in chunks of up to 1 MB; see doomgeneric-papers3.patch).
 #include <errno.h>
 #include <fcntl.h>
 #include <math.h>
@@ -200,6 +200,11 @@ int main(int argc,char** argv) {
     // is shared with the shell, which would inherit it after Doom exits.
     if(!isatty(STDIN_FILENO))fcntl(STDIN_FILENO,F_SETFL,fcntl(STDIN_FILENO,F_GETFL)|O_NONBLOCK);
     setenv("DOOMWADDIR","/home/doom",0);
+    // Page cache (e.g. a recently read WAD) holds RAM the zone needs: drop it (root only; harmless
+    // otherwise). The zone is taken in chunks, but bigger free blocks mean fewer of them.
+    sync();
+    int dc=open("/proc/sys/vm/drop_caches",O_WRONLY);
+    if(dc>=0){if(write(dc,"3\n",2)<0){}close(dc);}
     int has_zone=0;
     for(int i=1;i<argc;++i)if(!strcmp(argv[i],"-kb")||!strcmp(argv[i],"-mb"))has_zone=1;
     static char* args[64];
