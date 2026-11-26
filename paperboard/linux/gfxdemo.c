@@ -6,7 +6,8 @@
 //   q (or Ctrl-C) quits early; the terminal comes back either way. Prints frames per second.
 // Protocol (see pb_console.c): ESC]pbgfx=1 BEL enters pixel mode; each write of
 // "ESC _ p x" + u16 x0, u8 yb, u8 nb, u16 ncols + ncols*nb bytes draws portrait columns
-// x0.. (byte j bit k = pixel y=(yb+j)*8+k, 1 = black); ESC]pbgfx=0 BEL returns to the terminal.
+// x0.. (byte j bit k = pixel y=(yb+j)*8+k, 1 = black); ESC]pbsync BEL ends a frame (core 0 shows
+// the newest finished frame once the previous one has settled); ESC]pbgfx=0 BEL returns to the terminal.
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
@@ -99,6 +100,7 @@ int main(int argc,char** argv) {
             rect(bx,by,64,64,1);
         }
         if(flush()){perror("write /dev/epd");break;}
+        ctl("\033]pbsync\007");   // end of frame: core 0 shows it once the previous one has settled
         ++frames;
         if(key_quit())break;
         if(fps>0){double wait=t0+frames/fps-now();if(wait>0){struct timespec ts={(time_t)wait,(long)((wait-(time_t)wait)*1e9)};nanosleep(&ts,NULL);}}

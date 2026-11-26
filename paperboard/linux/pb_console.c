@@ -45,6 +45,7 @@ void pb_console_write(const uint8_t* data,size_t len);
 //   ESC ] pbcols=N BEL  terminal width 68 (7-px cells) or 80 (6-px cells, 5x7 font); see termwidth
 //   ESC ] pbpoweroff BEL  finish drawing, power the panel down, pulse the PaperS3 power-hold pin
 //   ESC ] pbgfx=N BEL   engine: 1 = pixel mode (ESC _ px packets draw the window), 0 = terminal
+//   ESC ] pbsync BEL    engine, pixel mode: end of frame; shown once the previous frame has settled
 static volatile int req_clk, req_clk_msg, req_rot=-1, req_win=-1, req_swap=-1, req_cols=-1;
 static volatile bool req_mem, req_clear, eng_wanted=true, req_poweroff;
 static volatile int64_t req_poweroff_at;
@@ -432,6 +433,7 @@ static void e_state_white(void) {   // panel window is white and settled
     memset(eC,0,E_PLANE*4);memset(eM,0,E_PLANE*4);
     memset(e_rowcnt,0,sizeof(e_rowcnt));memset(e_tidycnt,0,sizeof(e_tidycnt));for(int r=0;r<E_WROWS;++r)e_dirty[r]=1;
 }
+static void e_gfx_apply(void);   // pixel mode, below
 static void e_task_fn(void* arg) {
     (void)arg;
     int64_t idle_since=esp_timer_get_time();
@@ -456,6 +458,7 @@ static void e_task_fn(void* arg) {
             idle_since=esp_timer_get_time();
         }
         kb_service();
+        e_gfx_apply();
         bool any=kb_full_frames>0||kb_rect_frames>0;
         for(int r=0;r<E_WROWS && !any;++r)any=e_dirty[r]||e_rowcnt[r]||e_tidycnt[r];
         if(req_poweroff && (!any || esp_timer_get_time()-req_poweroff_at>3000000)) {
@@ -680,36 +683,69 @@ static void e_render(const PbTerminal* t) {
 // its text but stops drawing. ESC ] pbgfx=0 BEL: back to the terminal, redrawn in full.
 // Pixel packet = one /dev/epd write: "ESC _ p x", u16 x0, u8 yb, u8 nb, u16 ncols (little endian),
 // then ncols columns of nb bytes. Column i is portrait x = x0+i; bit k of its byte j is the pixel at
-// portrait y = (yb+j)*8+k; 1 = black. A portrait column is one engine row, so a column copies
-// straight into the target plane; only columns that differ are marked for pushing.
-static volatile bool e_gfx, req_term_redraw;
-static unsigned gfx_pkts, gfx_cols, gfx_bad;
+// portrait y = (yb+j)*8+k; 1 = black. A portrait column is one engine row.
+// Packets draw into a staging plane (eP, same layout as eT). ESC ] pbsync BEL ends a frame: the
+// engine copies the staged frame into eT once every row of the previous frame has finished its
+// pushes, so the panel only shows settled frames (smear test: a frame interval shorter than the
+// 4-push drive time smears; fewer pushes give faint blacks). Frames finished while one is still
+// driving are merged: the newest wins. Without the staging plane (no SRAM) packets go to eT.
+static volatile bool e_gfx, req_term_redraw, gfx_commit;
+static uint32_t* eP;
+static unsigned gfx_pkts, gfx_cols, gfx_bad, gfx_syncs, gfx_shown;
+static void e_px_in(uint32_t* plane,int r,int c,int on) {
+    uint8_t* p=(uint8_t*)plane+r*E_SW*4+(c>>3);uint8_t m=(uint8_t)(1u<<(c&7));
+    if(on)*p|=m;else *p&=(uint8_t)~m;
+}
 static bool pb_pixels(const uint8_t* d,size_t n) {
     if(n<10 || d[0]!=0x1b || d[1]!='_' || d[2]!='p' || d[3]!='x')return false;
     if(!e_on || !e_gfx){++gfx_bad;return true;}
     unsigned x0=d[4]|(unsigned)d[5]<<8, yb=d[6], nb=d[7], nc=d[8]|(unsigned)d[9]<<8;
     const uint8_t* p=d+10;
     if(!nb || n-10<(size_t)nc*nb || (yb+nb)*8>E_WCOLS || x0+nc>E_WROWS){++gfx_bad;return true;}
+    uint32_t* plane=eP?eP:eT;
     for(unsigned i=0;i<nc;++i,p+=nb) {
         int px=(int)(x0+i), r=(e_rot&1)?(E_WROWS-1-px):px;
-        uint8_t* row=(uint8_t*)eT+r*E_SW*4;
+        uint8_t* row=(uint8_t*)plane+r*E_SW*4;
         if(!(e_rot&2)) {
             if(!memcmp(row+yb,p,nb))continue;
             memcpy(row+yb,p,nb);
         } else {
-            for(unsigned b=0;b<nb*8;++b)e_px(r,E_WCOLS-1-(int)(yb*8+b),(p[b>>3]>>(b&7))&1);
+            for(unsigned b=0;b<nb*8;++b)e_px_in(plane,r,E_WCOLS-1-(int)(yb*8+b),(p[b>>3]>>(b&7))&1);
         }
-        e_dirty[r]=1;++gfx_cols;
+        if(!eP)e_dirty[r]=1;
+        ++gfx_cols;
     }
     ++gfx_pkts;
-    if(e_task)xTaskNotifyGive(e_task);
+    if(!eP && e_task)xTaskNotifyGive(e_task);
     return true;
+}
+// Engine task: show the staged frame if one is complete and the previous one has settled.
+static void e_gfx_apply(void) {
+    if(!gfx_commit || !e_gfx || !eP)return;
+    for(int r=0;r<E_WROWS;++r)if(e_dirty[r]||e_rowcnt[r])return;
+    gfx_commit=false;
+    for(int r=0;r<E_WROWS;++r) {
+        uint32_t *src=eP+r*E_SW, *dst=eT+r*E_SW;
+        if(memcmp(src,dst,E_SW*4)){memcpy(dst,src,E_SW*4);e_dirty[r]=1;}
+    }
+    ++gfx_shown;
 }
 static void pb_gfx(bool on) {   // IPC task: same task as the pixel packets, so ordering holds
     if(!e_on || on==e_gfx)return;
+    if(on) {
+        // Staging plane: allocated on first use and kept (freeing it could race the engine).
+        if(!eP)eP=heap_caps_aligned_calloc(4,1,E_PLANE*4,MALLOC_CAP_INTERNAL|MALLOC_CAP_8BIT);
+        if(eP)memset(eP,0,E_PLANE*4);
+        gfx_commit=false;
+        memset(eT,0,E_PLANE*4);for(int r=0;r<E_WROWS;++r)e_dirty[r]=1;
+    }
     e_gfx=on;
-    if(on){memset(eT,0,E_PLANE*4);for(int r=0;r<E_WROWS;++r)e_dirty[r]=1;}
-    else req_term_redraw=true;
+    if(!on)req_term_redraw=true;
+}
+static void pb_gfx_sync(void) {
+    if(!e_on || !e_gfx)return;
+    ++gfx_syncs;gfx_commit=true;
+    if(e_task)xTaskNotifyGive(e_task);
 }
 static bool e_start(char* msg,size_t n,bool clean) {
     // Clean full refresh with epdiy (skipped right after boot, which just did one), then hand the
@@ -752,9 +788,9 @@ static void pb_mem_line(char* out,size_t n) {
              (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_DMA));
     if(len<0||(size_t)len>=n)return;
     if(e_on)snprintf(out+len,n-len,"[eng] clk=%dMHz frames=%u last %u rows %u us push=%d tidy=%dms/%u rot=%d win=%d dropped=%u keys-dropped=%u\r\n"
-                     "[gfx] mode=%d packets=%u columns=%u rejected=%u\r\n",
+                     "[gfx] mode=%d staged=%d packets=%u columns=%u rejected=%u frames %u sent %u shown\r\n",
                      e_clk,e_frames,e_rows_last,(unsigned)e_frame_us,e_push_frames,e_tidy_ms,e_tidies,e_rot,e_col0,dropped_chunks,kb_dropped,
-                     e_gfx?1:0,gfx_pkts,gfx_cols,gfx_bad);
+                     e_gfx?1:0,eP?1:0,gfx_pkts,gfx_cols,gfx_bad,gfx_syncs,gfx_shown);
     else snprintf(out+len,n-len,"[epd] clk=%dMHz last update %u rows in %u ms, draw errors=%u\r\n",
                   cur_clk,last_rows,(unsigned)(last_update_us/1000),err_count);
 }
@@ -775,6 +811,7 @@ static bool pb_control(const uint8_t* d,size_t n) {
     else if(m>7 && !memcmp(p,"frames=",7)){int v=pb_num(d,11,n-1);if(v>=1&&v<=15)e_push_frames=v;}
     else if(m>5 && !memcmp(p,"tidy=",5)){int v=pb_num(d,9,n-1);e_tidy_ms=v>60000?60000:v;}
     else if(m>4 && !memcmp(p,"gfx=",4))pb_gfx(pb_num(d,8,n-1)!=0);
+    else if(m==4 && !memcmp(p,"sync",4))pb_gfx_sync();
     else if(m>4 && !memcmp(p,"eng=",4)){eng_wanted=pb_num(d,8,n-1)!=0;if(eng_wanted&&!e_on)e_tried=false;}
     return true;
 }
