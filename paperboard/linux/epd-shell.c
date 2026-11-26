@@ -32,7 +32,9 @@ int main(int argc,char** argv) {
     char slave[128];
     pid_t child;
     struct winsize size={.ws_row=27,.ws_col=68,.ws_xpixel=476,.ws_ypixel=432};
-    display=open("/dev/epd",O_WRONLY|O_CLOEXEC);
+    // Read-write: the on-screen keyboard sends its keys back through /dev/epd.
+    display=open("/dev/epd",O_RDWR|O_CLOEXEC);
+    if(display<0)display=open("/dev/epd",O_WRONLY|O_CLOEXEC);
     if(display<0){perror("/dev/epd (Paperboard kernel/firmware required)");return 1;}
     master=posix_openpt(O_RDWR|O_NOCTTY|O_CLOEXEC);
     if(master<0||grantpt(master)||unlockpt(master)||ptsname_r(master,slave,sizeof(slave))) {
@@ -64,10 +66,10 @@ int main(int argc,char** argv) {
     }
     if(child<0){perror("vfork");return 1;}
     if(write_all(display,"\033[2J\033[H",7)) {perror("clear display");stopped=1;}
-    struct pollfd fds[2]={{STDIN_FILENO,POLLIN,0},{master,POLLIN,0}};
+    struct pollfd fds[3]={{STDIN_FILENO,POLLIN,0},{master,POLLIN,0},{display,POLLIN,0}};
     while(!stopped) {
         char buf[512];
-        int ret=poll(fds,2,-1);
+        int ret=poll(fds,3,-1);
         if(ret<0){if(errno==EINTR)continue;perror("poll");break;}
         if(fds[1].revents&(POLLIN|POLLHUP|POLLERR)) {
             ssize_t n=read(master,buf,sizeof(buf));
@@ -79,6 +81,11 @@ int main(int argc,char** argv) {
             if(n<=0)break;
             if(write_all(master,buf,n))break;
         }
+        if(fds[2].revents&POLLIN) {   // on-screen keyboard keys
+            ssize_t n=read(display,buf,sizeof(buf));
+            if(n>0){if(write_all(master,buf,n))break;}
+            else if(n<0&&errno!=EINTR&&errno!=EAGAIN)fds[2].fd=-1;   // older kernel: no keyboard input
+        } else if(fds[2].revents&(POLLERR|POLLNVAL))fds[2].fd=-1;
     }
     close(master);close(display);restore();raw=0;
     // Closing the PTY hangs up the child. Also cover programs ignoring SIGHUP.

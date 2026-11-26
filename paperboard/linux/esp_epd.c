@@ -1,11 +1,15 @@
 // SPDX-License-Identifier: GPL-2.0-only
 // Text stream transport. This is not a framebuffer device.
+// Writes go to the core-0 panel console; reads return keys from the on-screen keyboard.
 #include <linux/module.h>
 #include <linux/miscdevice.h>
 #include <linux/fs.h>
 #include <linux/uaccess.h>
 #include <linux/mutex.h>
 #include <linux/delay.h>
+#include <linux/poll.h>
+#include <linux/skbuff.h>
+#include <linux/wait.h>
 #include "esp.h"
 #include "utils.h"
 #include "esp_api.h"
@@ -13,6 +17,40 @@
 static DEFINE_MUTEX(epd_lock);
 static struct esp_adapter *epd_adapter;
 static bool registered;
+#define EPD_RX_MAX 64
+static struct sk_buff_head epd_rxq;
+static DECLARE_WAIT_QUEUE_HEAD(epd_rx_wait);
+// Called from the esp32-ng RX path with the payload header already pulled and the skb trimmed to
+// the payload length: bytes from the on-screen keyboard on core 0.
+void esp_epd_rx(struct sk_buff *skb)
+{
+    if(!skb)return;
+    if(!registered||skb_queue_len(&epd_rxq)>=EPD_RX_MAX){dev_kfree_skb_any(skb);return;}
+    skb_queue_tail(&epd_rxq,skb);
+    wake_up_interruptible(&epd_rx_wait);
+}
+static ssize_t epd_read(struct file *file,char __user *buf,size_t count,loff_t *pos)
+{
+    struct sk_buff *skb;
+    size_t len;
+    int ret;
+    if(!count)return 0;
+    while(!(skb=skb_dequeue(&epd_rxq))) {
+        if(file->f_flags&O_NONBLOCK)return -EAGAIN;
+        ret=wait_event_interruptible(epd_rx_wait,!skb_queue_empty(&epd_rxq));
+        if(ret)return ret;
+    }
+    len=min(count,(size_t)skb->len);
+    if(copy_to_user(buf,skb->data,len)){dev_kfree_skb_any(skb);return -EFAULT;}
+    if(len<skb->len){skb_pull(skb,len);skb_queue_head(&epd_rxq,skb);}
+    else dev_kfree_skb_any(skb);
+    return len;
+}
+static __poll_t epd_poll(struct file *file,poll_table *wait)
+{
+    poll_wait(file,&epd_rx_wait,wait);
+    return (skb_queue_empty(&epd_rxq)?0:(EPOLLIN|EPOLLRDNORM))|EPOLLOUT|EPOLLWRNORM;
+}
 static ssize_t epd_write(struct file *file,const char __user *data,size_t count,loff_t *pos)
 {
     struct esp_payload_header *hdr;
@@ -53,7 +91,7 @@ done:
     mutex_unlock(&epd_lock);return ret;
 }
 static const struct file_operations epd_ops={
-    .owner=THIS_MODULE,.write=epd_write,.llseek=no_llseek,
+    .owner=THIS_MODULE,.write=epd_write,.read=epd_read,.poll=epd_poll,.llseek=no_llseek,
 };
 static struct miscdevice epd_device={
     .minor=MISC_DYNAMIC_MINOR,.name="epd",.fops=&epd_ops,.mode=0600,
@@ -62,6 +100,7 @@ int esp_epd_init(struct esp_adapter *adapter)
 {
     int ret;
     mutex_lock(&epd_lock);
+    skb_queue_head_init(&epd_rxq);
     ret=misc_register(&epd_device);
     if(!ret){epd_adapter=adapter;registered=true;}
     mutex_unlock(&epd_lock);
@@ -71,4 +110,5 @@ void esp_epd_deinit(void)
 {
     mutex_lock(&epd_lock);epd_adapter=NULL;mutex_unlock(&epd_lock);
     if(registered){misc_deregister(&epd_device);registered=false;}
+    skb_queue_purge(&epd_rxq);
 }

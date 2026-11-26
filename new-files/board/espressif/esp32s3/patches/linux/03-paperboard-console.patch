@@ -1,7 +1,7 @@
-diff --git a/drivers/net/wireless/espressif/esp32-ng/adapter.h b/drivers/net/wireless/espressif/esp32-ng/adapter.h
+diff -Naur a/drivers/net/wireless/espressif/esp32-ng/adapter.h b/drivers/net/wireless/espressif/esp32-ng/adapter.h
 --- a/drivers/net/wireless/espressif/esp32-ng/adapter.h
 +++ b/drivers/net/wireless/espressif/esp32-ng/adapter.h
-@@ -51,6 +51,7 @@
+@@ -55,6 +55,7 @@
  	ESP_INTERNAL_IF,
  	ESP_TEST_IF,
  	ESP_BLE_PROV_IF,
@@ -9,23 +9,24 @@ diff --git a/drivers/net/wireless/espressif/esp32-ng/adapter.h b/drivers/net/wir
  	ESP_MAX_IF,
  };
  
-diff --git a/drivers/net/wireless/espressif/esp32-ng/esp_api.h b/drivers/net/wireless/espressif/esp32-ng/esp_api.h
+diff -Naur a/drivers/net/wireless/espressif/esp32-ng/esp_api.h b/drivers/net/wireless/espressif/esp32-ng/esp_api.h
 --- a/drivers/net/wireless/espressif/esp32-ng/esp_api.h
 +++ b/drivers/net/wireless/espressif/esp32-ng/esp_api.h
-@@ -22,6 +22,9 @@
+@@ -27,6 +27,10 @@
  struct sk_buff *esp_alloc_skb(u32 len);
  int esp_send_packet(struct esp_adapter *adapter, struct sk_buff *skb);
  
 +int esp_epd_init(struct esp_adapter *adapter);
 +void esp_epd_deinit(void);
++void esp_epd_rx(struct sk_buff *skb);
 +
  int esp_ble_prov_init(struct esp_adapter *adapter);
  void esp_ble_prov_deinit(void);
  void esp_ble_prov_rx(struct sk_buff *skb);
-diff --git a/drivers/net/wireless/espressif/esp32-ng/main.c b/drivers/net/wireless/espressif/esp32-ng/main.c
+diff -Naur a/drivers/net/wireless/espressif/esp32-ng/main.c b/drivers/net/wireless/espressif/esp32-ng/main.c
 --- a/drivers/net/wireless/espressif/esp32-ng/main.c
 +++ b/drivers/net/wireless/espressif/esp32-ng/main.c
-@@ -468,6 +468,8 @@
+@@ -489,6 +489,8 @@
  	RET_ON_FAIL(esp_add_network_ifaces(adapter));
  
  	esp_ble_prov_init(adapter);
@@ -42,7 +43,19 @@ diff --git a/drivers/net/wireless/espressif/esp32-ng/main.c b/drivers/net/wirele
  	esp_stop_network_ifaces(adapter);
  #ifdef CONFIG_ESP32_BT
  	/* BT may have been initialized after fw bootup event, deinit it */
-diff --git a/drivers/net/wireless/espressif/esp32-ng/Makefile b/drivers/net/wireless/espressif/esp32-ng/Makefile
+@@ -795,6 +798,11 @@
+ 	} else if (payload_header->if_type == ESP_BLE_PROV_IF) {
+ 		esp_ble_prov_rx(skb);
+ 		return;
++	} else if (payload_header->if_type == ESP_EPD_IF) {
++		/* on-screen keyboard keys from core 0 (header already pulled) */
++		skb_trim(skb, len);
++		esp_epd_rx(skb);
++		return;
+ 	} else if (payload_header->if_type == ESP_TEST_IF) {
+ #if TEST_RAW_TP
+ 		if (raw_tp_mode != 0) {
+diff -Naur a/drivers/net/wireless/espressif/esp32-ng/Makefile b/drivers/net/wireless/espressif/esp32-ng/Makefile
 --- a/drivers/net/wireless/espressif/esp32-ng/Makefile
 +++ b/drivers/net/wireless/espressif/esp32-ng/Makefile
 @@ -1,5 +1,5 @@
@@ -52,19 +65,22 @@ diff --git a/drivers/net/wireless/espressif/esp32-ng/Makefile b/drivers/net/wire
  esp32-wifi-$(CONFIG_ESP32_BT)		+= esp_bt.o
  esp32-wifi-$(CONFIG_ESP32_WIFI_SPI)	+= esp_spi.o
  esp32-wifi-$(CONFIG_ESP32_WIFI_SDIO)	+= esp_sdio.o
-diff --git a/drivers/net/wireless/espressif/esp32-ng/esp_epd.c b/drivers/net/wireless/espressif/esp32-ng/esp_epd.c
-new file mode 100644
+diff -Naur a/drivers/net/wireless/espressif/esp32-ng/esp_epd.c b/drivers/net/wireless/espressif/esp32-ng/esp_epd.c
 --- /dev/null
 +++ b/drivers/net/wireless/espressif/esp32-ng/esp_epd.c
-@@ -0,0 +1,74 @@
+@@ -0,0 +1,114 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +// Text stream transport. This is not a framebuffer device.
++// Writes go to the core-0 panel console; reads return keys from the on-screen keyboard.
 +#include <linux/module.h>
 +#include <linux/miscdevice.h>
 +#include <linux/fs.h>
 +#include <linux/uaccess.h>
 +#include <linux/mutex.h>
 +#include <linux/delay.h>
++#include <linux/poll.h>
++#include <linux/skbuff.h>
++#include <linux/wait.h>
 +#include "esp.h"
 +#include "utils.h"
 +#include "esp_api.h"
@@ -72,6 +88,40 @@ new file mode 100644
 +static DEFINE_MUTEX(epd_lock);
 +static struct esp_adapter *epd_adapter;
 +static bool registered;
++#define EPD_RX_MAX 64
++static struct sk_buff_head epd_rxq;
++static DECLARE_WAIT_QUEUE_HEAD(epd_rx_wait);
++// Called from the esp32-ng RX path with the payload header already pulled and the skb trimmed to
++// the payload length: bytes from the on-screen keyboard on core 0.
++void esp_epd_rx(struct sk_buff *skb)
++{
++    if(!skb)return;
++    if(!registered||skb_queue_len(&epd_rxq)>=EPD_RX_MAX){dev_kfree_skb_any(skb);return;}
++    skb_queue_tail(&epd_rxq,skb);
++    wake_up_interruptible(&epd_rx_wait);
++}
++static ssize_t epd_read(struct file *file,char __user *buf,size_t count,loff_t *pos)
++{
++    struct sk_buff *skb;
++    size_t len;
++    int ret;
++    if(!count)return 0;
++    while(!(skb=skb_dequeue(&epd_rxq))) {
++        if(file->f_flags&O_NONBLOCK)return -EAGAIN;
++        ret=wait_event_interruptible(epd_rx_wait,!skb_queue_empty(&epd_rxq));
++        if(ret)return ret;
++    }
++    len=min(count,(size_t)skb->len);
++    if(copy_to_user(buf,skb->data,len)){dev_kfree_skb_any(skb);return -EFAULT;}
++    if(len<skb->len){skb_pull(skb,len);skb_queue_head(&epd_rxq,skb);}
++    else dev_kfree_skb_any(skb);
++    return len;
++}
++static __poll_t epd_poll(struct file *file,poll_table *wait)
++{
++    poll_wait(file,&epd_rx_wait,wait);
++    return (skb_queue_empty(&epd_rxq)?0:(EPOLLIN|EPOLLRDNORM))|EPOLLOUT|EPOLLWRNORM;
++}
 +static ssize_t epd_write(struct file *file,const char __user *data,size_t count,loff_t *pos)
 +{
 +    struct esp_payload_header *hdr;
@@ -112,7 +162,7 @@ new file mode 100644
 +    mutex_unlock(&epd_lock);return ret;
 +}
 +static const struct file_operations epd_ops={
-+    .owner=THIS_MODULE,.write=epd_write,.llseek=no_llseek,
++    .owner=THIS_MODULE,.write=epd_write,.read=epd_read,.poll=epd_poll,.llseek=no_llseek,
 +};
 +static struct miscdevice epd_device={
 +    .minor=MISC_DYNAMIC_MINOR,.name="epd",.fops=&epd_ops,.mode=0600,
@@ -121,6 +171,7 @@ new file mode 100644
 +{
 +    int ret;
 +    mutex_lock(&epd_lock);
++    skb_queue_head_init(&epd_rxq);
 +    ret=misc_register(&epd_device);
 +    if(!ret){epd_adapter=adapter;registered=true;}
 +    mutex_unlock(&epd_lock);
@@ -130,4 +181,5 @@ new file mode 100644
 +{
 +    mutex_lock(&epd_lock);epd_adapter=NULL;mutex_unlock(&epd_lock);
 +    if(registered){misc_deregister(&epd_device);registered=false;}
++    skb_queue_purge(&epd_rxq);
 +}

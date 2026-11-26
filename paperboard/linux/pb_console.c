@@ -21,6 +21,10 @@
 #include "terminal.h"
 #include "driver/gpio.h"
 #include "driver/i2c.h"
+#include <stdlib.h>
+#include "interface.h"   // esp-hosted: interface_buffer_handle_t
+#include "adapter.h"     // esp-hosted: ESP_EPD_IF, PRIO_Q_MID
+extern QueueHandle_t to_host_queue[MAX_PRIORITY_QUEUES];
 #define PB_FONT_STORAGE   // second copy of the 8x8 font stays in flash (terminal.c keeps one in DRAM)
 #include "font8x8_basic.h"
 
@@ -324,8 +328,19 @@ static void kb_row(int px,uint8_t* out) {
         *out++=(uint8_t)v;*out++=(uint8_t)(v>>8);
     }
 }
-static void kb_emit(const char* s,size_t n) {   // step 1: into the panel console (step 2: to Linux)
-    pb_console_write((const uint8_t*)s,n);
+// Key bytes go to Linux on the panel's own interface (ESP_EPD_IF); the /dev/epd driver queues them
+// and epd-shell feeds them to the shell, which echoes them back to the panel like any typing.
+static unsigned kb_dropped;
+static void kb_emit(const char* s,size_t n) {
+    if(!n || !to_host_queue[PRIO_Q_MID]){++kb_dropped;return;}
+    uint8_t* buf=malloc(n);
+    if(!buf){++kb_dropped;return;}
+    memcpy(buf,s,n);
+    interface_buffer_handle_t h;
+    memset(&h,0,sizeof(h));
+    h.if_type=ESP_EPD_IF;h.if_num=0;h.payload_len=(uint16_t)n;h.payload=buf;
+    h.wlan_buf_handle=buf;h.free_buf_handle=free;
+    if(xQueueSend(to_host_queue[PRIO_Q_MID],&h,pdMS_TO_TICKS(20))!=pdTRUE){free(buf);++kb_dropped;}
 }
 static void kb_press(int i) {
     const KbKey* k=&kb_keys[i];
@@ -677,8 +692,8 @@ static void pb_mem_line(char* out,size_t n) {
              (unsigned)heap_caps_get_largest_free_block(in),(unsigned)heap_caps_get_free_size(MALLOC_CAP_DMA),
              (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_DMA));
     if(len<0||(size_t)len>=n)return;
-    if(e_on)snprintf(out+len,n-len,"[eng] clk=%dMHz frames=%u last %u rows %u us push=%d tidy=%dms/%u rot=%d win=%d dropped=%u\r\n",
-                     e_clk,e_frames,e_rows_last,(unsigned)e_frame_us,e_push_frames,e_tidy_ms,e_tidies,e_rot,e_col0,dropped_chunks);
+    if(e_on)snprintf(out+len,n-len,"[eng] clk=%dMHz frames=%u last %u rows %u us push=%d tidy=%dms/%u rot=%d win=%d dropped=%u keys-dropped=%u\r\n",
+                     e_clk,e_frames,e_rows_last,(unsigned)e_frame_us,e_push_frames,e_tidy_ms,e_tidies,e_rot,e_col0,dropped_chunks,kb_dropped);
     else snprintf(out+len,n-len,"[epd] clk=%dMHz last update %u rows in %u ms, draw errors=%u\r\n",
                   cur_clk,last_rows,(unsigned)(last_update_us/1000),err_count);
 }
