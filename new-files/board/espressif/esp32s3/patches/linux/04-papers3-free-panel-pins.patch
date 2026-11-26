@@ -5,8 +5,8 @@
  	memory@0 {
  		device_type = "memory";
 -		reg = <0x3d800000 0x00800000>;
-+		/* PaperS3: top 136 KiB (0x3dfde000..0x3dffffff) belongs to the core-0 e-ink engine. */
-+		reg = <0x3d800000 0x007de000>;
++		/* PaperS3: top 56 KiB (0x3dff2000..0x3dffffff) belongs to the core-0 e-ink engine. */
++		reg = <0x3d800000 0x007f2000>;
  	};
  
  	i2c0 {

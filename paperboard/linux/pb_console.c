@@ -79,15 +79,16 @@ static const int e_data_pins[8]={6,14,7,12,9,11,8,10};
 #define E_WCOLS 432                    // window: 432 panel columns (portrait height)
 #define E_SW 14                        // plane words per row (432 bits -> 54 bytes, padded to 56)
 #define E_PLANE (E_WROWS*E_SW)
-#define E_PSRAM_BASE 0x3dfde000u       // top 136 KiB of PSRAM, cut from Linux's memory node (DT patch 04)
-_Static_assert(5*E_PLANE*4<=0x22000,"engine planes exceed the reserved PSRAM");
-static uint32_t *eT,*eC,*eK0,*eK1,*eK2;   // target, driven color, 3-bit push counter
+#define E_PSRAM_BASE 0x3dff2000u       // top 56 KiB of PSRAM, cut from Linux's memory node (DT patch 04)
+_Static_assert(2*E_PLANE*4<=0xE000,"engine planes exceed the reserved PSRAM");
+#define E_PUSH_FRAMES 4                // PaperBoy: push a changed pixel for 4 frames
+static uint32_t *eT,*eC;               // target image, image the panel holds (1 = black)
 static uint8_t *e_buf[2], *e_zero;
 static volatile bool e_dma_done=true;
 static esp_lcd_i80_bus_handle_t e_bus;
 static esp_lcd_panel_io_handle_t e_io;
 static volatile uint8_t e_dirty[E_WROWS];
-static uint8_t e_need[E_WROWS];
+static uint8_t e_rowcnt[E_WROWS];      // frames of pushing left per row
 static uint16_t e_lutb[256], e_lutw[256];
 static bool e_on, e_tried, e_powered;
 static int e_col0=432, e_rot=1, e_swap=0, e_clk=12, e_dc=-2;   // rot=1: un-mirrors text on the PaperS3 (user, first boot)
@@ -172,27 +173,21 @@ static esp_err_t e_bus_init(void) {
     e_zero=heap_caps_aligned_calloc(16,1,E_ROW_BYTES+16,MALLOC_CAP_DMA);
     return e_zero?ESP_OK:ESP_ERR_NO_MEM;
 }
-// One window row: advance the push state of its 432 pixels and write their 2-bit codes.
-// Returns whether any pixel in the row still needs pushing.
-static bool e_row(int r,uint8_t* out) {
-    uint32_t *t=eT+r*E_SW,*c=eC+r*E_SW,*a=eK0+r*E_SW,*b=eK1+r*E_SW,*d=eK2+r*E_SW;
-    uint32_t busy=0;
+// One window row: push the pixels where the target differs from what the panel holds (PaperBoy's
+// rule at row granularity: a changed row gets E_PUSH_FRAMES frames, then the panel is assumed to
+// hold the target). Two bit planes instead of per-pixel counters keep the PSRAM cut from Linux small.
+static void e_row(int r,uint8_t* out,bool last) {
+    uint32_t *t=eT+r*E_SW,*c=eC+r*E_SW;
     for(int w=0;w<E_SW;++w) {
-        uint32_t tv=t[w],av=a[w],bv=b[w],dv=d[w];
-        uint32_t chg=tv^c[w];                       // target moved: restart the 4-frame push
-        av&=~chg;bv&=~chg;dv&=~chg;
-        uint32_t drv=~dv;                           // counter < 4 -> still pushing
+        uint32_t tv=t[w], drv=tv^c[w];
         uint32_t blk=drv&tv, wht=drv&~tv;
-        uint32_t na=av^drv, k1=av&drv, nb=bv^k1, nd=dv|(bv&k1);
-        c[w]=tv;a[w]=na;b[w]=nb;d[w]=nd;
+        if(last)c[w]=tv;
         int nbytes=(w==E_SW-1)?2:4;
-        busy|=~nd&((w==E_SW-1)?0x0000ffffu:0xffffffffu);
         for(int j=0;j<nbytes;++j) {
             uint16_t v=e_lutb[(blk>>(8*j))&255]|e_lutw[(wht>>(8*j))&255];
             *out++=(uint8_t)v;*out++=(uint8_t)(v>>8);
         }
     }
-    return busy!=0;
 }
 static void e_frame_start(void) {
     gpio_set_level(E_GDCK,1);esp_rom_delay_us(7);gpio_set_level(E_GDSP,0);esp_rom_delay_us(10);
@@ -210,10 +205,10 @@ static void e_frame(void) {
     unsigned rows=0;int k=0;
     e_frame_start();
     for(int r=0;r<E_WROWS;++r) {
-        if(e_dirty[r]||e_need[r]) {
-            e_dirty[r]=0;
+        if(e_dirty[r]){e_dirty[r]=0;e_rowcnt[r]=E_PUSH_FRAMES;}   // (re)start the push
+        if(e_rowcnt[r]) {
             uint8_t* b=e_buf[k];
-            e_need[r]=e_row(r,b+e_col0/4);
+            e_row(r,b+e_col0/4,--e_rowcnt[r]==0);
             e_send(b);k^=1;++rows;
         } else e_send(e_zero);
     }
@@ -227,8 +222,8 @@ static void e_push(uint8_t code,int n) {
     for(int i=0;i<2;++i)memset(e_buf[i],0,E_ROW_BYTES);
 }
 static void e_state_white(void) {   // panel window is white and settled
-    memset(eC,0,E_PLANE*4);memset(eK0,0,E_PLANE*4);memset(eK1,0,E_PLANE*4);memset(eK2,0xff,E_PLANE*4);
-    memset(e_need,0,sizeof(e_need));for(int r=0;r<E_WROWS;++r)e_dirty[r]=1;
+    memset(eC,0,E_PLANE*4);
+    memset(e_rowcnt,0,sizeof(e_rowcnt));for(int r=0;r<E_WROWS;++r)e_dirty[r]=1;
 }
 static void e_task_fn(void* arg) {
     (void)arg;
@@ -252,7 +247,7 @@ static void e_task_fn(void* arg) {
             idle_since=esp_timer_get_time();
         }
         bool any=false;
-        for(int r=0;r<E_WROWS && !any;++r)any=e_dirty[r]||e_need[r];
+        for(int r=0;r<E_WROWS && !any;++r)any=e_dirty[r]||e_rowcnt[r];
         if(!any) {
             if(e_crumb_magic==E_CRUMB_MAGIC && esp_timer_get_time()-e_started_us>5000000)e_crumb_magic=0;
             if(e_powered && esp_timer_get_time()-idle_since>1000000)e_power(false);
@@ -311,7 +306,7 @@ static bool e_start(char* msg,size_t n) {
         snprintf(msg,n,"engine: bus init failed (%s); staying on epdiy\r\n",esp_err_to_name(err));
         e_crumb_magic=0;return false;
     }
-    e_crumb(4);eT=(uint32_t*)E_PSRAM_BASE;eC=eT+E_PLANE;eK0=eC+E_PLANE;eK1=eK0+E_PLANE;eK2=eK1+E_PLANE;
+    e_crumb(4);eT=(uint32_t*)E_PSRAM_BASE;eC=eT+E_PLANE;
     memset(eT,0,E_PLANE*4);e_state_white();
     e_crumb(5);e_build_luts();cur_clk=e_clk;e_shown_valid=false;
     if(xTaskCreatePinnedToCore(e_task_fn,"epd-engine",4096,NULL,1,&e_task,0)!=pdPASS) {
