@@ -9,8 +9,10 @@
 // 6 frames/s at the default 6 pushes). Frames are only converted every DOOM_FRAME_MS (default 120).
 // The picture sits at portrait y 64..363 of the 480x432 window.
 //
-// Input: stdin (the epd-shell PTY when started from the panel, or the USB console). The on-screen
-// keyboard sends only presses, so each key is held for DOOM_HOLD_MS (default 180) and released.
+// Input: stdin (the epd-shell PTY when started from the panel, or the USB console). Doom turns the
+// keyboard area into a game pad (ESC]pbpad=1): held buttons, press and release reported by core 0
+// as ESC G <'a'+id> / ESC G <'A'+id>, several at once. Plain keys (USB console, or the keyboard if
+// the pad is off) are still accepted; each is held for DOOM_HOLD_MS (default 180) and released.
 //   arrows move/turn  f fire  space use/open  , . strafe  Enter menu select  Esc menu  Tab map
 //   1-7 weapons  y n menu answers; any other printable key goes through as itself.
 //
@@ -33,6 +35,7 @@
 #include "doomgeneric.h"
 #include "doomkeys.h"
 #include "i_video.h"
+#include "m_controls.h"
 
 #define W 480                // window, portrait
 #define H 432
@@ -82,6 +85,7 @@ void DG_Init(void) {
     atexit(restore);
     signal(SIGINT,on_signal);signal(SIGTERM,on_signal);signal(SIGHUP,on_signal);
     ctl("\033]pbgfx=1\007");   // the window starts white; shown[] matches
+    ctl("\033]pbpad=1\007");   // game pad in the keyboard area (pbgfx=0 at exit restores the keyboard)
 }
 
 static void build_luma(void) {
@@ -223,12 +227,22 @@ static unsigned char map_char(unsigned char c) {
     default: return (c>='A'&&c<='Z')?(unsigned char)(c-'A'+'a'):c;
     }
 }
+// Game-pad button ids (pb_console.c pad_names) -> Doom keys.
+static const unsigned char pad_keys[14]={KEY_UPARROW,KEY_DOWNARROW,KEY_LEFTARROW,KEY_RIGHTARROW,KEY_FIRE,
+    KEY_USE,KEY_STRAFE_L,KEY_STRAFE_R,KEY_RSHIFT,KEY_ESCAPE,KEY_ENTER,KEY_TAB,'y',']'};
+static void pad_event(unsigned char c) {
+    int down=c>='a'&&c<'a'+14, id=down?c-'a':c-'A';
+    if(id<0||id>=14)return;
+    if(id==13)key_nextweapon=']';   // vanilla leaves next-weapon unbound; bind it on first use
+    push(down,pad_keys[id]);
+}
 static void read_input(void) {
     unsigned char buf[64];
     ssize_t n;
     while((n=read(STDIN_FILENO,buf,sizeof(buf)))>0) {
         for(ssize_t i=0;i<n;++i) {
             if(buf[i]==0x1b) {
+                if(i+2<n && buf[i+1]=='G'){pad_event(buf[i+2]);i+=2;continue;}
                 if(i+2<n && (buf[i+1]=='[' || buf[i+1]=='O')) {
                     unsigned char k=0;
                     switch(buf[i+2]){case 'A':k=KEY_UPARROW;break;case 'B':k=KEY_DOWNARROW;break;

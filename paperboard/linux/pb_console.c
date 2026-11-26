@@ -47,6 +47,7 @@ void pb_console_write(const uint8_t* data,size_t len);
 //   ESC ] pbgfx=N BEL   engine: 1 = pixel mode (ESC _ px packets draw the window), 0 = terminal
 //   ESC ] pbsync BEL    engine, pixel mode: end of frame; shown once the previous frame has settled
 //   ESC ] pbgfxframes=N BEL  engine, pixel mode: pushes per change (default 6; terminal uses pbframes)
+//   ESC ] pbpad=N BEL   engine, pixel mode: 1 = game-pad buttons in the keyboard area (see pad_names)
 static volatile int req_clk, req_clk_msg, req_rot=-1, req_win=-1, req_swap=-1, req_cols=-1;
 static volatile bool req_mem, req_clear, eng_wanted=true, req_poweroff;
 static volatile int64_t req_poweroff_at;
@@ -253,11 +254,21 @@ static void e_frame_end(void) {
 #define KB_DRAW_FRAMES 6
 #define KB_KEY_FRAMES 4
 static uint8_t kb_bmp[KB_HW][KB_HB];          // 1 = black; [portrait x/2][portrait y/2 as bits]
-enum { K_CHAR, K_SHIFT, K_CTRL, K_SYM, K_BKSP, K_ENTER, K_TAB, K_ESC, K_SPACE, K_LEFT, K_DOWN, K_UP, K_RIGHT };
+enum { K_CHAR, K_SHIFT, K_CTRL, K_SYM, K_BKSP, K_ENTER, K_TAB, K_ESC, K_SPACE, K_LEFT, K_DOWN, K_UP, K_RIGHT, K_PAD };
 typedef struct { int16_t x,y,w,h; uint8_t kind,row,col; } KbKey;
 static KbKey kb_keys[48];
 static int kb_nkeys, kb_layer;               // layer 0 lower, 1 upper (one-shot Shift), 2 symbols
 static bool kb_ctrl, kb_enabled;
+// Game pad (ESC]pbpad=1 BEL, pixel mode only): the keyboard area becomes held buttons. Each button
+// sends ESC G <'a'+id> when a finger lands on it and ESC G <'A'+id> when the last finger leaves it;
+// several fingers at once are fine (GT911 reports up to 5). Ids, for programs reading them:
+//   0 up 1 down 2 left 3 right 4 fire 5 use 6 strafe-left 7 strafe-right 8 run 9 esc 10 enter
+//   11 map 12 yes 13 next-weapon
+static const char* const pad_names[]={"^","v","<",">","FIRE","USE","<<",">>","RUN","Esc","Ent","Map","Y","Wpn"};
+static volatile bool kb_pad;                       // the pad layout is active
+static volatile int req_pad=-1;              // layout switch requested (engine task applies it)
+static volatile uint32_t pad_touch;          // buttons under fingers now (touch task)
+static uint32_t pad_held;                    // buttons reported to Linux as held (engine task)
 static const char* const kb_chars[3][4]={
     {"1234567890","qwertyuiop","asdfghjkl","zxcvbnm"},
     {"!@#$%^&*()","QWERTYUIOP","ASDFGHJKL","ZXCVBNM"},
@@ -270,6 +281,24 @@ static uint8_t kb_dbl[16];
 static void kb_add(int x,int y,int w,uint8_t kind,uint8_t row,uint8_t col) {
     if(kb_nkeys<(int)(sizeof(kb_keys)/sizeof(kb_keys[0])))
         kb_keys[kb_nkeys++]=(KbKey){(int16_t)x,(int16_t)y,(int16_t)w,KB_ROW_H,kind,row,col};
+}
+static void kb_add_box(int x,int y,int w,int h,int id) {
+    if(kb_nkeys<(int)(sizeof(kb_keys)/sizeof(kb_keys[0])))
+        kb_keys[kb_nkeys++]=(KbKey){(int16_t)x,(int16_t)y,(int16_t)w,(int16_t)h,(uint8_t)(K_PAD+id),0,0};
+}
+static void pad_layout(void) {   // portrait keyboard area 480 x 528
+    kb_nkeys=0;
+    static const int top[]={9,10,11,12,13};
+    for(int i=0;i<5;++i) kb_add_box(i*96,16,96,88,top[i]);
+    kb_add_box(112,120,104,104,0);              // d-pad
+    kb_add_box(8,224,104,104,2);
+    kb_add_box(216,224,104,104,3);
+    kb_add_box(112,328,104,104,1);
+    kb_add_box(336,120,140,160,4);              // fire
+    kb_add_box(336,288,140,144,5);              // use
+    kb_add_box(8,440,152,80,6);
+    kb_add_box(168,440,152,80,7);
+    kb_add_box(328,440,148,80,8);               // run
 }
 static void kb_layout(void) {
     kb_nkeys=0;
@@ -300,7 +329,8 @@ static const char* kb_label(const KbKey* k,char* buf) {
     case K_SHIFT: return "Sh"; case K_CTRL: return "Ct"; case K_SYM: return kb_layer==2?"ab":"#+";
     case K_BKSP: return "Bk"; case K_ENTER: return "En"; case K_TAB: return "Tb"; case K_ESC: return "Es";
     case K_SPACE: return ""; case K_LEFT: return "<"; case K_DOWN: return "v"; case K_UP: return "^";
-    default: return ">";
+    case K_RIGHT: return ">";
+    default: return pad_names[k->kind-K_PAD];
     }
 }
 // Draw one key at half resolution: 2-px gap, 1-px border, centered 8x8 label (16x16 on the panel).
@@ -314,6 +344,7 @@ static void kb_draw_key(int i,bool inv) {
         kb_set(hx,hy,border?1:fill);
     }
     char buf[2];const char* lab=kb_label(k,buf);
+    if(k->kind>=K_PAD)fill=inv;   // pad: dark while held
     int n=(int)strlen(lab), lx=(x0+x1)/2-n*4, ly=(y0+y1)/2-4;
     for(int c=0;c<n;++c) {
         unsigned ch=(unsigned char)lab[c];if(ch>=128)ch='?';
@@ -392,7 +423,32 @@ static void kb_press(int i) {
     kb_hl=i;kb_draw_key(i,true);kb_push_rect(k->x,k->y,k->x+k->w,k->y+k->h);
     kb_hl_until=esp_timer_get_time()+150000;
 }
+static void pad_service(void) {   // engine task: report held-button changes and show them
+    uint32_t now=kb_pad?pad_touch:0, diff=now^pad_held;
+    if(!diff)return;
+    char out[3*14];size_t n=0;
+    for(int id=0;id<14;++id) if(diff>>id&1) {
+        out[n++]=0x1b;out[n++]='G';out[n++]=(char)((now>>id&1)?'a'+id:'A'+id);
+    }
+    kb_emit(out,n);
+    pad_held=now;
+    for(int i=0;i<kb_nkeys;++i) {
+        const KbKey* k=&kb_keys[i];
+        if(k->kind<K_PAD || !(diff>>(k->kind-K_PAD)&1))continue;
+        kb_draw_key(i,(now>>(k->kind-K_PAD))&1);kb_push_rect(k->x,k->y,k->x+k->w,k->y+k->h);
+    }
+}
 static void kb_service(void) {    // engine task: apply presses and end highlights
+    if(req_pad>=0) {
+        bool want=req_pad!=0;req_pad=-1;
+        if(want!=kb_pad) {
+            pad_touch=0;pad_held=0;   // no release bytes: the program that wanted them has left
+            kb_pad=want;kb_hl=-1;
+            if(kb_pad)pad_layout();else{kb_layout();kb_layer=0;kb_ctrl=false;}
+            if(kb_enabled)kb_draw_all();
+        }
+    }
+    if(kb_pad){pad_service();return;}
     int i=kb_req_key;
     if(i>=0){kb_req_key=-1;if(kb_enabled&&i<kb_nkeys)kb_press(i);}
     if(kb_hl>=0 && esp_timer_get_time()>=kb_hl_until) {
@@ -737,6 +793,7 @@ static void e_gfx_apply(void) {
 }
 static void pb_gfx(bool on) {   // IPC task: same task as the pixel packets, so ordering holds
     if(!e_on || on==e_gfx)return;
+    if(!on)req_pad=0;   // the pad belongs to pixel mode
     if(on) {
         // Staging plane: allocated on first use and kept (freeing it could race the engine).
         if(!eP)eP=heap_caps_aligned_calloc(4,1,E_PLANE*4,MALLOC_CAP_INTERNAL|MALLOC_CAP_8BIT);
@@ -818,6 +875,7 @@ static bool pb_control(const uint8_t* d,size_t n) {
     else if(m>5 && !memcmp(p,"tidy=",5)){int v=pb_num(d,9,n-1);e_tidy_ms=v>60000?60000:v;}
     else if(m>4 && !memcmp(p,"gfx=",4))pb_gfx(pb_num(d,8,n-1)!=0);
     else if(m==4 && !memcmp(p,"sync",4))pb_gfx_sync();
+    else if(m>4 && !memcmp(p,"pad=",4)){if(e_gfx||!pb_num(d,8,n-1))req_pad=pb_num(d,8,n-1)!=0;}
     else if(m>4 && !memcmp(p,"eng=",4)){eng_wanted=pb_num(d,8,n-1)!=0;if(eng_wanted&&!e_on)e_tried=false;}
     return true;
 }
@@ -941,9 +999,20 @@ static void touch_task(void* arg) {
         if(tp_read(TP_REG_STATUS,&st,1)!=ESP_OK){vTaskDelay(pdMS_TO_TICKS(500));continue;}
         if(!(st&0x80))continue;
         unsigned n=st&0x0F;if(n>5)n=5;
-        uint8_t p[8]={0};
-        if(n && tp_read(TP_REG_POINT1,p,8)!=ESP_OK){tp_write(TP_REG_STATUS,0);continue;}
+        uint8_t p[40]={0};
+        if(n && tp_read(TP_REG_POINT1,p,8*n)!=ESP_OK){tp_write(TP_REG_STATUS,0);continue;}
         tp_write(TP_REG_STATUS,0);
+        if(kb_pad) {   // every finger counts while it stays down
+            uint32_t m=0;
+            for(unsigned j=0;j<n;++j) {
+                const uint8_t* q=p+8*j;
+                int key=kb_hit(q[1]|((q[2]&0x0F)<<8),q[3]|((q[4]&0x0F)<<8));
+                if(key>=0 && kb_keys[key].kind>=K_PAD)m|=1u<<(kb_keys[key].kind-K_PAD);
+            }
+            if(m!=pad_touch){pad_touch=m;if(e_task)xTaskNotifyGive(e_task);}
+            down=n>0;
+            continue;
+        }
         if(n) {
             if(!down) {   // a new touch: one key press (no auto-repeat yet)
                 int x=p[1]|((p[2]&0x0F)<<8), y=p[3]|((p[4]&0x0F)<<8);
