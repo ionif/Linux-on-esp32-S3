@@ -28,6 +28,7 @@ static PbTerminal current,shown;
 static bool dirty[PB_HEIGHT], batch[PB_HEIGHT];
 static QueueHandle_t queue;
 struct chunk { unsigned len; uint8_t bytes[128]; };
+void pb_console_write(const uint8_t* data,size_t len);
 
 // ---- Runtime controls, written by Linux straight to /dev/epd (never reach the terminal) ------
 //   ESC ] pbclk=N BEL   pixel clock in MHz (1..40); engine: rebuilds the bus between frames
@@ -208,23 +209,184 @@ static void e_frame_end(void) {
     for(int i=0;i<33;++i)e_send(e_zero);
     while(!e_dma_done){}
 }
+// ---- On-screen keyboard ------------------------------------------------------------------------
+// Below the terminal: portrait x 30..509 (the window's rows), y 432..959 (panel columns 432..959).
+// GT911 reports portrait coordinates directly (USB down: x 0..539 left->right, y 0..959 top->bottom).
+// The image is kept at half resolution (8 KB) and doubled when pushed; it is drawn once and only
+// re-pushed for a pressed key (inverted for ~150 ms) or a layer/modifier change. Only the engine
+// task touches it; the touch task posts key presses.
+#define KB_X0 30
+#define KB_Y0 432
+#define KB_W 480
+#define KB_H 528
+#define KB_HW (KB_W/2)
+#define KB_HB (KB_H/2/8)
+#define KB_TOP 24
+#define KB_ROW_H 96
+#define KB_DRAW_FRAMES 6
+#define KB_KEY_FRAMES 4
+static uint8_t kb_bmp[KB_HW][KB_HB];          // 1 = black; [portrait x/2][portrait y/2 as bits]
+enum { K_CHAR, K_SHIFT, K_CTRL, K_SYM, K_BKSP, K_ENTER, K_TAB, K_ESC, K_SPACE, K_LEFT, K_DOWN, K_UP, K_RIGHT };
+typedef struct { int16_t x,y,w,h; uint8_t kind,row,col; } KbKey;
+static KbKey kb_keys[48];
+static int kb_nkeys, kb_layer;               // layer 0 lower, 1 upper (one-shot Shift), 2 symbols
+static bool kb_ctrl, kb_enabled;
+static const char* const kb_chars[3][4]={
+    {"1234567890","qwertyuiop","asdfghjkl","zxcvbnm"},
+    {"!@#$%^&*()","QWERTYUIOP","ASDFGHJKL","ZXCVBNM"},
+    {"`~-_=+[]{}","\\|;:'\",./?","<>()@#$%&","!^*_,.?"}};
+static volatile int kb_req_key=-1;
+static int kb_hl=-1;
+static int64_t kb_hl_until;
+static int kb_full_frames, kb_rect_frames, kb_rx0, kb_rx1, kb_ry0, kb_ry1;
+static uint8_t kb_dbl[16];
+static void kb_add(int x,int y,int w,uint8_t kind,uint8_t row,uint8_t col) {
+    if(kb_nkeys<(int)(sizeof(kb_keys)/sizeof(kb_keys[0])))
+        kb_keys[kb_nkeys++]=(KbKey){(int16_t)x,(int16_t)y,(int16_t)w,KB_ROW_H,kind,row,col};
+}
+static void kb_layout(void) {
+    kb_nkeys=0;
+    for(int r=0;r<2;++r) for(int i=0;i<10;++i) kb_add(i*48,KB_TOP+r*KB_ROW_H,48,K_CHAR,(uint8_t)r,(uint8_t)i);
+    int y=KB_TOP+2*KB_ROW_H;
+    for(int i=0;i<9;++i) kb_add(i*48,y,48,K_CHAR,2,(uint8_t)i);
+    kb_add(432,y,48,K_ENTER,2,9);
+    y+=KB_ROW_H;
+    kb_add(0,y,72,K_SHIFT,3,0);
+    for(int i=0;i<7;++i) kb_add(72+i*48,y,48,K_CHAR,3,(uint8_t)i);
+    kb_add(408,y,72,K_BKSP,3,8);
+    y+=KB_ROW_H;
+    static const uint8_t bottom[]={K_CTRL,K_ESC,K_TAB,K_SYM};
+    for(int i=0;i<4;++i) kb_add(i*48,y,48,bottom[i],4,(uint8_t)i);
+    kb_add(192,y,96,K_SPACE,4,4);
+    static const uint8_t arrows[]={K_LEFT,K_DOWN,K_UP,K_RIGHT};
+    for(int i=0;i<4;++i) kb_add(288+i*48,y,48,arrows[i],4,(uint8_t)(5+i));
+    for(int v=0;v<16;++v){uint8_t d=0;for(int i=0;i<4;++i)if(v>>i&1)d|=(uint8_t)(3u<<(2*i));kb_dbl[v]=d;}
+}
+static void kb_set(int hx,int hy,int on) {
+    if(hx<0||hx>=KB_HW||hy<0||hy>=KB_HB*8)return;
+    uint8_t m=(uint8_t)(1u<<(hy&7));
+    if(on)kb_bmp[hx][hy>>3]|=m;else kb_bmp[hx][hy>>3]&=(uint8_t)~m;
+}
+static const char* kb_label(const KbKey* k,char* buf) {
+    switch(k->kind) {
+    case K_CHAR: buf[0]=kb_chars[kb_layer][k->row][k->col];buf[1]=0;return buf;
+    case K_SHIFT: return "Sh"; case K_CTRL: return "Ct"; case K_SYM: return kb_layer==2?"ab":"#+";
+    case K_BKSP: return "Bk"; case K_ENTER: return "En"; case K_TAB: return "Tb"; case K_ESC: return "Es";
+    case K_SPACE: return ""; case K_LEFT: return "<"; case K_DOWN: return "v"; case K_UP: return "^";
+    default: return ">";
+    }
+}
+// Draw one key at half resolution: 2-px gap, 1-px border, centered 8x8 label (16x16 on the panel).
+static void kb_draw_key(int i,bool inv) {
+    const KbKey* k=&kb_keys[i];
+    int x0=k->x/2+1, y0=k->y/2+1, x1=(k->x+k->w)/2-1, y1=(k->y+k->h)/2-1;
+    bool latched=(k->kind==K_SHIFT&&kb_layer==1)||(k->kind==K_CTRL&&kb_ctrl)||(k->kind==K_SYM&&kb_layer==2);
+    bool fill=inv^latched;
+    for(int hx=x0;hx<x1;++hx) for(int hy=y0;hy<y1;++hy) {
+        bool border=hx==x0||hx==x1-1||hy==y0||hy==y1-1;
+        kb_set(hx,hy,border?1:fill);
+    }
+    char buf[2];const char* lab=kb_label(k,buf);
+    int n=(int)strlen(lab), lx=(x0+x1)/2-n*4, ly=(y0+y1)/2-4;
+    for(int c=0;c<n;++c) {
+        unsigned ch=(unsigned char)lab[c];if(ch>=128)ch='?';
+        for(int gy=0;gy<8;++gy) for(int gx=0;gx<8;++gx)
+            if((font8x8_basic[ch][gy]>>gx)&1) kb_set(lx+c*8+gx,ly+gy,!fill);
+    }
+}
+static void kb_draw_all(void) {
+    memset(kb_bmp,0,sizeof(kb_bmp));
+    for(int i=0;i<kb_nkeys;++i) kb_draw_key(i,i==kb_hl);
+    kb_full_frames=KB_DRAW_FRAMES;
+}
+static void kb_push_rect(int x0,int y0,int x1,int y1) {   // portrait keyboard coords, [x0,x1) x [y0,y1)
+    if(kb_rect_frames>0){x0=x0<kb_rx0?x0:kb_rx0;y0=y0<kb_ry0?y0:kb_ry0;x1=x1>kb_rx1?x1:kb_rx1;y1=y1>kb_ry1?y1:kb_ry1;}
+    kb_rx0=x0;kb_ry0=y0;kb_rx1=x1;kb_ry1=y1;kb_rect_frames=KB_KEY_FRAMES;
+}
+static bool kb_row_active(int px) {
+    if(!kb_enabled)return false;
+    return kb_full_frames>0 || (kb_rect_frames>0 && px>=kb_rx0 && px<kb_rx1);
+}
+// Keyboard part of a panel row (panel columns 432..959 -> 132 bus bytes) for portrait x px.
+static void kb_row(int px,uint8_t* out) {
+    const uint8_t* row=kb_bmp[px/2];
+    bool full=kb_full_frames>0;
+    for(int j=0;j<KB_H/8;++j) {               // 8 panel columns per step = 4 half-res bits
+        uint8_t half=(uint8_t)((row[j>>1]>>((j&1)*4))&0x0f);
+        uint8_t bits=kb_dbl[half];
+        uint8_t mask=0xff;
+        if(!full) {
+            int c0=j*8;mask=0;
+            for(int b=0;b<8;++b){int c=c0+b;if(c>=kb_ry0&&c<kb_ry1)mask|=(uint8_t)(1u<<b);}
+        }
+        uint8_t blk=bits&mask, wht=(uint8_t)~bits&mask;
+        uint16_t v=e_lutb[blk]|e_lutw[wht];
+        *out++=(uint8_t)v;*out++=(uint8_t)(v>>8);
+    }
+}
+static void kb_emit(const char* s,size_t n) {   // step 1: into the panel console (step 2: to Linux)
+    pb_console_write((const uint8_t*)s,n);
+}
+static void kb_press(int i) {
+    const KbKey* k=&kb_keys[i];
+    char out[4];size_t n=0;bool redraw=false;
+    switch(k->kind) {
+    case K_CHAR: {
+        char c=kb_chars[kb_layer][k->row][k->col];
+        if(kb_ctrl){c=(char)(c&0x1f);kb_ctrl=false;redraw=true;}
+        out[n++]=c;
+        if(kb_layer==1){kb_layer=0;redraw=true;}
+        break;
+    }
+    case K_SHIFT: kb_layer=kb_layer==1?0:1;redraw=true;break;
+    case K_SYM: kb_layer=kb_layer==2?0:2;redraw=true;break;
+    case K_CTRL: kb_ctrl=!kb_ctrl;redraw=true;break;
+    case K_BKSP: out[n++]=0x7f;break;
+    case K_ENTER: out[n++]='\r';break;
+    case K_TAB: out[n++]='\t';break;
+    case K_ESC: out[n++]=0x1b;break;
+    case K_SPACE: out[n++]=' ';break;
+    default: out[n++]=0x1b;out[n++]='[';out[n++]="DBAC"[k->kind-K_LEFT];break;
+    }
+    if(n)kb_emit(out,n);
+    if(redraw){kb_hl=-1;kb_draw_all();return;}
+    if(kb_hl>=0 && kb_hl!=i){const KbKey* o=&kb_keys[kb_hl];kb_draw_key(kb_hl,false);kb_push_rect(o->x,o->y,o->x+o->w,o->y+o->h);}
+    kb_hl=i;kb_draw_key(i,true);kb_push_rect(k->x,k->y,k->x+k->w,k->y+k->h);
+    kb_hl_until=esp_timer_get_time()+150000;
+}
+static void kb_service(void) {    // engine task: apply presses and end highlights
+    int i=kb_req_key;
+    if(i>=0){kb_req_key=-1;if(kb_enabled&&i<kb_nkeys)kb_press(i);}
+    if(kb_hl>=0 && esp_timer_get_time()>=kb_hl_until) {
+        const KbKey* k=&kb_keys[kb_hl];kb_draw_key(kb_hl,false);kb_push_rect(k->x,k->y,k->x+k->w,k->y+k->h);kb_hl=-1;
+    }
+}
+static int kb_hit(int tx,int ty) {   // touch (portrait) coordinates -> key index or -1
+    int x=tx-KB_X0, y=ty-KB_Y0;
+    if(x<0)x=0;
+    if(x>=KB_W)x=KB_W-1;
+    for(int i=0;i<kb_nkeys;++i){const KbKey* k=&kb_keys[i];if(x>=k->x&&x<k->x+k->w&&y>=k->y&&y<k->y+k->h)return i;}
+    return -1;
+}
 static bool e_frame(void) {   // returns whether any row carried a real change
     int64_t t0=esp_timer_get_time();
     unsigned rows=0;int k=0;bool changed=false;
     e_frame_start();
     for(int r=0;r<E_WROWS;++r) {
         if(e_dirty[r]){e_dirty[r]=0;e_rowcnt[r]=(uint8_t)e_push_frames;e_tidycnt[r]=0;}   // (re)start the push
-        if(e_rowcnt[r]) {
-            uint8_t* b=e_buf[k];
-            e_row(r,b+e_col0/4,--e_rowcnt[r]==0,false);
-            e_send(b);k^=1;++rows;changed=true;
-        } else if(e_tidycnt[r]) {
-            uint8_t* b=e_buf[k];
-            --e_tidycnt[r];e_row(r,b+e_col0/4,false,true);
-            e_send(b);k^=1;++rows;
-        } else e_send(e_zero);
+        int px=(e_rot&1)?(E_WROWS-1-r):r;
+        bool kb=kb_row_active(px);
+        if(!e_rowcnt[r] && !e_tidycnt[r] && !kb){e_send(e_zero);continue;}
+        uint8_t* b=e_buf[k];
+        if(e_rowcnt[r]) {e_row(r,b+e_col0/4,--e_rowcnt[r]==0,false);changed=true;}
+        else if(e_tidycnt[r]) {--e_tidycnt[r];e_row(r,b+e_col0/4,false,true);}
+        else memset(b+e_col0/4,0,E_WCOLS/4);
+        if(kb_enabled) {if(kb)kb_row(px,b+E_WCOLS/4);else memset(b+E_WCOLS/4,0,KB_H/4);}
+        e_send(b);k^=1;++rows;
     }
     e_frame_end();
+    if(kb_full_frames>0)--kb_full_frames;
+    if(kb_rect_frames>0)--kb_rect_frames;
     e_frame_us=esp_timer_get_time()-t0;e_rows_last=rows;++e_frames;
     return changed;
 }
@@ -252,14 +414,17 @@ static void e_task_fn(void* arg) {
         }
         if(req_win>=0 && !e_powered) {
             e_col0=req_win;req_win=-1;for(int i=0;i<2;++i)memset(e_buf[i],0,E_ROW_BYTES);e_state_white();
+            kb_enabled=e_col0==0;if(kb_enabled)kb_draw_all();   // the keyboard needs the window at the top
         }
         if(req_clear) {
             req_clear=false;e_power(true);
             const uint8_t B=(e_swap&1)?0xAA:0x55, W=(e_swap&1)?0x55:0xAA;
             e_push(W,8);e_push(B,8);e_push(W,8);e_state_white();
+            if(kb_enabled)kb_draw_all();
             idle_since=esp_timer_get_time();
         }
-        bool any=false;
+        kb_service();
+        bool any=kb_full_frames>0||kb_rect_frames>0;
         for(int r=0;r<E_WROWS && !any;++r)any=e_dirty[r]||e_rowcnt[r]||e_tidycnt[r];
         if(!any) {
             int64_t now=esp_timer_get_time();
@@ -495,6 +660,7 @@ static bool e_start(char* msg,size_t n,bool clean) {
         e_crumb_magic=0;return false;
     }
     memset(eT,0,E_PLANE*4);e_state_white();
+    kb_layout();kb_enabled=e_col0==0;if(kb_enabled)kb_draw_all();
     e_crumb(5);e_build_luts();cur_clk=e_clk;e_shown_valid=false;
     if(xTaskCreatePinnedToCore(e_task_fn,"epd-engine",4096,NULL,1,&e_task,0)!=pdPASS) {
         snprintf(msg,n,"engine: task create failed\r\n");return false;
@@ -640,29 +806,25 @@ static esp_err_t tp_write(uint16_t reg,uint8_t v) {
 static void tp_say(const char* s){pb_console_write((const uint8_t*)s,strlen(s));}
 static void touch_task(void* arg) {
     (void)arg;
-    bool down=false;int lx=-1,ly=-1;int64_t last_move=0;char line[64];
+    bool down=false;
     for(;;) {
         vTaskDelay(pdMS_TO_TICKS(20));
         if(gpio_get_level(TP_INT)!=0 && !down)continue;   // INT low = new sample pending
         uint8_t st=0;
-        if(tp_read(TP_REG_STATUS,&st,1)!=ESP_OK){tp_say("\r\n[touch] i2c error\r\n");vTaskDelay(pdMS_TO_TICKS(500));continue;}
+        if(tp_read(TP_REG_STATUS,&st,1)!=ESP_OK){vTaskDelay(pdMS_TO_TICKS(500));continue;}
         if(!(st&0x80))continue;
         unsigned n=st&0x0F;if(n>5)n=5;
         uint8_t p[8]={0};
         if(n && tp_read(TP_REG_POINT1,p,8)!=ESP_OK){tp_write(TP_REG_STATUS,0);continue;}
         tp_write(TP_REG_STATUS,0);
-        int64_t now=esp_timer_get_time();
         if(n) {
-            int x=p[1]|((p[2]&0x0F)<<8), y=p[3]|((p[4]&0x0F)<<8);
-            int moved=(x-lx)*(x-lx)+(y-ly)*(y-ly);
-            if(!down || (moved>64 && now-last_move>200000)) {
-                snprintf(line,sizeof(line),"[touch] %s x=%d y=%d n=%u\r\n",down?"move":"down",x,y,n);
-                tp_say(line);lx=x;ly=y;last_move=now;
+            if(!down) {   // a new touch: one key press (no auto-repeat yet)
+                int x=p[1]|((p[2]&0x0F)<<8), y=p[3]|((p[4]&0x0F)<<8);
+                int key=kb_hit(x,y);
+                if(key>=0 && e_task){kb_req_key=key;xTaskNotifyGive(e_task);}
             }
             down=true;
-        } else if(down) {
-            snprintf(line,sizeof(line),"[touch] up   x=%d y=%d\r\n",lx,ly);tp_say(line);down=false;
-        }
+        } else down=false;
     }
 }
 static void touch_test_init(void) {
@@ -680,7 +842,7 @@ static void touch_test_init(void) {
     for(unsigned i=0;i<sizeof(addrs);++i){tp_addr=addrs[i];if(tp_read(TP_REG_ID,id,4)==ESP_OK)break;tp_addr=0;}
     if(!tp_addr){tp_say("touch: GT911 not found\r\n");i2c_driver_delete(TP_PORT);return;}
     for(int i=0;i<4;++i)if(id[i]<32||id[i]>126)id[i]=0;
-    snprintf(line,sizeof(line),"touch: GT911 @0x%02X id %s - tap the screen\r\n",tp_addr,(char*)id);tp_say(line);
+    snprintf(line,sizeof(line),"touch: GT911 @0x%02X id %s\r\n",tp_addr,(char*)id);tp_say(line);
     configASSERT(xTaskCreatePinnedToCore(touch_task,"touch",3072,NULL,1,NULL,0)==pdPASS);
 }
 void pb_console_init(void) {
