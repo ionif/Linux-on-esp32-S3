@@ -9,9 +9,10 @@ here=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 src=$1 out=$2
 source "$here/../../experiments/mmu-poc/programs/env.sh"
 d=$src/doomgeneric
-if ! patch -d "$src" -p1 -R --force --dry-run < "$here/doomgeneric-papers3.patch" >/dev/null 2>&1; then
-    patch -d "$src" -p1 --forward --batch < "$here/doomgeneric-papers3.patch"
-fi
+# Start from the pinned commit every time: the checkout persists between builds, and an older
+# version of the patch may already be applied.
+git -C "$src" checkout -q -- . && git -C "$src" clean -fdq
+patch -d "$src" -p1 --forward --batch < "$here/doomgeneric-papers3.patch"
 objs="dummy am_map doomdef doomstat dstrings d_event d_items d_iwad d_loop d_main d_mode d_net f_finale f_wipe
  g_game hu_lib hu_stuff info i_cdmus i_endoom i_joystick i_scale i_sound i_system i_timer memio m_argv m_bbox
  m_cheat m_config m_controls m_fixed m_menu m_misc m_random p_ceilng p_doors p_enemy p_floor p_inter p_lights
