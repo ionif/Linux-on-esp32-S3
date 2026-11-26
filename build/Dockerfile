@@ -11,7 +11,7 @@ RUN python3 -m venv /opt/flash-tools \
     && ln -s /opt/flash-tools/bin/esptool.py /usr/local/bin/esptool
 ARG BUILDER_UID=1000
 ARG BUILDER_GID=1000
-RUN groupadd -g "$BUILDER_GID" builder && useradd -m -u "$BUILDER_UID" -g "$BUILDER_GID" builder
+RUN (getent group "$BUILDER_GID" >/dev/null || groupadd -g "$BUILDER_GID" builder) && useradd -m -u "$BUILDER_UID" -g "$BUILDER_GID" builder
 USER builder
 WORKDIR /work/Linux-on-esp32-S3
 ENTRYPOINT ["bash", "build/container-build.sh"]
