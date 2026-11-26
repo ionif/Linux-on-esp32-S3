@@ -3,7 +3,7 @@
 // Two renderers:
 //  * boot/fallback: epdiy procedural DU updates, landscape (the original Paperboard path);
 //  * engine (default, takes over at boot before Linux starts): PaperBoy-style continuous scan with
-//    push state, portrait 60x27 console in a 480x432 window. See "Fast e-ink engine" below.
+//    push state, portrait 68x27 console in a 480x432 window. See "Fast e-ink engine" below.
 #include <string.h>
 #include <stdio.h>
 #include "freertos/FreeRTOS.h"
@@ -76,7 +76,14 @@ static const int e_data_pins[8]={6,14,7,12,9,11,8,10};
 #define E_PLANE (E_WROWS*E_SW)
 // Planes live in core-0 internal SRAM (2 x 26,880 B): with BLE off there is ~147 KB free, and
 // taking PSRAM from Linux broke its boot (Wi-Fi start-up peak ran out of contiguous memory).
-#define E_PUSH_FRAMES 4                // PaperBoy: push a changed pixel for 4 frames
+static int e_push_frames=4;            // PaperBoy: push a changed pixel for 4 frames (ESC]pbframes=N)
+// Non-flashing tidy-up against ghosting: once the window has been still for e_tidy_ms, push every
+// pixel toward its current color for e_tidy_frames frames (ESC]pbtidy=MS, 0 disables).
+static int e_tidy_ms=1500, e_tidy_frames=3;
+static uint8_t e_tidycnt[480];
+static bool e_untidy;
+static int64_t e_last_change;
+static unsigned e_tidies;
 static uint32_t *eT,*eC;               // target image, image the panel holds (1 = black)
 static uint8_t *e_buf[2], *e_zero;
 static volatile bool e_dma_done=true;
@@ -169,12 +176,13 @@ static esp_err_t e_bus_init(void) {
     return e_zero?ESP_OK:ESP_ERR_NO_MEM;
 }
 // One window row: push the pixels where the target differs from what the panel holds (PaperBoy's
-// rule at row granularity: a changed row gets E_PUSH_FRAMES frames, then the panel is assumed to
+// rule at row granularity: a changed row gets e_push_frames frames, then the panel is assumed to
 // hold the target). Two bit planes instead of per-pixel counters keep the state at 54 KB.
-static void e_row(int r,uint8_t* out,bool last) {
+// full: tidy pass, push every pixel toward its current color (black stays black, white stays white).
+static void e_row(int r,uint8_t* out,bool last,bool full) {
     uint32_t *t=eT+r*E_SW,*c=eC+r*E_SW;
     for(int w=0;w<E_SW;++w) {
-        uint32_t tv=t[w], drv=tv^c[w];
+        uint32_t tv=t[w], drv=full?((w==E_SW-1)?0x0000ffffu:0xffffffffu):(tv^c[w]);
         uint32_t blk=drv&tv, wht=drv&~tv;
         if(last)c[w]=tv;
         int nbytes=(w==E_SW-1)?2:4;
@@ -195,20 +203,25 @@ static void e_frame_end(void) {
     for(int i=0;i<33;++i)e_send(e_zero);
     while(!e_dma_done){}
 }
-static void e_frame(void) {
+static bool e_frame(void) {   // returns whether any row carried a real change
     int64_t t0=esp_timer_get_time();
-    unsigned rows=0;int k=0;
+    unsigned rows=0;int k=0;bool changed=false;
     e_frame_start();
     for(int r=0;r<E_WROWS;++r) {
-        if(e_dirty[r]){e_dirty[r]=0;e_rowcnt[r]=E_PUSH_FRAMES;}   // (re)start the push
+        if(e_dirty[r]){e_dirty[r]=0;e_rowcnt[r]=(uint8_t)e_push_frames;e_tidycnt[r]=0;}   // (re)start the push
         if(e_rowcnt[r]) {
             uint8_t* b=e_buf[k];
-            e_row(r,b+e_col0/4,--e_rowcnt[r]==0);
+            e_row(r,b+e_col0/4,--e_rowcnt[r]==0,false);
+            e_send(b);k^=1;++rows;changed=true;
+        } else if(e_tidycnt[r]) {
+            uint8_t* b=e_buf[k];
+            --e_tidycnt[r];e_row(r,b+e_col0/4,false,true);
             e_send(b);k^=1;++rows;
         } else e_send(e_zero);
     }
     e_frame_end();
     e_frame_us=esp_timer_get_time()-t0;e_rows_last=rows;++e_frames;
+    return changed;
 }
 // Push the whole window to one color for n frames (code 0x55 black, 0xAA white).
 static void e_push(uint8_t code,int n) {
@@ -218,7 +231,7 @@ static void e_push(uint8_t code,int n) {
 }
 static void e_state_white(void) {   // panel window is white and settled
     memset(eC,0,E_PLANE*4);
-    memset(e_rowcnt,0,sizeof(e_rowcnt));for(int r=0;r<E_WROWS;++r)e_dirty[r]=1;
+    memset(e_rowcnt,0,sizeof(e_rowcnt));memset(e_tidycnt,0,sizeof(e_tidycnt));for(int r=0;r<E_WROWS;++r)e_dirty[r]=1;
 }
 static void e_task_fn(void* arg) {
     (void)arg;
@@ -242,17 +255,22 @@ static void e_task_fn(void* arg) {
             idle_since=esp_timer_get_time();
         }
         bool any=false;
-        for(int r=0;r<E_WROWS && !any;++r)any=e_dirty[r]||e_rowcnt[r];
+        for(int r=0;r<E_WROWS && !any;++r)any=e_dirty[r]||e_rowcnt[r]||e_tidycnt[r];
         if(!any) {
-            if(e_crumb_magic==E_CRUMB_MAGIC && esp_timer_get_time()-e_started_us>5000000)e_crumb_magic=0;
-            if(e_powered && esp_timer_get_time()-idle_since>1000000)e_power(false);
+            int64_t now=esp_timer_get_time();
+            if(e_crumb_magic==E_CRUMB_MAGIC && now-e_started_us>5000000)e_crumb_magic=0;
+            if(e_untidy && e_tidy_ms>0 && now-e_last_change>=(int64_t)e_tidy_ms*1000) {
+                e_untidy=false;++e_tidies;memset(e_tidycnt,e_tidy_frames,sizeof(e_tidycnt));
+                continue;
+            }
+            if(e_powered && !(e_untidy && e_tidy_ms>0) && now-idle_since>1000000)e_power(false);
             burst=0;
             ulTaskNotifyTake(pdTRUE,pdMS_TO_TICKS(50));
             continue;
         }
         if(e_crumb_magic==E_CRUMB_MAGIC && e_crumb_step<7)e_crumb(7);
         e_power(true);
-        e_frame();
+        if(e_frame()){e_untidy=true;e_last_change=esp_timer_get_time();}
         if(e_crumb_magic==E_CRUMB_MAGIC && esp_timer_get_time()-e_started_us>5000000)e_crumb_magic=0;
         idle_since=esp_timer_get_time();
         if(++burst%8==0)vTaskDelay(1);   // let lower-priority core-0 tasks and IDLE run
@@ -262,12 +280,13 @@ static void e_px(int r,int c,int on) {
     uint8_t* p=(uint8_t*)eT+r*E_SW*4+(c>>3);uint8_t m=(uint8_t)(1u<<(c&7));
     if(on)*p|=m;else *p&=(uint8_t)~m;
 }
-// Portrait cell (cx,cy): 8x16 px, the 8x8 font doubled vertically. Portrait x runs along the
+// Portrait cell (cx,cy): 7x16 px, the 8x8 font doubled vertically (bit 7 dropped: only '_' and '*'
+// use it, losing one edge pixel). Portrait x runs along the
 // window's 480 rows, portrait y along its 432 columns; pbrot flips either axis.
 static void e_cell(int cx,int cy,uint8_t ch,bool inv) {
     const unsigned char* g=font8x8_basic[ch<128?ch:'?'];
-    for(int gx=0;gx<8;++gx) {
-        int px=cx*8+gx, r=(e_rot&1)?(E_WROWS-1-px):px;
+    for(int gx=0;gx<7;++gx) {
+        int px=cx*7+gx, r=(e_rot&1)?(E_WROWS-1-px):px;
         for(int gy=0;gy<16;++gy) {
             int py=cy*16+gy, c=(e_rot&2)?(E_WCOLS-1-py):py;
             e_px(r,c,(((g[gy>>1]>>gx)&1)^(inv?1:0)));
@@ -326,8 +345,8 @@ static void pb_mem_line(char* out,size_t n) {
              (unsigned)heap_caps_get_largest_free_block(in),(unsigned)heap_caps_get_free_size(MALLOC_CAP_DMA),
              (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_DMA));
     if(len<0||(size_t)len>=n)return;
-    if(e_on)snprintf(out+len,n-len,"[eng] clk=%dMHz frames=%u last %u rows %u us rot=%d win=%d swap=%d dropped=%u\r\n",
-                     e_clk,e_frames,e_rows_last,(unsigned)e_frame_us,e_rot,e_col0,e_swap,dropped_chunks);
+    if(e_on)snprintf(out+len,n-len,"[eng] clk=%dMHz frames=%u last %u rows %u us push=%d tidy=%dms/%u rot=%d win=%d dropped=%u\r\n",
+                     e_clk,e_frames,e_rows_last,(unsigned)e_frame_us,e_push_frames,e_tidy_ms,e_tidies,e_rot,e_col0,dropped_chunks);
     else snprintf(out+len,n-len,"[epd] clk=%dMHz last update %u rows in %u ms, draw errors=%u\r\n",
                   cur_clk,last_rows,(unsigned)(last_update_us/1000),err_count);
 }
@@ -343,6 +362,8 @@ static bool pb_control(const uint8_t* d,size_t n) {
     else if(m>4 && !memcmp(p,"win=",4)){int v=pb_num(d,8,n-1)&~7;req_win=v>960-E_WCOLS?960-E_WCOLS:v;}
     else if(m>5 && !memcmp(p,"swap=",5))req_swap=pb_num(d,9,n-1)&3;
     else if(m==5 && !memcmp(p,"clear",5))req_clear=true;
+    else if(m>7 && !memcmp(p,"frames=",7)){int v=pb_num(d,11,n-1);if(v>=1&&v<=15)e_push_frames=v;}
+    else if(m>5 && !memcmp(p,"tidy=",5)){int v=pb_num(d,9,n-1);e_tidy_ms=v>60000?60000:v;}
     else if(m>4 && !memcmp(p,"eng=",4)){eng_wanted=pb_num(d,8,n-1)!=0;if(eng_wanted&&!e_on)e_tried=false;}
     return true;
 }
