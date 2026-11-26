@@ -13,6 +13,8 @@
 #include "esp_heap_caps.h"
 #include "esp_timer.h"
 #include "esp_rom_sys.h"
+#include "esp_attr.h"
+#include "esp_system.h"
 #include "esp_lcd_panel_io.h"
 #include "soc/soc.h"
 #include "epd_procedural.h"
@@ -91,6 +93,12 @@ static unsigned e_frames, e_rows_last;
 static int64_t e_frame_us;
 static PbCell e_shown[PB_ROWS][PB_COLS];
 static bool e_shown_valid;
+// Crash breadcrumbs: survive a software reset. A handover that never reached "stable" disables the
+// engine on the next boot (no boot loop) and the banner reports the step and reset reason.
+#define E_CRUMB_MAGIC 0x45504443u
+RTC_NOINIT_ATTR static uint32_t e_crumb_magic, e_crumb_step;
+static int64_t e_started_us;
+static void e_crumb(uint32_t step){e_crumb_magic=E_CRUMB_MAGIC;e_crumb_step=step;}
 
 static void e_build_luts(void) {
     for(int v=0;v<256;++v) {
@@ -138,9 +146,10 @@ static esp_err_t e_bus_init(void) {
                       (1ULL<<E_GDSP)|(1ULL<<E_GDCK)};
     gpio_config(&cfg);
     gpio_set_level(E_PWR,0);gpio_set_level(E_BST,0);gpio_set_level(E_GDCK,0);gpio_set_level(E_GDSP,0);
-    // The i80 bus wants a DC pin the panel doesn't have. PaperBoy passes 49; fall back to the
-    // (currently unused) microSD CS pin if this ESP-IDF rejects it.
-    static const int dcs[]={49,47};
+    // The i80 bus wants a DC pin the panel doesn't have. PaperBoy passes 49, which doesn't exist on
+    // the S3: older ESP-IDF indexes GPIO_PIN_MUX_REG[49] without a range check and writes to a stray
+    // register (suspected boot-loop cause). Use the microSD CS pin, unused until SD support lands.
+    static const int dcs[]={47};
     esp_err_t err=ESP_FAIL;
     for(unsigned i=0;i<sizeof(dcs)/sizeof(dcs[0]) && err!=ESP_OK;++i) {
         esp_lcd_i80_bus_config_t bc={
@@ -242,13 +251,16 @@ static void e_task_fn(void* arg) {
         bool any=false;
         for(int r=0;r<E_WROWS && !any;++r)any=e_dirty[r]||e_need[r];
         if(!any) {
+            if(e_crumb_magic==E_CRUMB_MAGIC && esp_timer_get_time()-e_started_us>5000000)e_crumb_magic=0;
             if(e_powered && esp_timer_get_time()-idle_since>1000000)e_power(false);
             burst=0;
             ulTaskNotifyTake(pdTRUE,pdMS_TO_TICKS(50));
             continue;
         }
+        if(e_crumb_magic==E_CRUMB_MAGIC && e_crumb_step<7)e_crumb(7);
         e_power(true);
         e_frame();
+        if(e_crumb_magic==E_CRUMB_MAGIC && esp_timer_get_time()-e_started_us>5000000)e_crumb_magic=0;
         idle_since=esp_timer_get_time();
         if(++burst%8==0)vTaskDelay(1);   // let lower-priority core-0 tasks and IDLE run
     }
@@ -288,21 +300,21 @@ static void e_render(const PbTerminal* t) {
 }
 static bool e_start(char* msg,size_t n) {
     // Clean full refresh with epdiy, then hand the bus to the engine.
-    epd_poweron();epd_clear();epd_poweroff();
-    epd_deinit();
-    esp_err_t err=e_bus_init();
+    e_crumb(1);epd_poweron();epd_clear();epd_poweroff();
+    e_crumb(2);epd_deinit();
+    e_crumb(3);esp_err_t err=e_bus_init();
     if(err!=ESP_OK) {
         epd_init(&m5_papers3,&ED047TC1,EPD_LUT_1K|EPD_FEED_QUEUE_32);epd_set_lcd_pixel_clock_MHz(cur_clk);
         snprintf(msg,n,"engine: bus init failed (%s); staying on epdiy\r\n",esp_err_to_name(err));
-        return false;
+        e_crumb_magic=0;return false;
     }
-    eT=(uint32_t*)E_PSRAM_BASE;eC=eT+E_PLANE;eK0=eC+E_PLANE;eK1=eK0+E_PLANE;eK2=eK1+E_PLANE;
+    e_crumb(4);eT=(uint32_t*)E_PSRAM_BASE;eC=eT+E_PLANE;eK0=eC+E_PLANE;eK1=eK0+E_PLANE;eK2=eK1+E_PLANE;
     memset(eT,0,E_PLANE*4);e_state_white();
-    e_build_luts();cur_clk=e_clk;e_shown_valid=false;
+    e_crumb(5);e_build_luts();cur_clk=e_clk;e_shown_valid=false;
     if(xTaskCreatePinnedToCore(e_task_fn,"epd-engine",4096,NULL,1,&e_task,0)!=pdPASS) {
         snprintf(msg,n,"engine: task create failed\r\n");return false;
     }
-    e_on=true;
+    e_on=true;e_crumb(6);e_started_us=esp_timer_get_time();
     snprintf(msg,n,"engine: on, portrait %dx%d, clk %dMHz, dc pin %d\r\n",PB_COLS,PB_ROWS,e_clk,e_dc);
     return true;
 }
@@ -331,7 +343,7 @@ static bool pb_control(const uint8_t* d,size_t n) {
     else if(m>4 && !memcmp(p,"win=",4)){int v=pb_num(d,8,n-1)&~7;req_win=v>960-E_WCOLS?960-E_WCOLS:v;}
     else if(m>5 && !memcmp(p,"swap=",5))req_swap=pb_num(d,9,n-1)&3;
     else if(m==5 && !memcmp(p,"clear",5))req_clear=true;
-    else if(m>4 && !memcmp(p,"eng=",4))eng_wanted=pb_num(d,8,n-1)!=0;
+    else if(m>4 && !memcmp(p,"eng=",4)){eng_wanted=pb_num(d,8,n-1)!=0;if(eng_wanted&&!e_on)e_tried=false;}
     return true;
 }
 
@@ -494,6 +506,15 @@ void pb_console_init(void) {
     const char* banner="M5Stack PaperS3 / ED047TC1\r\nLinux console: run epd-shell over serial.\r\n\r\n";
     pb_feed(&current,(const uint8_t*)banner,strlen(banner));
     char mem[256];pb_mem_line(mem,sizeof(mem));pb_feed(&current,(const uint8_t*)mem,strlen(mem));
+    if(e_crumb_magic==E_CRUMB_MAGIC) {
+        static const char* steps[]={"?","epd_clear","epd_deinit","i80 bus init","PSRAM planes","task start","engine started","frames"};
+        uint32_t st=e_crumb_step<8?e_crumb_step:0;
+        snprintf(mem,sizeof(mem),"engine: previous boot crashed at step %u (%s), reset reason %d.\r\n"
+                 "engine: disabled this boot; write ESC]pbeng=1 BEL to /dev/epd to retry.\r\n",
+                 (unsigned)st,steps[st],(int)esp_reset_reason());
+        pb_feed(&current,(const uint8_t*)mem,strlen(mem));
+        eng_wanted=false;e_crumb_magic=0;
+    }
     queue=xQueueCreate(8,sizeof(struct chunk));configASSERT(queue);
     configASSERT(xTaskCreatePinnedToCore(console_task,"paperboard",6144,NULL,2,NULL,0)==pdPASS);
     touch_test_init();
