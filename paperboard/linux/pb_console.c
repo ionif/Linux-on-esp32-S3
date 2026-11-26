@@ -46,6 +46,7 @@ void pb_console_write(const uint8_t* data,size_t len);
 //   ESC ] pbpoweroff BEL  finish drawing, power the panel down, pulse the PaperS3 power-hold pin
 //   ESC ] pbgfx=N BEL   engine: 1 = pixel mode (ESC _ px packets draw the window), 0 = terminal
 //   ESC ] pbsync BEL    engine, pixel mode: end of frame; shown once the previous frame has settled
+//   ESC ] pbgfxframes=N BEL  engine, pixel mode: pushes per change (default 6; terminal uses pbframes)
 static volatile int req_clk, req_clk_msg, req_rot=-1, req_win=-1, req_swap=-1, req_cols=-1;
 static volatile bool req_mem, req_clear, eng_wanted=true, req_poweroff;
 static volatile int64_t req_poweroff_at;
@@ -101,6 +102,10 @@ static const int e_data_pins[8]={6,14,7,12,9,11,8,10};
 // Planes live in core-0 internal SRAM (3 x 26,880 B): with BLE off there is ~147 KB free, and
 // taking PSRAM from Linux broke its boot (Wi-Fi start-up peak ran out of contiguous memory).
 static int e_push_frames=4;            // PaperBoy: push a changed pixel for 4 frames (ESC]pbframes=N)
+// Pixel mode drives longer (ESC]pbgfxframes=N): panel tests with paced frames - 4 leaves grey ghosts
+// where black turns white, 6 looked good (~7 shown frames/s), 8 cleanest (~5.5/s).
+static int e_gfx_push_frames=6;
+static volatile bool e_gfx;            // pixel mode (see pb_pixels)
 // Non-flashing tidy-up against ghosting: once the window has been still for e_tidy_ms, push every
 // pixel toward its current color for e_tidy_frames frames (ESC]pbtidy=MS, 0 disables).
 static int e_tidy_ms=1500, e_tidy_frames=3;
@@ -406,7 +411,7 @@ static bool e_frame(void) {   // returns whether any row carried a real change
     unsigned rows=0;int k=0;bool changed=false;
     e_frame_start();
     for(int r=0;r<E_WROWS;++r) {
-        if(e_dirty[r]){e_dirty[r]=0;e_rowcnt[r]=(uint8_t)e_push_frames;e_tidycnt[r]=0;}   // (re)start the push
+        if(e_dirty[r]){e_dirty[r]=0;e_rowcnt[r]=(uint8_t)(e_gfx?e_gfx_push_frames:e_push_frames);e_tidycnt[r]=0;}   // (re)start the push
         int px=(e_rot&1)?(E_WROWS-1-r):r;
         bool kb=kb_row_active(px);
         if(!e_rowcnt[r] && !e_tidycnt[r] && !kb){e_send(e_zero);continue;}
@@ -689,7 +694,7 @@ static void e_render(const PbTerminal* t) {
 // pushes, so the panel only shows settled frames (smear test: a frame interval shorter than the
 // 4-push drive time smears; fewer pushes give faint blacks). Frames finished while one is still
 // driving are merged: the newest wins. Without the staging plane (no SRAM) packets go to eT.
-static volatile bool e_gfx, req_term_redraw, gfx_commit;
+static volatile bool req_term_redraw, gfx_commit;
 static uint32_t* eP;
 static unsigned gfx_pkts, gfx_cols, gfx_bad, gfx_syncs, gfx_shown;
 static void e_px_in(uint32_t* plane,int r,int c,int on) {
@@ -788,9 +793,9 @@ static void pb_mem_line(char* out,size_t n) {
              (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_DMA));
     if(len<0||(size_t)len>=n)return;
     if(e_on)snprintf(out+len,n-len,"[eng] clk=%dMHz frames=%u last %u rows %u us push=%d tidy=%dms/%u rot=%d win=%d dropped=%u keys-dropped=%u\r\n"
-                     "[gfx] mode=%d staged=%d packets=%u columns=%u rejected=%u frames %u sent %u shown\r\n",
+                     "[gfx] mode=%d push=%d staged=%d packets=%u columns=%u rejected=%u frames %u sent %u shown\r\n",
                      e_clk,e_frames,e_rows_last,(unsigned)e_frame_us,e_push_frames,e_tidy_ms,e_tidies,e_rot,e_col0,dropped_chunks,kb_dropped,
-                     e_gfx?1:0,eP?1:0,gfx_pkts,gfx_cols,gfx_bad,gfx_syncs,gfx_shown);
+                     e_gfx?1:0,e_gfx_push_frames,eP?1:0,gfx_pkts,gfx_cols,gfx_bad,gfx_syncs,gfx_shown);
     else snprintf(out+len,n-len,"[epd] clk=%dMHz last update %u rows in %u ms, draw errors=%u\r\n",
                   cur_clk,last_rows,(unsigned)(last_update_us/1000),err_count);
 }
@@ -809,6 +814,7 @@ static bool pb_control(const uint8_t* d,size_t n) {
     else if(m==8 && !memcmp(p,"poweroff",8)){req_poweroff_at=esp_timer_get_time();req_poweroff=true;}
     else if(m>5 && !memcmp(p,"cols=",5)){int v=pb_num(d,9,n-1);if(v==PB_COLS||v==PB_MAX_COLS)req_cols=v;}
     else if(m>7 && !memcmp(p,"frames=",7)){int v=pb_num(d,11,n-1);if(v>=1&&v<=15)e_push_frames=v;}
+    else if(m>10 && !memcmp(p,"gfxframes=",10)){int v=pb_num(d,14,n-1);if(v>=1&&v<=15)e_gfx_push_frames=v;}
     else if(m>5 && !memcmp(p,"tidy=",5)){int v=pb_num(d,9,n-1);e_tidy_ms=v>60000?60000:v;}
     else if(m>4 && !memcmp(p,"gfx=",4))pb_gfx(pb_num(d,8,n-1)!=0);
     else if(m==4 && !memcmp(p,"sync",4))pb_gfx_sync();
