@@ -74,7 +74,7 @@ static const int e_data_pins[8]={6,14,7,12,9,11,8,10};
 #define E_WCOLS 432                    // window: 432 panel columns (portrait height); col 0 = top edge with USB down
 #define E_SW 14                        // plane words per row (432 bits -> 54 bytes, padded to 56)
 #define E_PLANE (E_WROWS*E_SW)
-// Planes live in core-0 internal SRAM (2 x 26,880 B): with BLE off there is ~147 KB free, and
+// Planes live in core-0 internal SRAM (3 x 26,880 B): with BLE off there is ~147 KB free, and
 // taking PSRAM from Linux broke its boot (Wi-Fi start-up peak ran out of contiguous memory).
 static int e_push_frames=4;            // PaperBoy: push a changed pixel for 4 frames (ESC]pbframes=N)
 // Non-flashing tidy-up against ghosting: once the window has been still for e_tidy_ms, push every
@@ -84,7 +84,7 @@ static uint8_t e_tidycnt[480];
 static bool e_untidy;
 static int64_t e_last_change;
 static unsigned e_tidies;
-static uint32_t *eT,*eC;               // target image, image the panel holds (1 = black)
+static uint32_t *eT,*eC,*eM;           // target, image the panel holds (1 = black), pixels in motion
 static uint8_t *e_buf[2], *e_zero;
 static volatile bool e_dma_done=true;
 static esp_lcd_i80_bus_handle_t e_bus;
@@ -179,10 +179,14 @@ static esp_err_t e_bus_init(void) {
 // rule at row granularity: a changed row gets e_push_frames frames, then the panel is assumed to
 // hold the target). Two bit planes instead of per-pixel counters keep the state at 54 KB.
 // full: tidy pass, push every pixel toward its current color (black stays black, white stays white).
+// eM keeps a pixel moving for the rest of its row's push even if its target flips back to what the
+// panel held (type-then-delete): without it such pixels stopped half-way and left gray marks.
 static void e_row(int r,uint8_t* out,bool last,bool full) {
-    uint32_t *t=eT+r*E_SW,*c=eC+r*E_SW;
+    uint32_t *t=eT+r*E_SW,*c=eC+r*E_SW,*m=eM+r*E_SW;
     for(int w=0;w<E_SW;++w) {
-        uint32_t tv=t[w], drv=full?((w==E_SW-1)?0x0000ffffu:0xffffffffu):(tv^c[w]);
+        uint32_t tv=t[w], drv;
+        if(full) drv=(w==E_SW-1)?0x0000ffffu:0xffffffffu;
+        else {drv=m[w]|(tv^c[w]);m[w]=last?0:drv;}
         uint32_t blk=drv&tv, wht=drv&~tv;
         if(last)c[w]=tv;
         int nbytes=(w==E_SW-1)?2:4;
@@ -230,7 +234,7 @@ static void e_push(uint8_t code,int n) {
     for(int i=0;i<2;++i)memset(e_buf[i],0,E_ROW_BYTES);
 }
 static void e_state_white(void) {   // panel window is white and settled
-    memset(eC,0,E_PLANE*4);
+    memset(eC,0,E_PLANE*4);memset(eM,0,E_PLANE*4);
     memset(e_rowcnt,0,sizeof(e_rowcnt));memset(e_tidycnt,0,sizeof(e_tidycnt));for(int r=0;r<E_WROWS;++r)e_dirty[r]=1;
 }
 static void e_task_fn(void* arg) {
@@ -322,7 +326,8 @@ static bool e_start(char* msg,size_t n,bool clean) {
     const uint32_t caps=MALLOC_CAP_INTERNAL|MALLOC_CAP_8BIT;   // after epd_deinit freed epdiy's buffers
     if(!eT)eT=heap_caps_aligned_calloc(4,1,E_PLANE*4,caps);
     if(!eC)eC=heap_caps_aligned_calloc(4,1,E_PLANE*4,caps);
-    if(!eT||!eC) {
+    if(!eM)eM=heap_caps_aligned_calloc(4,1,E_PLANE*4,caps);
+    if(!eT||!eC||!eM) {
         epd_init(&m5_papers3,&ED047TC1,EPD_LUT_1K|EPD_FEED_QUEUE_32);epd_set_lcd_pixel_clock_MHz(cur_clk);
         snprintf(msg,n,"engine: no internal SRAM for planes (%u free); staying on epdiy\r\n",
                  (unsigned)heap_caps_get_free_size(caps));
