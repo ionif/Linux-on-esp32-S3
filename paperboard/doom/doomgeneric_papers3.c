@@ -1,7 +1,9 @@
 // doomgeneric platform for the M5Stack PaperS3 panel window (Linux side, GPL-2.0 like doomgeneric).
 //
-// Video: doomgeneric renders 320x200 palette indices (CMAP256). Each shown frame is scaled 1.5x to
-// 480x300, ordered-dithered to 1 bit with a brightened gray curve (e-ink, dark game), and sent to
+// Video: doomgeneric renders 320x200 palette indices (CMAP256). Each shown frame goes through the
+// method that won the comparison in dithering/README.md (row 6): palette -> luma, levels stretched
+// so the frame's 2nd-98th percentile spans black..white (smoothed across frames), gamma, a 3x3
+// unsharp mask at source resolution, bilinear 1.5x to 480x300, Atkinson error diffusion. Sent to
 // the core-0 engine in pixel mode: "ESC _ p x" column packets for the columns that changed, then
 // ESC]pbsync (the engine shows the newest finished frame once the previous one has settled, about
 // 6 frames/s at the default 6 pushes). Frames are only converted every DOOM_FRAME_MS (default 120).
@@ -12,7 +14,8 @@
 //   arrows move/turn  f fire  space use/open  , . strafe  Enter menu select  Esc menu  Tab map
 //   1-7 weapons  y n menu answers; any other printable key goes through as itself.
 //
-// Environment: DOOM_GAMMA (default 0.55; lower = brighter), DOOM_FRAME_MS, DOOM_HOLD_MS.
+// Environment: DOOM_GAMMA (default 0.8, after the levels stretch; lower = brighter), DOOM_FRAME_MS,
+// DOOM_HOLD_MS.
 // Defaults: the IWAD is looked for in /home/doom (DOOMWADDIR), and the zone is 2048 KiB in all unless
 // -kb or -mb is given (no MMU: -kb takes it in chunks of up to 1 MB; see doomgeneric-papers3.patch).
 #include <errno.h>
@@ -45,15 +48,13 @@ static int epd=-1;
 static struct termios saved;
 static int raw;
 static unsigned char fb[W][NB], shown[W][NB];
-static unsigned char luma[256];          // palette index -> dither threshold scale 0..255 (255 = white)
-static int luma_valid;
-static double gam=0.55;
+static unsigned char luma[256];          // palette index -> gray 0..255 (255 = white)
+static unsigned char tone[256];          // palette index -> gray after levels + gamma, this frame
+static int luma_valid, lv_lo=-1, lv_hi;  // levels, smoothed (x16)
+static double gam=0.8;
 static unsigned frame_ms=120, hold_ms=180, last_frame;
 static struct timespec t_start;
 
-static const unsigned char bayer8[8][8]={
-    { 0,32, 8,40, 2,34,10,42},{48,16,56,24,50,18,58,26},{12,44, 4,36,14,46, 6,38},{60,28,52,20,62,30,54,22},
-    { 3,35,11,43, 1,33, 9,41},{51,19,59,27,49,17,57,25},{15,47, 7,39,13,45, 5,37},{63,31,55,23,61,29,53,21}};
 
 static void put(const void* p,size_t n) {
     while(n){ssize_t r=write(epd,p,n);if(r<0&&errno==EINTR)continue;if(r<=0)return;p=(const char*)p+r;n-=(size_t)r;}
@@ -86,7 +87,7 @@ void DG_Init(void) {
 static void build_luma(void) {
     for(int i=0;i<256;++i) {
         double y=(0.299*colors[i].r+0.587*colors[i].g+0.114*colors[i].b)/255.0;
-        luma[i]=(unsigned char)(pow(y,gam)*255.0+0.5);
+        luma[i]=(unsigned char)(y*255.0+0.5);
     }
     luma_valid=1;
 }
@@ -116,22 +117,78 @@ static void flush(void) {
     ctl("\033]pbsync\007");
 }
 
+#define SW DOOMGENERIC_RESX
+#define SH DOOMGENERIC_RESY
+// Levels: the frame's 2nd and 98th percentile gray, eased across frames so brightness does not
+// pump; then the per-index tone table.
+static void build_tone(const uint8_t* src) {
+    static unsigned cnt[256], hist[256];
+    memset(cnt,0,sizeof(cnt));memset(hist,0,sizeof(hist));
+    for(int i=0;i<SW*SH;++i)++cnt[src[i]];
+    for(int i=0;i<256;++i)hist[luma[i]]+=cnt[i];
+    unsigned acc=0,lo=0,hi=255,n2=SW*SH*2/100,n98=SW*SH*98/100;
+    int got_lo=0;
+    for(int v=0;v<256;++v){acc+=hist[v];if(!got_lo&&acc>n2){lo=(unsigned)v;got_lo=1;}if(acc>=n98){hi=(unsigned)v;break;}}
+    if(hi<lo+16)hi=lo+16;
+    if(lv_lo<0){lv_lo=(int)lo*16;lv_hi=(int)hi*16;}
+    else{lv_lo+=((int)lo*16-lv_lo)/4;lv_hi+=((int)hi*16-lv_hi)/4;}
+    double l=lv_lo/16.0,h=lv_hi/16.0;
+    for(int i=0;i<256;++i) {
+        double t=(luma[i]-l)/(h-l);
+        t=t<0?0:t>1?1:t;
+        tone[i]=(unsigned char)(pow(t,gam)*255.0+0.5);
+    }
+}
+// Source row r after the unsharp mask: 2c - (4c + N + S + E + W)/8.
+static void sharp_row(const uint8_t* src,int r,int16_t* out) {
+    const uint8_t *row=src+r*SW, *up=src+(r>0?r-1:r)*SW, *dn=src+(r<SH-1?r+1:r)*SW;
+    for(int x=0;x<SW;++x) {
+        int c=tone[row[x]];
+        int b=(4*c+tone[up[x]]+tone[dn[x]]+tone[row[x>0?x-1:x]]+tone[row[x<SW-1?x+1:x]])/8;
+        int v=2*c-b;
+        out[x]=(int16_t)(v<0?0:v>255?255:v);
+    }
+}
 void DG_DrawFrame(void) {
     uint32_t now=DG_GetTicksMs();
     if(luma_valid && now-last_frame<frame_ms && !palette_changed)return;
     last_frame=now;
     if(palette_changed||!luma_valid){build_luma();palette_changed=false;}
     const uint8_t* src=(const uint8_t*)DG_ScreenBuffer;
-    for(int x=0;x<W;++x) {
-        int sx=x*2/3;
-        unsigned char* col=fb[x];
-        memset(col+YB0,0,YB1-YB0);
-        for(int y=0;y<PIC_H;++y) {
-            int sy=y*2/3, py=PIC_Y0+y;
-            unsigned v=luma[src[sy*DOOMGENERIC_RESX+sx]];
-            // black where the gray is below the Bayer threshold (64 levels spread over 0..255)
-            if(v*64<(unsigned)(bayer8[y&7][x&7]*255+128))col[py>>3]|=(unsigned char)(1u<<(py&7));
+    build_tone(src);
+    // Rows go out in order: two sharpened source rows for the bilinear step, and the Atkinson error
+    // for this row and the next two (2 columns of padding each side).
+    static int16_t sa[SW],sb[SW];
+    static int16_t err[3][W+4];
+    int16_t *s0=sa,*s1=sb;
+    int have=-1;
+    memset(err,0,sizeof(err));
+    for(int x=0;x<W;++x)memset(fb[x]+YB0,0,YB1-YB0);
+    for(int oy=0;oy<PIC_H;++oy) {
+        // source position in thirds: oy*2/3 = sy + fy/3
+        int sy=oy*2/3, fy=(oy*2)%3;
+        int sy1=sy+1<SH?sy+1:sy;
+        if(have!=sy){
+            if(have==sy-1&&have>=0){int16_t* t=s0;s0=s1;s1=t;}
+            else sharp_row(src,sy,s0);
+            sharp_row(src,sy1,s1);have=sy;
         }
+        int16_t *e0=err[oy%3]+2,*e1=err[(oy+1)%3]+2,*e2=err[(oy+2)%3]+2;
+        int py=PIC_Y0+oy;
+        unsigned char bit=(unsigned char)(1u<<(py&7));
+        int byte=py>>3;
+        for(int ox=0;ox<W;++ox) {
+            int sx=ox*2/3, fx=(ox*2)%3, sx1=sx+1<SW?sx+1:sx;
+            int top=s0[sx]*(3-fx)+s0[sx1]*fx, bot=s1[sx]*(3-fx)+s1[sx1]*fx;
+            int v=(top*(3-fy)+bot*fy)/9+e0[ox];
+            int q;
+            if(v<128){q=v;fb[ox][byte]|=bit;}else q=v-255;
+            q/=8;   // Atkinson: 1/8 to six neighbours, 2/8 dropped
+            e0[ox+1]+=(int16_t)q;e0[ox+2]+=(int16_t)q;
+            e1[ox-1]+=(int16_t)q;e1[ox]+=(int16_t)q;e1[ox+1]+=(int16_t)q;
+            e2[ox]+=(int16_t)q;
+        }
+        memset(err[oy%3],0,sizeof(err[0]));   // becomes the row two ahead
     }
     flush();
 }
