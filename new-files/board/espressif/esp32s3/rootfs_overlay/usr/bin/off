@@ -1,0 +1,11 @@
+#!/bin/sh
+# off - save everything and power the PaperS3 off. A click on the side button turns it on again.
+# The panel keeps showing the last image with no power, so leave a note on it first.
+printf '\n  Powered off. Click the side button to turn on.\n'
+sync   # /etc and /home are JFFS2 on flash: make sure pending writes are on it
+sleep 1   # let the note reach the panel console before asking core 0 to cut power
+# Core 0 finishes drawing, powers the panel down, then pulses the power-hold pin (GPIO44).
+printf '\033]pbpoweroff\007' > /dev/epd || exit 1
+sleep 5
+echo "Still on: the board did not cut power (running from USB?)." >&2
+exit 1

@@ -43,8 +43,24 @@ void pb_console_write(const uint8_t* data,size_t len);
 //   ESC ] pbclear BEL   engine: flashing clean refresh of the window, then redraw
 //   ESC ] pbeng=N BEL   0 keeps the epdiy renderer (only before the engine has started)
 //   ESC ] pbcols=N BEL  terminal width 68 (7-px cells) or 80 (6-px cells, 5x7 font); see termwidth
+//   ESC ] pbpoweroff BEL  finish drawing, power the panel down, pulse the PaperS3 power-hold pin
 static volatile int req_clk, req_clk_msg, req_rot=-1, req_win=-1, req_swap=-1, req_cols=-1;
-static volatile bool req_mem, req_clear, eng_wanted=true;
+static volatile bool req_mem, req_clear, eng_wanted=true, req_poweroff;
+static volatile int64_t req_poweroff_at;
+// PaperS3 power off, as M5Unified does it (Power_Class.inl, POWER_HOLD = GPIO44 for the PaperS3):
+// a single low level is not enough on this board, so pulse it 5 x (low 50 ms, high 50 ms). The power
+// controller then cuts power; a click on the side button turns the board on again. GPIO44 is also
+// UART0 RX (Linux ttyS0, unconnected on the PaperS3); taking it over at shutdown is harmless.
+#define PB_POWER_HOLD 44
+static void pb_power_off_pulse(void) {
+    gpio_config_t io={.pin_bit_mask=1ULL<<PB_POWER_HOLD,.mode=GPIO_MODE_OUTPUT};
+    gpio_config(&io);
+    for(int i=0;i<5;++i) {
+        gpio_set_level(PB_POWER_HOLD,0);vTaskDelay(pdMS_TO_TICKS(50));
+        gpio_set_level(PB_POWER_HOLD,1);vTaskDelay(pdMS_TO_TICKS(50));
+    }
+}
+static const char pb_still_on[]="[power] still on after the power-off pulse (running from USB?)\r\n";
 static int cur_clk=5, fail_clk, last_err;
 static unsigned last_rows, err_count, dropped_chunks;
 static int64_t last_update_us;
@@ -441,6 +457,12 @@ static void e_task_fn(void* arg) {
         kb_service();
         bool any=kb_full_frames>0||kb_rect_frames>0;
         for(int r=0;r<E_WROWS && !any;++r)any=e_dirty[r]||e_rowcnt[r]||e_tidycnt[r];
+        if(req_poweroff && (!any || esp_timer_get_time()-req_poweroff_at>3000000)) {
+            // Drawing has finished (or 3 s passed): leave the panel unpowered, then cut power.
+            req_poweroff=false;e_power(false);pb_power_off_pulse();
+            pb_console_write((const uint8_t*)pb_still_on,sizeof(pb_still_on)-1);   // only if we survived
+            continue;
+        }
         if(!any) {
             int64_t now=esp_timer_get_time();
             if(e_crumb_magic==E_CRUMB_MAGIC && now-e_started_us>5000000)e_crumb_magic=0;
@@ -709,6 +731,7 @@ static bool pb_control(const uint8_t* d,size_t n) {
     else if(m>4 && !memcmp(p,"win=",4)){int v=pb_num(d,8,n-1)&~7;req_win=v>960-E_WCOLS?960-E_WCOLS:v;}
     else if(m>5 && !memcmp(p,"swap=",5))req_swap=pb_num(d,9,n-1)&3;
     else if(m==5 && !memcmp(p,"clear",5))req_clear=true;
+    else if(m==8 && !memcmp(p,"poweroff",8)){req_poweroff_at=esp_timer_get_time();req_poweroff=true;}
     else if(m>5 && !memcmp(p,"cols=",5)){int v=pb_num(d,9,n-1);if(v==PB_COLS||v==PB_MAX_COLS)req_cols=v;}
     else if(m>7 && !memcmp(p,"frames=",7)){int v=pb_num(d,11,n-1);if(v>=1&&v<=15)e_push_frames=v;}
     else if(m>5 && !memcmp(p,"tidy=",5)){int v=pb_num(d,9,n-1);e_tidy_ms=v>60000?60000:v;}
@@ -755,6 +778,10 @@ static void console_task(void* arg) {
             pb_feed(&current,(const uint8_t*)msg,strlen(msg));pending=true;
         }
         if(req_cols>0){pb_set_cols(&current,(unsigned)req_cols);req_cols=-1;pending=true;}
+        if(req_poweroff && esp_timer_get_time()-req_poweroff_at>2000000) {
+            req_poweroff=false;pb_power_off_pulse();
+            pb_feed(&current,(const uint8_t*)pb_still_on,sizeof(pb_still_on)-1);pending=true;
+        }
         if(req_mem) {req_mem=false;pb_mem_line(msg,sizeof(msg));pb_feed(&current,(const uint8_t*)msg,strlen(msg));pending=true;}
         if(!pending || failed || xTaskGetTickCount()-last<pdMS_TO_TICKS(500))continue;
         int64_t t0=esp_timer_get_time();
