@@ -753,6 +753,7 @@ static void e_render(const PbTerminal* t) {
 static volatile bool req_term_redraw, gfx_commit;
 static uint32_t* eP;
 static unsigned gfx_pkts, gfx_cols, gfx_bad, gfx_syncs, gfx_shown;
+static int64_t gfx_sync_at, gfx_wait_us, gfx_wait_max;   // finished frame -> shown (waiting for the last one)
 static void e_px_in(uint32_t* plane,int r,int c,int on) {
     uint8_t* p=(uint8_t*)plane+r*E_SW*4+(c>>3);uint8_t m=(uint8_t)(1u<<(c&7));
     if(on)*p|=m;else *p&=(uint8_t)~m;
@@ -790,6 +791,7 @@ static void e_gfx_apply(void) {
         if(memcmp(src,dst,E_SW*4)){memcpy(dst,src,E_SW*4);e_dirty[r]=1;}
     }
     ++gfx_shown;
+    int64_t w=esp_timer_get_time()-gfx_sync_at;gfx_wait_us+=w;if(w>gfx_wait_max)gfx_wait_max=w;
 }
 static void pb_gfx(bool on) {   // IPC task: same task as the pixel packets, so ordering holds
     if(!e_on || on==e_gfx)return;
@@ -806,7 +808,9 @@ static void pb_gfx(bool on) {   // IPC task: same task as the pixel packets, so 
 }
 static void pb_gfx_sync(void) {
     if(!e_on || !e_gfx)return;
-    ++gfx_syncs;gfx_commit=true;
+    ++gfx_syncs;
+    if(!gfx_commit)gfx_sync_at=esp_timer_get_time();   // oldest unshown finished frame
+    gfx_commit=true;
     if(e_task)xTaskNotifyGive(e_task);
 }
 static bool e_start(char* msg,size_t n,bool clean) {
@@ -850,9 +854,10 @@ static void pb_mem_line(char* out,size_t n) {
              (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_DMA));
     if(len<0||(size_t)len>=n)return;
     if(e_on)snprintf(out+len,n-len,"[eng] clk=%dMHz frames=%u last %u rows %u us push=%d tidy=%dms/%u rot=%d win=%d dropped=%u keys-dropped=%u\r\n"
-                     "[gfx] mode=%d push=%d staged=%d packets=%u columns=%u rejected=%u frames %u sent %u shown\r\n",
+                     "[gfx] mode=%d push=%d staged=%d packets=%u columns=%u rejected=%u frames %u sent %u shown, wait %u ms avg %u max\r\n",
                      e_clk,e_frames,e_rows_last,(unsigned)e_frame_us,e_push_frames,e_tidy_ms,e_tidies,e_rot,e_col0,dropped_chunks,kb_dropped,
-                     e_gfx?1:0,e_gfx_push_frames,eP?1:0,gfx_pkts,gfx_cols,gfx_bad,gfx_syncs,gfx_shown);
+                     e_gfx?1:0,e_gfx_push_frames,eP?1:0,gfx_pkts,gfx_cols,gfx_bad,gfx_syncs,gfx_shown,
+                     (unsigned)(gfx_shown?gfx_wait_us/1000/gfx_shown:0),(unsigned)(gfx_wait_max/1000));
     else snprintf(out+len,n-len,"[epd] clk=%dMHz last update %u rows in %u ms, draw errors=%u\r\n",
                   cur_clk,last_rows,(unsigned)(last_update_us/1000),err_count);
 }
@@ -993,7 +998,7 @@ static void touch_task(void* arg) {
     (void)arg;
     bool down=false;
     for(;;) {
-        vTaskDelay(pdMS_TO_TICKS(20));
+        vTaskDelay(pdMS_TO_TICKS(10));   // the GT911 reports at about 100 Hz
         if(gpio_get_level(TP_INT)!=0 && !down)continue;   // INT low = new sample pending
         uint8_t st=0;
         if(tp_read(TP_REG_STATUS,&st,1)!=ESP_OK){vTaskDelay(pdMS_TO_TICKS(500));continue;}

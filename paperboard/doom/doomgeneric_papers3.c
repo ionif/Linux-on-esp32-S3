@@ -6,7 +6,8 @@
 // unsharp mask at source resolution, bilinear 1.5x to 480x300, Atkinson error diffusion. Sent to
 // the core-0 engine in pixel mode: "ESC _ p x" column packets for the columns that changed, then
 // ESC]pbsync (the engine shows the newest finished frame once the previous one has settled, about
-// 6 frames/s at the default 6 pushes). Frames are only converted every DOOM_FRAME_MS (default 120).
+// 6 frames/s at the default 6 pushes). Frames are only converted every DOOM_FRAME_MS (default 120),
+// except that the first frame after a key or pad event is converted at once (lower input lag).
 // The picture sits at portrait y 64..363 of the 480x432 window.
 //
 // Input: stdin (the epd-shell PTY when started from the panel, or the USB console). Doom turns the
@@ -17,7 +18,7 @@
 //   1-7 weapons  y n menu answers; any other printable key goes through as itself.
 //
 // Environment: DOOM_GAMMA (default 0.8, after the levels stretch; lower = brighter), DOOM_FRAME_MS,
-// DOOM_HOLD_MS.
+// DOOM_HOLD_MS. At exit Doom prints frame and timing counts to stderr and /tmp/doom.stats.
 // Defaults: the IWAD is looked for in /home/doom (DOOMWADDIR), and the zone is 2048 KiB in all unless
 // -kb or -mb is given (no MMU: -kb takes it in chunks of up to 1 MB; see doomgeneric-papers3.patch).
 #include <errno.h>
@@ -57,6 +58,25 @@ static int luma_valid, lv_lo=-1, lv_hi;  // levels, smoothed (x16)
 static double gam=0.8;
 static unsigned frame_ms=120, hold_ms=180, last_frame;
 static struct timespec t_start;
+static int kick;                         // an input event arrived: convert the next frame at once
+// Stats (printed at exit): converted frames, conversion and flush time, bytes sent, and the time
+// from an input event to the end of the next frame's flush.
+static unsigned st_frames, st_kicked, st_events, st_lag_n;
+static unsigned long long st_conv_us, st_flush_us, st_bytes, st_lag_us, st_lag_max;
+static unsigned long long ev_at;         // time of the oldest input event not yet in a sent frame
+static unsigned long long now_us(void) {
+    struct timespec t;clock_gettime(CLOCK_MONOTONIC,&t);
+    return (unsigned long long)t.tv_sec*1000000ull+(unsigned long long)t.tv_nsec/1000u;
+}
+static void print_stats(FILE* f) {
+    double secs=(now_us()-((unsigned long long)t_start.tv_sec*1000000ull+(unsigned long long)t_start.tv_nsec/1000u))/1e6;
+    unsigned n=st_frames?st_frames:1;
+    fprintf(f,"doom: %u frames converted in %.1f s (%.1f/s), %u right after input\n",st_frames,secs,st_frames/secs,st_kicked);
+    fprintf(f,"doom: convert %.1f ms, send %.1f ms, %.1f KB per frame (averages)\n",
+            st_conv_us/1000.0/n,st_flush_us/1000.0/n,st_bytes/1024.0/n);
+    if(st_lag_n)fprintf(f,"doom: input event -> frame sent: %.0f ms average, %.0f ms worst (%u events)\n",
+            st_lag_us/1000.0/st_lag_n,st_lag_max/1000.0,st_events);
+}
 
 
 static void put(const void* p,size_t n) {
@@ -64,8 +84,14 @@ static void put(const void* p,size_t n) {
 }
 static void ctl(const char* s){put(s,strlen(s));}
 static void restore(void) {
+    int was=epd>=0;
     if(epd>=0){ctl("\033]pbgfx=0\007");close(epd);epd=-1;}
     if(raw){tcsetattr(STDIN_FILENO,TCSANOW,&saved);raw=0;}
+    if(was) {
+        print_stats(stderr);
+        FILE* f=fopen("/tmp/doom.stats","w");
+        if(f){print_stats(f);fclose(f);}
+    }
 }
 static void on_signal(int s){(void)s;restore();_exit(1);}
 
@@ -116,6 +142,7 @@ static void flush(void) {
         pkt[8]=(unsigned char)nc;pkt[9]=(unsigned char)(nc>>8);
         for(int i=0;i<nc;++i){memcpy(pkt+HDR+i*nb,fb[x+i]+lo,nb);memcpy(shown[x+i]+lo,fb[x+i]+lo,nb);}
         put(pkt,HDR+(size_t)nc*nb);
+        st_bytes+=HDR+(size_t)nc*nb;
         x=x1;
     }
     ctl("\033]pbsync\007");
@@ -155,8 +182,12 @@ static void sharp_row(const uint8_t* src,int r,int16_t* out) {
 }
 void DG_DrawFrame(void) {
     uint32_t now=DG_GetTicksMs();
-    if(luma_valid && now-last_frame<frame_ms && !palette_changed)return;
+    if(luma_valid && now-last_frame<frame_ms && !palette_changed && !kick)return;
     last_frame=now;
+    if(kick)++st_kicked;
+    kick=0;
+    unsigned long long ev=ev_at, t0=now_us();
+    ev_at=0;
     if(palette_changed||!luma_valid){build_luma();palette_changed=false;}
     const uint8_t* src=(const uint8_t*)DG_ScreenBuffer;
     build_tone(src);
@@ -194,7 +225,11 @@ void DG_DrawFrame(void) {
         }
         memset(err[oy%3],0,sizeof(err[0]));   // becomes the row two ahead
     }
+    unsigned long long t1=now_us();
     flush();
+    unsigned long long t2=now_us();
+    ++st_frames;st_conv_us+=t1-t0;st_flush_us+=t2-t1;
+    if(ev){unsigned long long l=t2-ev;st_lag_us+=l;++st_lag_n;if(l>st_lag_max)st_lag_max=l;}
 }
 
 void DG_SleepMs(uint32_t ms){usleep(ms*1000u);}
@@ -208,7 +243,10 @@ uint32_t DG_GetTicksMs(void) {
 static struct { unsigned char key; uint32_t until; } held[MAXHELD];
 static unsigned char queue[32][2];          // pressed, key
 static unsigned qr,qw;
-static void push(int pressed,unsigned char key){if(qw-qr<32){queue[qw%32][0]=(unsigned char)pressed;queue[qw%32][1]=key;++qw;}}
+static void push(int pressed,unsigned char key) {
+    if(qw-qr<32){queue[qw%32][0]=(unsigned char)pressed;queue[qw%32][1]=key;++qw;}
+    kick=1;++st_events;if(!ev_at)ev_at=now_us();
+}
 static void press(unsigned char key) {
     uint32_t until=DG_GetTicksMs()+hold_ms;
     for(int i=0;i<MAXHELD;++i)if(held[i].key==key){held[i].until=until;return;}   // still down: extend
