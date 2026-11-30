@@ -47,6 +47,7 @@ void pb_console_write(const uint8_t* data,size_t len);
 //   ESC ] pbgfx=N BEL   engine: 1 = pixel mode (ESC _ px packets draw the window), 0 = terminal
 //   ESC ] pbsync BEL    engine, pixel mode: end of frame; shown once the previous frame has settled
 //   ESC ] pbgfxframes=N BEL  engine, pixel mode: pushes per change (default 6; terminal uses pbframes)
+//   ESC ] pbgfxack=N BEL  engine, pixel mode: 1 = report each shown frame as ESC G ! / ESC G . on input
 //   ESC ] pbpad=N BEL   engine, pixel mode: 1 = game-pad buttons in the keyboard area (see pad_names)
 static volatile int req_clk, req_clk_msg, req_rot=-1, req_win=-1, req_swap=-1, req_cols=-1;
 static volatile bool req_mem, req_clear, eng_wanted=true, req_poweroff;
@@ -253,6 +254,10 @@ static void e_frame_end(void) {
 #define KB_ROW_H 96
 #define KB_DRAW_FRAMES 6
 #define KB_KEY_FRAMES 4
+// Switching between the keyboard and the game pad first flashes the keyboard area white, black,
+// white (KB_FLASH_FRAMES each): the pad's large black buttons are not cleared by the
+// KB_DRAW_FRAMES white pushes of a normal redraw and left the keyboard gray.
+#define KB_FLASH_FRAMES 8
 static uint8_t kb_bmp[KB_HW][KB_HB];          // 1 = black; [portrait x/2][portrait y/2 as bits]
 enum { K_CHAR, K_SHIFT, K_CTRL, K_SYM, K_BKSP, K_ENTER, K_TAB, K_ESC, K_SPACE, K_LEFT, K_DOWN, K_UP, K_RIGHT, K_PAD };
 typedef struct { int16_t x,y,w,h; uint8_t kind,row,col; } KbKey;
@@ -276,7 +281,7 @@ static const char* const kb_chars[3][4]={
 static volatile int kb_req_key=-1;
 static int kb_hl=-1;
 static int64_t kb_hl_until;
-static int kb_full_frames, kb_rect_frames, kb_rx0, kb_rx1, kb_ry0, kb_ry1;
+static int kb_full_frames, kb_rect_frames, kb_flash, kb_rx0, kb_rx1, kb_ry0, kb_ry1;
 static uint8_t kb_dbl[16];
 static void kb_add(int x,int y,int w,uint8_t kind,uint8_t row,uint8_t col) {
     if(kb_nkeys<(int)(sizeof(kb_keys)/sizeof(kb_keys[0])))
@@ -363,10 +368,16 @@ static void kb_push_rect(int x0,int y0,int x1,int y1) {   // portrait keyboard c
 }
 static bool kb_row_active(int px) {
     if(!kb_enabled)return false;
-    return kb_full_frames>0 || (kb_rect_frames>0 && px>=kb_rx0 && px<kb_rx1);
+    return kb_flash>0 || kb_full_frames>0 || (kb_rect_frames>0 && px>=kb_rx0 && px<kb_rx1);
 }
 // Keyboard part of a panel row (panel columns 432..959 -> 132 bus bytes) for portrait x px.
 static void kb_row(int px,uint8_t* out) {
+    if(kb_flash>0) {   // white, black, white (counting down)
+        bool blk=kb_flash<=2*KB_FLASH_FRAMES && kb_flash>KB_FLASH_FRAMES;
+        uint16_t v=blk?e_lutb[0xff]:e_lutw[0xff];
+        for(int j=0;j<KB_H/8;++j){*out++=(uint8_t)v;*out++=(uint8_t)(v>>8);}
+        return;
+    }
     const uint8_t* row=kb_bmp[px/2];
     bool full=kb_full_frames>0;
     for(int j=0;j<KB_H/8;++j) {               // 8 panel columns per step = 4 half-res bits
@@ -445,7 +456,7 @@ static void kb_service(void) {    // engine task: apply presses and end highligh
             pad_touch=0;pad_held=0;   // no release bytes: the program that wanted them has left
             kb_pad=want;kb_hl=-1;
             if(kb_pad)pad_layout();else{kb_layout();kb_layer=0;kb_ctrl=false;}
-            if(kb_enabled)kb_draw_all();
+            if(kb_enabled){kb_draw_all();kb_flash=3*KB_FLASH_FRAMES;}   // the redraw runs after the flash
         }
     }
     if(kb_pad){pad_service();return;}
@@ -479,8 +490,8 @@ static bool e_frame(void) {   // returns whether any row carried a real change
         e_send(b);k^=1;++rows;
     }
     e_frame_end();
-    if(kb_full_frames>0)--kb_full_frames;
-    if(kb_rect_frames>0)--kb_rect_frames;
+    if(kb_flash>0)--kb_flash;
+    else{if(kb_full_frames>0)--kb_full_frames;if(kb_rect_frames>0)--kb_rect_frames;}
     e_frame_us=esp_timer_get_time()-t0;e_rows_last=rows;++e_frames;
     return changed;
 }
@@ -520,7 +531,7 @@ static void e_task_fn(void* arg) {
         }
         kb_service();
         e_gfx_apply();
-        bool any=kb_full_frames>0||kb_rect_frames>0;
+        bool any=kb_flash>0||kb_full_frames>0||kb_rect_frames>0;
         for(int r=0;r<E_WROWS && !any;++r)any=e_dirty[r]||e_rowcnt[r]||e_tidycnt[r];
         if(req_poweroff && (!any || esp_timer_get_time()-req_poweroff_at>3000000)) {
             // Drawing has finished (or 3 s passed): leave the panel unpowered, then cut power.
@@ -754,6 +765,10 @@ static volatile bool req_term_redraw, gfx_commit;
 static uint32_t* eP;
 static unsigned gfx_pkts, gfx_cols, gfx_bad, gfx_syncs, gfx_shown;
 static int64_t gfx_sync_at, gfx_wait_us, gfx_wait_max;   // finished frame -> shown (waiting for the last one)
+// ESC ] pbgfxack=1 BEL: when a finished frame starts driving, send the program ESC G ! (rows
+// changed: the panel is busy for gfxframes frames) or ESC G . (nothing changed: ready now), so it
+// can time its next frame to arrive as this one settles. Off again with pbgfx=0.
+static volatile bool gfx_ack;
 static void e_px_in(uint32_t* plane,int r,int c,int on) {
     uint8_t* p=(uint8_t*)plane+r*E_SW*4+(c>>3);uint8_t m=(uint8_t)(1u<<(c&7));
     if(on)*p|=m;else *p&=(uint8_t)~m;
@@ -786,16 +801,18 @@ static void e_gfx_apply(void) {
     if(!gfx_commit || !e_gfx || !eP)return;
     for(int r=0;r<E_WROWS;++r)if(e_dirty[r]||e_rowcnt[r])return;
     gfx_commit=false;
+    bool changed=false;
     for(int r=0;r<E_WROWS;++r) {
         uint32_t *src=eP+r*E_SW, *dst=eT+r*E_SW;
-        if(memcmp(src,dst,E_SW*4)){memcpy(dst,src,E_SW*4);e_dirty[r]=1;}
+        if(memcmp(src,dst,E_SW*4)){memcpy(dst,src,E_SW*4);e_dirty[r]=1;changed=true;}
     }
+    if(gfx_ack)kb_emit(changed?"\033G!":"\033G.",3);
     ++gfx_shown;
     int64_t w=esp_timer_get_time()-gfx_sync_at;gfx_wait_us+=w;if(w>gfx_wait_max)gfx_wait_max=w;
 }
 static void pb_gfx(bool on) {   // IPC task: same task as the pixel packets, so ordering holds
     if(!e_on || on==e_gfx)return;
-    if(!on)req_pad=0;   // the pad belongs to pixel mode
+    if(!on){req_pad=0;gfx_ack=false;}   // the pad and acks belong to pixel mode
     if(on) {
         // Staging plane: allocated on first use and kept (freeing it could race the engine).
         if(!eP)eP=heap_caps_aligned_calloc(4,1,E_PLANE*4,MALLOC_CAP_INTERNAL|MALLOC_CAP_8BIT);
@@ -880,6 +897,7 @@ static bool pb_control(const uint8_t* d,size_t n) {
     else if(m>5 && !memcmp(p,"tidy=",5)){int v=pb_num(d,9,n-1);e_tidy_ms=v>60000?60000:v;}
     else if(m>4 && !memcmp(p,"gfx=",4))pb_gfx(pb_num(d,8,n-1)!=0);
     else if(m==4 && !memcmp(p,"sync",4))pb_gfx_sync();
+    else if(m>7 && !memcmp(p,"gfxack=",7)){if(e_gfx)gfx_ack=pb_num(d,11,n-1)!=0;}
     else if(m>4 && !memcmp(p,"pad=",4)){if(e_gfx||!pb_num(d,8,n-1))req_pad=pb_num(d,8,n-1)!=0;}
     else if(m>4 && !memcmp(p,"eng=",4)){eng_wanted=pb_num(d,8,n-1)!=0;if(eng_wanted&&!e_on)e_tried=false;}
     return true;

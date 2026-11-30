@@ -6,8 +6,12 @@
 // unsharp mask at source resolution, bilinear 1.5x to 480x300, Atkinson error diffusion. Sent to
 // the core-0 engine in pixel mode: "ESC _ p x" column packets for the columns that changed, then
 // ESC]pbsync (the engine shows the newest finished frame once the previous one has settled, about
-// 6 frames/s at the default 6 pushes). Frames are only converted every DOOM_FRAME_MS (default 120),
-// except that the first frame after a key or pad event is converted at once (lower input lag).
+// 6 frames/s at the default 6 pushes). Pacing (ESC]pbgfxack=1): core 0 reports each frame it starts
+// driving (ESC G !, or ESC G . if nothing changed), and Doom converts the next frame so that it
+// arrives as that drive ends (DOOM_DRIVE_MS, default 125, minus the measured conversion and send
+// time): one frame per drive, from the newest game state, instead of frames waiting in the queue.
+// Without reports (older firmware) frames are converted every DOOM_FRAME_MS (default 120), and at
+// once after a key or pad event.
 // The picture sits at portrait y 64..363 of the 480x432 window.
 //
 // Input: stdin (the epd-shell PTY when started from the panel, or the USB console). Doom turns the
@@ -18,7 +22,7 @@
 //   1-7 weapons  y n menu answers; any other printable key goes through as itself.
 //
 // Environment: DOOM_GAMMA (default 0.8, after the levels stretch; lower = brighter), DOOM_FRAME_MS,
-// DOOM_HOLD_MS. At exit Doom prints frame and timing counts to stderr and /tmp/doom.stats.
+// DOOM_DRIVE_MS, DOOM_HOLD_MS. At exit Doom prints frame and timing counts to stderr and /tmp/doom.stats.
 // Defaults: the IWAD is looked for in /home/doom (DOOMWADDIR), and the zone is 2048 KiB in all unless
 // -kb or -mb is given (no MMU: -kb takes it in chunks of up to 1 MB; see doomgeneric-papers3.patch).
 #include <errno.h>
@@ -61,6 +65,11 @@ static unsigned char gamma_lut[GAMMA_STEPS+1];   // t in 0..1 (x GAMMA_STEPS) ->
 static unsigned frame_ms=120, hold_ms=180, last_frame;
 static struct timespec t_start;
 static int kick;                         // an input event arrived: convert the next frame at once
+// Pacing by the panel's reports: paced once one arrives; in_flight = a frame sent and not yet
+// reported; ready_at = when the panel should be ready for the next one; lead_ms = conversion +
+// send time (smoothed), so conversion starts that long before ready_at.
+static int paced, in_flight;
+static uint32_t ready_at, sent_at, lead_ms=80, drive_ms=125;
 // Stats (printed at exit): converted frames, conversion and flush time, bytes sent, and the time
 // from an input event to the end of the next frame's flush.
 static unsigned st_frames, st_kicked, st_events, st_lag_n;
@@ -102,6 +111,7 @@ void DG_Init(void) {
     if((e=getenv("DOOM_GAMMA")))gam=atof(e);
     if((e=getenv("DOOM_FRAME_MS")))frame_ms=(unsigned)atoi(e);
     if((e=getenv("DOOM_HOLD_MS")))hold_ms=(unsigned)atoi(e);
+    if((e=getenv("DOOM_DRIVE_MS")))drive_ms=(unsigned)atoi(e);
     clock_gettime(CLOCK_MONOTONIC,&t_start);
     for(int i=0;i<=GAMMA_STEPS;++i)gamma_lut[i]=(unsigned char)(pow((double)i/GAMMA_STEPS,gam)*255.0+0.5);
     epd=open("/dev/epd",O_WRONLY);
@@ -114,7 +124,8 @@ void DG_Init(void) {
     atexit(restore);
     signal(SIGINT,on_signal);signal(SIGTERM,on_signal);signal(SIGHUP,on_signal);
     ctl("\033]pbgfx=1\007");   // the window starts white; shown[] matches
-    ctl("\033]pbpad=1\007");   // game pad in the keyboard area (pbgfx=0 at exit restores the keyboard)
+    ctl("\033]pbpad=1\007");
+    ctl("\033]pbgfxack=1\007");   // frame reports for pacing (ignored by older firmware)   // game pad in the keyboard area (pbgfx=0 at exit restores the keyboard)
 }
 
 static void build_luma(void) {
@@ -193,9 +204,14 @@ static void hz_row(const uint8_t* src,int r,int16_t* s,int16_t* out) {
         out[3*i]=(int16_t)(3*p);out[3*i+1]=(int16_t)(p+2*q);out[3*i+2]=(int16_t)(2*q+n);
     }
 }
+static void read_input(void);
 void DG_DrawFrame(void) {
+    read_input();   // pick up the panel's latest report
     uint32_t now=DG_GetTicksMs();
-    if(luma_valid && now-last_frame<frame_ms && !palette_changed && !kick)return;
+    if(paced) {
+        if(in_flight && now-sent_at<500)return;                 // not reported yet (500 ms: lost)
+        if(luma_valid && (int32_t)(now+lead_ms-ready_at)<0)return;   // too early: it would wait
+    } else if(luma_valid && now-last_frame<frame_ms && !palette_changed && !kick)return;
     last_frame=now;
     if(kick)++st_kicked;
     kick=0;
@@ -249,6 +265,8 @@ void DG_DrawFrame(void) {
     flush();
     unsigned long long t2=now_us();
     ++st_frames;st_conv_us+=t1-t0;st_flush_us+=t2-t1;
+    in_flight=1;sent_at=DG_GetTicksMs();
+    lead_ms=(lead_ms*3+(unsigned)((t2-t0)/1000))/4;
     if(ev){unsigned long long l=t2-ev;st_lag_us+=l;++st_lag_n;if(l>st_lag_max)st_lag_max=l;}
 }
 
@@ -300,7 +318,14 @@ static void read_input(void) {
     while((n=read(STDIN_FILENO,buf,sizeof(buf)))>0) {
         for(ssize_t i=0;i<n;++i) {
             if(buf[i]==0x1b) {
-                if(i+2<n && buf[i+1]=='G'){pad_event(buf[i+2]);i+=2;continue;}
+                if(i+2<n && buf[i+1]=='G') {
+                    unsigned char c=buf[i+2];
+                    if(c=='!'||c=='.') {   // the panel started driving our frame (or had nothing to do)
+                        paced=1;in_flight=0;
+                        ready_at=DG_GetTicksMs()+(c=='!'?drive_ms:0);
+                    } else pad_event(c);
+                    i+=2;continue;
+                }
                 if(i+2<n && (buf[i+1]=='[' || buf[i+1]=='O')) {
                     unsigned char k=0;
                     switch(buf[i+2]){case 'A':k=KEY_UPARROW;break;case 'B':k=KEY_DOWNARROW;break;
