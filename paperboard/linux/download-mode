@@ -1,0 +1,11 @@
+#!/bin/sh
+# download-mode - restart the PaperS3 into USB download mode for flashing, like holding the side
+# button. tools/papers3 flash on the host runs this itself. To get out of download mode without
+# flashing, single-click the side button.
+printf '\n  Download mode: ready for flashing. Click the side button to boot instead.\n'
+sync   # /etc and /home are JFFS2 on flash: make sure pending writes are on it
+sleep 1   # let the note reach the panel before core 0 restarts the chip
+printf '\033]pbdownload\007' > /dev/epd || exit 1
+sleep 5
+echo "Still running: core 0 did not restart (old firmware?)." >&2
+exit 1

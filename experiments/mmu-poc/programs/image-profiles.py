@@ -103,6 +103,7 @@ def pack(selected, output):
             install(PROGRAMS / 'doomgeneric-LICENSE', tree / 'usr/share/licenses/doomgeneric/LICENSE', 0o644)
         install(PROGRAMS / 'gfxdemo', tree / 'usr/bin/gfxdemo')
         install(PROGRAMS / 'cpubench', tree / 'usr/bin/cpubench')
+        install(REPO / 'paperboard/linux/download-mode', tree / 'usr/bin/download-mode')
         install(PROGRAMS / 'dtach', tree / 'usr/bin/dtach')
         install(PROGRAMS / 'dtach-b027c27b2439081064d07a86883c8e0b20a183c9/COPYING',
                 tree / 'usr/share/licenses/dtach/COPYING', 0o644)

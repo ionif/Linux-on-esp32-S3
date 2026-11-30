@@ -17,6 +17,7 @@
 #include "esp_system.h"
 #include "esp_lcd_panel_io.h"
 #include "soc/soc.h"
+#include "soc/rtc_cntl_reg.h"
 #include "epd_procedural.h"
 #include "terminal.h"
 #include "driver/gpio.h"
@@ -36,6 +37,7 @@ void pb_console_write(const uint8_t* data,size_t len);
 
 // ---- Runtime controls, written by Linux straight to /dev/epd (never reach the terminal) ------
 //   ESC ] pbclk=N BEL   pixel clock in MHz (1..40); engine: rebuilds the bus between frames
+//   ESC ] pbdownload BEL  restart into the ROM's USB download mode (for flashing)
 //   ESC ] pbmem BEL     print core-0 SRAM, renderer and engine stats on the panel
 //   ESC ] pbrot=N BEL   engine: bit0 flips the window's row axis, bit1 its column axis
 //   ESC ] pbwin=N BEL   engine: window start column on the panel (multiple of 8, 0..528)
@@ -52,7 +54,7 @@ void pb_console_write(const uint8_t* data,size_t len);
 //   ESC ] pbgfxack=N BEL  engine, pixel mode: 1 = report each shown frame as ESC G ! / ESC G . on input
 //   ESC ] pbpad=N BEL   engine, pixel mode: 1 = game-pad buttons in the keyboard area (see pad_names)
 static volatile int req_clk, req_clk_msg, req_rot=-1, req_win=-1, req_swap=-1, req_cols=-1;
-static volatile bool req_mem, req_clear, eng_wanted=true, req_poweroff;
+static volatile bool req_mem, req_clear, eng_wanted=true, req_poweroff, req_download;
 static volatile int64_t req_poweroff_at;
 // PaperS3 power off, as M5Unified does it (Power_Class.inl, POWER_HOLD = GPIO44 for the PaperS3):
 // a single low level is not enough on this board, so pulse it 5 x (low 50 ms, high 50 ms). The power
@@ -66,6 +68,14 @@ static void pb_power_off_pulse(void) {
         gpio_set_level(PB_POWER_HOLD,0);vTaskDelay(pdMS_TO_TICKS(50));
         gpio_set_level(PB_POWER_HOLD,1);vTaskDelay(pdMS_TO_TICKS(50));
     }
+}
+// ESC]pbdownload BEL (Linux: download-mode): restart into the ROM's USB download mode, like holding
+// the side button, so the host can flash without touching the board. The force-download flag lives
+// in an RTC register that survives the reset; esptool clears it when it resets the chip afterwards.
+// No shutdown handlers (esp_restart would stop Wi-Fi with Linux still using it): a plain system reset.
+static void pb_download_reset(void) {
+    REG_WRITE(RTC_CNTL_OPTION1_REG,RTC_CNTL_FORCE_DOWNLOAD_BOOT);
+    esp_rom_software_reset_system();
 }
 static const char pb_still_on[]="[power] still on after the power-off pulse (running from USB?)\r\n";
 static int cur_clk=5, fail_clk, last_err;
@@ -589,6 +599,7 @@ static void e_task_fn(void* arg) {
         e_gfx_apply();
         bool any=kb_flash>0||kb_full_frames>0||kb_rect_frames>0;
         for(int r=0;r<E_WROWS && !any;++r)any=e_dirty[r]||e_rowcnt[r]||e_tidycnt[r];
+        if(req_download){e_power(false);pb_download_reset();}   // panel high voltage off first
         if(req_poweroff && (!any || esp_timer_get_time()-req_poweroff_at>3000000)) {
             // Drawing has finished (or 3 s passed): leave the panel unpowered, then cut power.
             req_poweroff=false;e_power(false);pb_power_off_pulse();
@@ -955,6 +966,7 @@ static bool pb_control(const uint8_t* d,size_t n) {
     else if(m>4 && !memcmp(p,"win=",4)){int v=pb_num(d,8,n-1)&~7;req_win=v>960-E_WCOLS?960-E_WCOLS:v;}
     else if(m>5 && !memcmp(p,"swap=",5))req_swap=pb_num(d,9,n-1)&3;
     else if(m==5 && !memcmp(p,"clear",5))req_clear=true;
+    else if(m==8 && !memcmp(p,"download",8)){req_download=true;if(e_task)xTaskNotifyGive(e_task);}
     else if(m==8 && !memcmp(p,"poweroff",8)){req_poweroff_at=esp_timer_get_time();req_poweroff=true;}
     else if(m>5 && !memcmp(p,"cols=",5)){int v=pb_num(d,9,n-1);if(v==PB_COLS||v==PB_MAX_COLS)req_cols=v;}
     else if(m>7 && !memcmp(p,"frames=",7)){int v=pb_num(d,11,n-1);if(v>=1&&v<=15)e_push_frames=v;}
@@ -1009,6 +1021,7 @@ static void console_task(void* arg) {
             pb_feed(&current,(const uint8_t*)msg,strlen(msg));pending=true;
         }
         if(req_cols>0){pb_set_cols(&current,(unsigned)req_cols);req_cols=-1;pending=true;}
+        if(req_download){epd_poweroff();pb_download_reset();}
         if(req_poweroff && esp_timer_get_time()-req_poweroff_at>2000000) {
             req_poweroff=false;pb_power_off_pulse();
             pb_feed(&current,(const uint8_t*)pb_still_on,sizeof(pb_still_on)-1);pending=true;
