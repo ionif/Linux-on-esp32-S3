@@ -47,8 +47,8 @@ void pb_console_write(const uint8_t* data,size_t len);
 //   ESC ] pbgfx=N BEL   engine: 1 = pixel mode (ESC _ px packets draw the window), 0 = terminal
 //   ESC ] pbsync BEL    engine, pixel mode: end of frame; shown once the previous frame has settled
 //   ESC ] pbgfxframes=N BEL  engine, pixel mode: pushes per change (default 6; terminal uses pbframes)
-//   ESC ] pbgfxpix=N BEL  engine, pixel mode: 1 = per-pixel push counters (default), 2 = same but a
-//                         pixel turns round at once when its target flips, 0 = per row
+//   ESC ] pbgfxpix=N BEL  engine, pixel mode: 2 = per-pixel push counters, a pixel turns round at
+//                         once when its target flips (default); 1 = it finishes first; 0 = per row
 //   ESC ] pbgfxack=N BEL  engine, pixel mode: 1 = report each shown frame as ESC G ! / ESC G . on input
 //   ESC ] pbpad=N BEL   engine, pixel mode: 1 = game-pad buttons in the keyboard area (see pad_names)
 static volatile int req_clk, req_clk_msg, req_rot=-1, req_win=-1, req_swap=-1, req_cols=-1;
@@ -110,7 +110,7 @@ static int e_push_frames=4;            // PaperBoy: push a changed pixel for 4 f
 // where black turns white, 6 looked good (~7 shown frames/s), 8 cleanest (~5.5/s).
 static int e_gfx_push_frames=6;
 static volatile bool e_gfx;            // pixel mode (see pb_pixels)
-// Per-pixel drive in pixel mode (ESC]pbgfxpix=1, the default): every pixel has its own push counter,
+// Per-pixel drive in pixel mode (ESC]pbgfxpix=1; 2, the default, is below): every pixel has its own push counter,
 // so a pixel that is idle starts toward a new frame's color on the next even push, while pixels still
 // moving finish their pushes first (the smear rule holds per pixel: no drive is cut short or
 // reversed). New frames are taken at once instead of waiting for the whole previous frame to settle.
@@ -118,9 +118,9 @@ static volatile bool e_gfx;            // pixel mode (see pb_pixels)
 // is free and holds counter bit 1, eM bit 0 (bit-sliced, 32 pixels per word op). Two bits count to
 // 3, so one count = two pushes: pixels start on even pushes and are driven 2*ceil(gfxframes/2)
 // pushes. eC = color a pixel is driven toward / holds. pbgfxpix=0 (or no eP): row counters below.
-// ESC]pbgfxpix=2: a moving pixel whose target flips turns round with a full count toward the new
-// color (no tail behind moving things; fast movers may not reach full black on the way).
-static volatile int e_pix_wanted=1;
+// ESC]pbgfxpix=2 (default): a moving pixel whose target flips turns round with a full count toward
+// the new color (no tail behind moving things; fast movers may not reach full black on the way).
+static volatile int e_pix_wanted=2;   // user: turning round looked better than finishing first (box test)
 static volatile bool gfx_pix;          // this pixel-mode session uses per-pixel drive (set by pb_gfx)
 static bool e_pix, e_pix_even;         // engine task: per-pixel counters in use; push parity
 static uint32_t* eP;                   // pixel mode: staging plane (row mode) or counter bit 1
