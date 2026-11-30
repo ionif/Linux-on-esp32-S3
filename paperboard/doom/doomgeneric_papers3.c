@@ -76,7 +76,7 @@ static int free_run;   // the panel takes frames at once (ESC G .: per-pixel dri
 static uint32_t ready_at, sent_at, lead_ms=80, drive_ms=125;
 // Stats (printed at exit): converted frames, conversion and flush time, bytes sent, and the time
 // from an input event to the end of the next frame's flush.
-static unsigned st_frames, st_kicked, st_events, st_lag_n;
+static unsigned st_frames, st_kicked, st_events, st_lag_n, st_sb_reused;
 static unsigned long long st_conv_us, st_flush_us, st_bytes, st_lag_us, st_lag_max;
 static unsigned long long ev_at;         // time of the oldest input event not yet in a sent frame
 static unsigned long long now_us(void) {
@@ -87,8 +87,8 @@ static void print_stats(FILE* f) {
     double secs=(now_us()-((unsigned long long)t_start.tv_sec*1000000ull+(unsigned long long)t_start.tv_nsec/1000u))/1e6;
     unsigned n=st_frames?st_frames:1;
     fprintf(f,"doom: %u frames converted in %.1f s (%.1f/s), %u right after input\n",st_frames,secs,st_frames/secs,st_kicked);
-    fprintf(f,"doom: convert %.1f ms, send %.1f ms, %.1f KB per frame (averages)\n",
-            st_conv_us/1000.0/n,st_flush_us/1000.0/n,st_bytes/1024.0/n);
+    fprintf(f,"doom: convert %.1f ms, send %.1f ms, %.1f KB per frame (averages); status bar reused in %u\n",
+            st_conv_us/1000.0/n,st_flush_us/1000.0/n,st_bytes/1024.0/n,st_sb_reused);
     if(st_lag_n)fprintf(f,"doom: input event -> frame sent: %.0f ms average, %.0f ms worst (%u events)\n",
             st_lag_us/1000.0/st_lag_n,st_lag_max/1000.0,st_events);
 }
@@ -198,6 +198,15 @@ static void build_tone(const uint8_t* src) {
 //
 // Toned source rows (tone[] applied), a ring of 4 keyed by row; reset every frame (tone changes).
 static uint8_t trows[4][SW];
+// Doom's status bar (source rows 168-199 = output rows 252-299) is a separate area: sharpening doesn't
+// look across its top edge and the dither error doesn't flow into it, so the same status bar always
+// dithers the same way. When its source rows and the tone table are unchanged, last frame's bits are
+// reused instead of converting it again (and its dots don't change on the panel).
+#define SB_SRC 168
+#define SB_OUT (SB_SRC*3/2)
+static uint8_t sb_src[(SH-SB_SRC)*SW], sb_tone[256];
+static uint32_t sb_bits[PIC_H-SB_OUT][W/32];
+static int sb_valid;
 static int trow_tag[4];
 static const uint8_t* trow(const uint8_t* src,int r) {
     int i=r&3;
@@ -213,7 +222,8 @@ static const uint8_t* trow(const uint8_t* src,int r) {
 // across: out[3i]=3s[2i], out[3i+1]=s[2i]+2s[2i+1], out[3i+2]=2s[2i+1]+s[2i+2] (values x3).
 #define SHARP(x,L,C,R) ({int b_=(4*(C)+u[x]+d[x]+(L)+(R))>>3, v_=2*(C)-b_; v_<0?0:v_>255?255:v_;})
 static void hz_row(const uint8_t* src,int r,int16_t* out) {
-    const uint8_t *u=trow(src,r>0?r-1:r), *m=trow(src,r), *d=trow(src,r<SH-1?r+1:r);
+    int ru=r>0&&r!=SB_SRC?r-1:r, rd=r<SH-1&&r!=SB_SRC-1?r+1:r;   // edges clamped, incl. the status bar's
+    const uint8_t *u=trow(src,ru), *m=trow(src,r), *d=trow(src,rd);
     int mL=m[0], mC=m[0], mR=m[1];   // neighbours of x=0 (left edge clamped)
     int s0=SHARP(0,mL,mC,mR);
     for(int i=0;i<W/3;++i) {
@@ -311,11 +321,20 @@ static void convert(void) {
     memset(err_buf,0,sizeof(err_buf));
     memset(rows,0,sizeof(rows));
     for(int i=0;i<4;++i)trow_tag[i]=-1;
+    int sb_same=sb_valid && !memcmp(src+SB_SRC*SW,sb_src,sizeof(sb_src)) && !memcmp(tone,sb_tone,sizeof(sb_tone));
+    if(sb_same)++st_sb_reused;
     hz_row(src,0,hz[0]);
     PROF(P_HZ);
     int have=0;        // hz[0] holds source row 2k
     for(int oy=0;oy<PIC_H;++oy) {
         int k=oy/3, ph=oy%3;
+        int py=PIC_Y0+oy;
+        uint32_t* bits=rows[py&7];
+        if(oy>=SB_OUT && sb_same) {   // status bar unchanged: last frame's bits
+            memcpy(bits,sb_bits[oy-SB_OUT],sizeof(sb_bits[0]));
+            goto packed;
+        }
+        if(oy==SB_OUT){memset(err_buf[oy%3],0,sizeof(err_buf[0]));memset(err_buf[(oy+1)%3],0,sizeof(err_buf[0]));}
         if(ph==0) {
             if(have!=2*k){memcpy(hz[0],hz[2],sizeof(hz[0]));have=2*k;}   // row 2k = last row 2k+2
             hz_row(src,2*k+1<SH?2*k+1:SH-1,hz[1]);
@@ -323,19 +342,20 @@ static void convert(void) {
             PROF(P_HZ);
         }
         int16_t *e0=err_buf[oy%3]+1,*e1=err_buf[(oy+1)%3]+1,*e2=err_buf[(oy+2)%3]+1;
-        int py=PIC_Y0+oy;
-        uint32_t* bits=rows[py&7];
         if(ph==0)atk_row(hz[0],3,hz[0],0,e0,e1,e2,bits);
         else if(ph==1)atk_row(hz[0],1,hz[1],2,e0,e1,e2,bits);
         else atk_row(hz[1],2,hz[2],1,e0,e1,e2,bits);
         memset(e0-1,0,sizeof(err_buf[0]));   // becomes the row two ahead
+        if(oy>=SB_OUT)memcpy(sb_bits[oy-SB_OUT],bits,sizeof(sb_bits[0]));
         PROF(P_ATK);
+    packed:
         if((py&7)==7||oy==PIC_H-1) {
             pack_rows(rows,py>>3);
             memset(rows,0,sizeof(rows));   // a partial last group leaves its other rows white
             PROF(P_PACK);
         }
     }
+    if(!sb_same){memcpy(sb_src,src+SB_SRC*SW,sizeof(sb_src));memcpy(sb_tone,tone,sizeof(sb_tone));sb_valid=1;}
     if(prof){prof_cpu_us+=cpu_us()-c0;++prof_frames;}
 }
 static void print_prof(FILE* f,const char* what) {
