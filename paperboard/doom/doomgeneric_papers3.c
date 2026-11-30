@@ -23,7 +23,7 @@
 //   1-7 weapons  y n menu answers; any other printable key goes through as itself.
 //
 // Environment: DOOM_GAMMA (default 0.8, after the levels stretch; lower = brighter), DOOM_FRAME_MS,
-// DOOM_DRIVE_MS, DOOM_HOLD_MS. At exit Doom prints frame and timing counts to stderr and /tmp/doom.stats.
+// DOOM_DRIVE_MS, DOOM_HOLD_MS, DOOM_PROFILE (1: per-stage conversion times at exit). At exit Doom prints frame and timing counts to stderr and /tmp/doom.stats.
 // Defaults: without -iwad Doom runs in /home/doom (DOOMWADDIR) and finds the IWAD there; the zone is
 // 2048 KiB in all unless -kb or -mb is given (no MMU: -kb takes it in chunks of up to 1 MB; see
 // doomgeneric-papers3.patch).
@@ -66,6 +66,7 @@ static double gam=0.8;
 static unsigned char gamma_lut[GAMMA_STEPS+1];   // t in 0..1 (x GAMMA_STEPS) -> pow(t,gam)*255
 static unsigned frame_ms=120, hold_ms=180, last_frame;
 static struct timespec t_start;
+static int prof;                         // DOOM_PROFILE: per-stage conversion times
 static int kick;                         // an input event arrived: convert the next frame at once
 // Pacing by the panel's reports: paced once one arrives; in_flight = a frame sent and not yet
 // reported; ready_at = when the panel should be ready for the next one; lead_ms = conversion +
@@ -97,6 +98,7 @@ static void put(const void* p,size_t n) {
     while(n){ssize_t r=write(epd,p,n);if(r<0&&errno==EINTR)continue;if(r<=0)return;p=(const char*)p+r;n-=(size_t)r;}
 }
 static void ctl(const char* s){put(s,strlen(s));}
+static void prof_bench(void);
 static void restore(void) {
     int was=epd>=0;
     if(epd>=0){ctl("\033]pbgfx=0\007");close(epd);epd=-1;}
@@ -105,6 +107,7 @@ static void restore(void) {
         print_stats(stderr);
         FILE* f=fopen("/tmp/doom.stats","w");
         if(f){print_stats(f);fclose(f);}
+        prof_bench();
     }
 }
 static void on_signal(int s){(void)s;restore();_exit(1);}
@@ -115,6 +118,7 @@ void DG_Init(void) {
     if((e=getenv("DOOM_FRAME_MS")))frame_ms=(unsigned)atoi(e);
     if((e=getenv("DOOM_HOLD_MS")))hold_ms=(unsigned)atoi(e);
     if((e=getenv("DOOM_DRIVE_MS")))drive_ms=(unsigned)atoi(e);
+    if((e=getenv("DOOM_PROFILE")))prof=atoi(e)!=0;
     clock_gettime(CLOCK_MONOTONIC,&t_start);
     for(int i=0;i<=GAMMA_STEPS;++i)gamma_lut[i]=(unsigned char)(pow((double)i/GAMMA_STEPS,gam)*255.0+0.5);
     epd=open("/dev/epd",O_WRONLY);
@@ -207,6 +211,100 @@ static void hz_row(const uint8_t* src,int r,int16_t* s,int16_t* out) {
         out[3*i]=(int16_t)(3*p);out[3*i+1]=(int16_t)(p+2*q);out[3*i+2]=(int16_t)(2*q+n);
     }
 }
+// Profiling (DOOM_PROFILE=1): time per conversion stage, in game and, at exit, for the last frame
+// converted 20 more times in a row (warm caches): if that is much faster, Doom's own rendering
+// evicts the conversion's data; if not, the code itself is slow on this core.
+enum {P_TONE,P_HZ,P_VERT,P_ATK,P_PACK,P_N};
+static const char* const prof_names[P_N]={"tone table","sharpen+scale across","scale down","Atkinson","pack bits"};
+static unsigned long long prof_us[P_N], prof_last, prof_cpu_us, prof_frames;
+#define PROF_START() do{if(prof)prof_last=now_us();}while(0)
+#define PROF(i) do{if(prof){unsigned long long t_=now_us();prof_us[i]+=t_-prof_last;prof_last=t_;}}while(0)
+static unsigned long long cpu_us(void) {
+    struct timespec t;clock_gettime(CLOCK_PROCESS_CPUTIME_ID,&t);
+    return (unsigned long long)t.tv_sec*1000000ull+(unsigned long long)t.tv_nsec/1000u;
+}
+static void convert(void) {
+    unsigned long long c0=prof?cpu_us():0;
+    if(palette_changed||!luma_valid){build_luma();palette_changed=false;}
+    const uint8_t* src=(const uint8_t*)DG_ScreenBuffer;
+    PROF_START();
+    build_tone(src);
+    PROF(P_TONE);
+    // The 1.5x bilinear step has a fixed pattern: every 2 source pixels give 3 output pixels with
+    // weights (3,0) (1,2) (2,1), in both directions. Each sharpened source row is scaled across once
+    // (hz_row, x3); output rows mix two of those (x3 again), so values are 0..2295 (x9) and the
+    // Atkinson threshold and error work in the same units - no division per pixel.
+    // Output bits collect 8 rows at a time in col[] and then go into the column-major fb.
+    static int16_t hz[3][W], vrow[W], sharp[SW];
+    static int16_t err[3][W+4];
+    static unsigned char col[W];
+    memset(err,0,sizeof(err));
+    memset(col,0,sizeof(col));
+    hz_row(src,0,sharp,hz[0]);
+    PROF(P_HZ);
+    int have=0;        // hz[0] holds source row 2k
+    for(int oy=0;oy<PIC_H;++oy) {
+        int k=oy/3, ph=oy%3;
+        if(ph==0) {
+            if(have!=2*k){memcpy(hz[0],hz[2],sizeof(hz[0]));have=2*k;}   // row 2k = last row 2k+2
+            hz_row(src,2*k+1<SH?2*k+1:SH-1,sharp,hz[1]);
+            hz_row(src,2*k+2<SH?2*k+2:SH-1,sharp,hz[2]);
+            PROF(P_HZ);
+        }
+        const int16_t *a=hz[0],*b=hz[1],*c=hz[2];
+        if(ph==0)for(int x=0;x<W;++x)vrow[x]=(int16_t)(3*a[x]);
+        else if(ph==1)for(int x=0;x<W;++x)vrow[x]=(int16_t)(a[x]+2*b[x]);
+        else for(int x=0;x<W;++x)vrow[x]=(int16_t)(2*b[x]+c[x]);
+        PROF(P_VERT);
+        int16_t *e0=err[oy%3]+2,*e1=err[(oy+1)%3]+2,*e2=err[(oy+2)%3]+2;
+        int py=PIC_Y0+oy;
+        unsigned char bit=(unsigned char)(1u<<(py&7));
+        for(int ox=0;ox<W;++ox) {
+            int v=vrow[ox]+e0[ox], q;
+            if(v<1152){q=v;col[ox]|=bit;}else q=v-2295;   // 128 and 255, x9
+            q/=8;   // Atkinson: 1/8 to six neighbours, 2/8 dropped
+            e0[ox+1]+=(int16_t)q;e0[ox+2]+=(int16_t)q;
+            e1[ox-1]+=(int16_t)q;e1[ox]+=(int16_t)q;e1[ox+1]+=(int16_t)q;
+            e2[ox]+=(int16_t)q;
+        }
+        memset(err[oy%3],0,sizeof(err[0]));   // becomes the row two ahead
+        PROF(P_ATK);
+        if((py&7)==7||oy==PIC_H-1) {
+            int byte=py>>3;
+            for(int x=0;x<W;++x)fb[x][byte]=col[x];
+            memset(col,0,sizeof(col));
+            PROF(P_PACK);
+        }
+    }
+    if(prof){prof_cpu_us+=cpu_us()-c0;++prof_frames;}
+}
+static void print_prof(FILE* f,const char* what) {
+    if(!prof_frames)return;
+    unsigned long long all=0;
+    for(int i=0;i<P_N;++i)all+=prof_us[i];
+    fprintf(f,"doom: %s, %llu frames: %.1f ms per frame (%.1f ms CPU time)\n",what,prof_frames,
+            all/1000.0/prof_frames,prof_cpu_us/1000.0/prof_frames);
+    for(int i=0;i<P_N;++i)fprintf(f,"doom:   %-22s %5.1f ms\n",prof_names[i],prof_us[i]/1000.0/prof_frames);
+}
+static void prof_bench(void) {   // at exit: the last frame again, 20 times in a row
+    if(!prof||!prof_frames||!luma_valid)return;
+    static unsigned long long game_us[P_N],game_cpu,game_frames;
+    memcpy(game_us,prof_us,sizeof(prof_us));game_cpu=prof_cpu_us;game_frames=prof_frames;
+    memset(prof_us,0,sizeof(prof_us));prof_cpu_us=0;prof_frames=0;
+    for(int i=0;i<20;++i)convert();
+    static unsigned long long b_us[P_N],b_cpu,b_frames;
+    memcpy(b_us,prof_us,sizeof(prof_us));b_cpu=prof_cpu_us;b_frames=prof_frames;
+    FILE* outs[2]={stderr,fopen("/tmp/doom.stats","a")};
+    for(int o=0;o<2;++o) {
+        if(!outs[o])continue;
+        memcpy(prof_us,game_us,sizeof(prof_us));prof_cpu_us=game_cpu;prof_frames=game_frames;
+        print_prof(outs[o],"conversion in game");
+        memcpy(prof_us,b_us,sizeof(prof_us));prof_cpu_us=b_cpu;prof_frames=b_frames;
+        print_prof(outs[o],"same frame again, 20 times in a row");
+    }
+    if(outs[1])fclose(outs[1]);
+}
+
 static void read_input(void);
 void DG_DrawFrame(void) {
     read_input();   // pick up the panel's latest report
@@ -223,50 +321,7 @@ void DG_DrawFrame(void) {
     kick=0;
     unsigned long long ev=ev_at, t0=now_us();
     ev_at=0;
-    if(palette_changed||!luma_valid){build_luma();palette_changed=false;}
-    const uint8_t* src=(const uint8_t*)DG_ScreenBuffer;
-    build_tone(src);
-    // The 1.5x bilinear step has a fixed pattern: every 2 source pixels give 3 output pixels with
-    // weights (3,0) (1,2) (2,1), in both directions. Each sharpened source row is scaled across once
-    // (hz_row, x3); output rows mix two of those (x3 again), so values are 0..2295 (x9) and the
-    // Atkinson threshold and error work in the same units - no division per pixel.
-    // Output bits collect 8 rows at a time in col[] and then go into the column-major fb.
-    static int16_t hz[3][W], vrow[W], sharp[SW];
-    static int16_t err[3][W+4];
-    static unsigned char col[W];
-    memset(err,0,sizeof(err));
-    memset(col,0,sizeof(col));
-    hz_row(src,0,sharp,hz[0]);
-    int have=0;        // hz[0] holds source row 2k
-    for(int oy=0;oy<PIC_H;++oy) {
-        int k=oy/3, ph=oy%3;
-        if(ph==0) {
-            if(have!=2*k){memcpy(hz[0],hz[2],sizeof(hz[0]));have=2*k;}   // row 2k = last row 2k+2
-            hz_row(src,2*k+1<SH?2*k+1:SH-1,sharp,hz[1]);
-            hz_row(src,2*k+2<SH?2*k+2:SH-1,sharp,hz[2]);
-        }
-        const int16_t *a=hz[0],*b=hz[1],*c=hz[2];
-        if(ph==0)for(int x=0;x<W;++x)vrow[x]=(int16_t)(3*a[x]);
-        else if(ph==1)for(int x=0;x<W;++x)vrow[x]=(int16_t)(a[x]+2*b[x]);
-        else for(int x=0;x<W;++x)vrow[x]=(int16_t)(2*b[x]+c[x]);
-        int16_t *e0=err[oy%3]+2,*e1=err[(oy+1)%3]+2,*e2=err[(oy+2)%3]+2;
-        int py=PIC_Y0+oy;
-        unsigned char bit=(unsigned char)(1u<<(py&7));
-        for(int ox=0;ox<W;++ox) {
-            int v=vrow[ox]+e0[ox], q;
-            if(v<1152){q=v;col[ox]|=bit;}else q=v-2295;   // 128 and 255, x9
-            q/=8;   // Atkinson: 1/8 to six neighbours, 2/8 dropped
-            e0[ox+1]+=(int16_t)q;e0[ox+2]+=(int16_t)q;
-            e1[ox-1]+=(int16_t)q;e1[ox]+=(int16_t)q;e1[ox+1]+=(int16_t)q;
-            e2[ox]+=(int16_t)q;
-        }
-        memset(err[oy%3],0,sizeof(err[0]));   // becomes the row two ahead
-        if((py&7)==7||oy==PIC_H-1) {
-            int byte=py>>3;
-            for(int x=0;x<W;++x)fb[x][byte]=col[x];
-            memset(col,0,sizeof(col));
-        }
-    }
+    convert();
     unsigned long long t1=now_us();
     flush();
     unsigned long long t2=now_us();
