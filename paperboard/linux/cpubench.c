@@ -22,16 +22,21 @@ static void report(const char* what,double secs,double units) {
     printf("%-14s %8.2f cycles per unit (%.0f units in %.2f s)\n",what,secs*240e6/units,units,secs);
 }
 
+#ifdef __XTENSA__
 #define ADD1 "add %0, %0, %1\n"
+#define ADDS(n,a,b) __asm__ volatile(".rept " #n "\n" ADD1 ".endr\n" : "+r"(a) : "r"(b))
+#else   // host syntax check only: the numbers mean nothing off the board
+#define ADDS(n,a,b) do{for(int k_=0;k_<(n);++k_)__asm__ volatile("" : "+r"(a));(a)+=(b)*(n);}while(0)
+#endif
 #define CODE(n) static __attribute__((noinline)) uint32_t code_##n(uint32_t a,uint32_t b) { \
-        __asm__ volatile(".rept " #n "\n" ADD1 ".endr\n" : "+r"(a) : "r"(b)); return a; }
+        ADDS(n,a,b); return a; }
 CODE(1024)
 CODE(4096)
 CODE(16384)
 
 static uint32_t alu(long n,uint32_t a,uint32_t b) {
     for(long i=0;i<n;++i)
-        __asm__ volatile(".rept 16\n" ADD1 ".endr\n" : "+r"(a) : "r"(b));
+        ADDS(16,a,b);
     return a;
 }
 static uint32_t load(const uint32_t* p,size_t words,int passes) {
