@@ -231,19 +231,55 @@ static void hz_row(const uint8_t* src,int r,int16_t* out) {
 // the next two pixels in registers and each next-row error cell written once.
 //   e0: this row's error from earlier rows; e1: next row (adds q from x-1, x, x+1); e2: row after
 //   (zero on entry, gets q from x). Same sums as adding q into six cells per pixel.
+// Branch-free inner loop (taken branches are expensive on this in-order core): black/white is a
+// 0/-1 mask, and e1[-1] is a padding cell so the left edge needs no test. The row's bits collect in
+// a register, 32 pixels per word (bit i = pixel 32c+i, 1 = black), for pack_rows().
 static inline __attribute__((always_inline)) void atk_row(const int16_t* P,int kp,const int16_t* Q,
-        int kq,const int16_t* e0,int16_t* e1,int16_t* e2,unsigned char* col,unsigned char bit) {
+        int kq,const int16_t* e0,int16_t* e1,int16_t* e2,uint32_t* bits) {
     int r1=0,r2=0,qm1=0,qm2=0;
-    for(int x=0;x<W;++x) {
-        int v=kp*P[x]+(kq?kq*Q[x]:0)+e0[x]+r1, q;
-        if(v<1152){q=v;col[x]|=bit;}else q=v-2295;   // 128 and 255, x9
-        q/=8;   // Atkinson: 1/8 to six neighbours, 2/8 dropped
-        r1=r2+q;r2=q;
-        if(x>0)e1[x-1]=(int16_t)(e1[x-1]+qm2+qm1+q);
-        qm2=qm1;qm1=q;
-        e2[x]=(int16_t)q;
+    for(int c=0;c<W/32;++c) {
+        uint32_t acc=0;
+        for(int i=0;i<32;++i) {
+            int v=kp*P[i]+(kq?kq*Q[i]:0)+e0[i]+r1;
+            int blk=(v-1152)>>31;                 // -1 if black (v < 128 x9), else 0
+            int q=v-(~blk&2295);                  // error after black (0) or white (255 x9)
+            acc=(acc>>1)|((uint32_t)blk&0x80000000u);
+            q=(q+((q>>31)&7))>>3;                 // q/8, rounding toward zero like C division
+            r1=r2+q;r2=q;
+            e1[i-1]=(int16_t)(e1[i-1]+qm2+qm1+q);   // x=0 writes the padding cell
+            qm2=qm1;qm1=q;
+            e2[i]=(int16_t)q;
+        }
+        bits[c]=acc;
+        P+=32;Q+=32;e0+=32;e1+=32;e2+=32;
     }
-    e1[W-1]=(int16_t)(e1[W-1]+qm2+qm1);
+    e1[-1]=(int16_t)(e1[-1]+qm2+qm1);   // e1 now points one past the row: cell W-1
+}
+// Up to 8 output rows of bits (rows[j][c], j = row py&7) into the column-major fb byte for those
+// rows: fb[x][byte] bit j = pixel (x, row j). 8x8 bit transposes (Hacker's Delight, transpose8),
+// with rows and columns reversed to match its MSB-first layout.
+static void pack_rows(uint32_t rows[8][W/32],int byte) {
+    for(int c=0;c<W/32;++c) {
+        for(int k=0;k<4;++k) {
+            int sh=8*k;
+            uint32_t a0=(rows[0][c]>>sh)&255,a1=(rows[1][c]>>sh)&255,a2=(rows[2][c]>>sh)&255,
+                     a3=(rows[3][c]>>sh)&255,a4=(rows[4][c]>>sh)&255,a5=(rows[5][c]>>sh)&255,
+                     a6=(rows[6][c]>>sh)&255,a7=(rows[7][c]>>sh)&255;
+            uint32_t x=a7<<24|a6<<16|a5<<8|a4, y=a3<<24|a2<<16|a1<<8|a0, t;
+            t=(x^(x>>7))&0x00AA00AAu;x=x^t^(t<<7);
+            t=(y^(y>>7))&0x00AA00AAu;y=y^t^(t<<7);
+            t=(x^(x>>14))&0x0000CCCCu;x=x^t^(t<<14);
+            t=(y^(y>>14))&0x0000CCCCu;y=y^t^(t<<14);
+            t=(x&0xF0F0F0F0u)|((y>>4)&0x0F0F0F0Fu);
+            y=((x<<4)&0xF0F0F0F0u)|(y&0x0F0F0F0Fu);
+            x=t;
+            int x0=32*c+8*k;
+            fb[x0+7][byte]=(unsigned char)(x>>24);fb[x0+6][byte]=(unsigned char)(x>>16);
+            fb[x0+5][byte]=(unsigned char)(x>>8);fb[x0+4][byte]=(unsigned char)x;
+            fb[x0+3][byte]=(unsigned char)(y>>24);fb[x0+2][byte]=(unsigned char)(y>>16);
+            fb[x0+1][byte]=(unsigned char)(y>>8);fb[x0+0][byte]=(unsigned char)y;
+        }
+    }
 }
 // Profiling (DOOM_PROFILE=1): time per conversion stage, in game and, at exit, for the last frame
 // converted 20 more times in a row (warm caches): if that is much faster, Doom's own rendering
@@ -268,12 +304,12 @@ static void convert(void) {
     // weights (3,0) (1,2) (2,1), in both directions. Each sharpened source row is scaled across once
     // (hz_row, x3); output rows mix two of those (x3 again, inside atk_row), so values are 0..2295
     // (x9) and the Atkinson threshold and error work in the same units - no division per pixel.
-    // Output bits collect 8 rows at a time in col[] and then go into the column-major fb.
+    // Output bits collect 8 rows at a time in rows[] and then go into the column-major fb.
     static int16_t hz[3][W];
-    static int16_t err[3][W];
-    static unsigned char col[W];
-    memset(err,0,sizeof(err));
-    memset(col,0,sizeof(col));
+    static int16_t err_buf[3][W+1];   // [0] of each row: padding for e1[-1]
+    static uint32_t rows[8][W/32];   // bits of the current 8 output rows
+    memset(err_buf,0,sizeof(err_buf));
+    memset(rows,0,sizeof(rows));
     for(int i=0;i<4;++i)trow_tag[i]=-1;
     hz_row(src,0,hz[0]);
     PROF(P_HZ);
@@ -286,18 +322,17 @@ static void convert(void) {
             hz_row(src,2*k+2<SH?2*k+2:SH-1,hz[2]);
             PROF(P_HZ);
         }
-        int16_t *e0=err[oy%3],*e1=err[(oy+1)%3],*e2=err[(oy+2)%3];
+        int16_t *e0=err_buf[oy%3]+1,*e1=err_buf[(oy+1)%3]+1,*e2=err_buf[(oy+2)%3]+1;
         int py=PIC_Y0+oy;
-        unsigned char bit=(unsigned char)(1u<<(py&7));
-        if(ph==0)atk_row(hz[0],3,hz[0],0,e0,e1,e2,col,bit);
-        else if(ph==1)atk_row(hz[0],1,hz[1],2,e0,e1,e2,col,bit);
-        else atk_row(hz[1],2,hz[2],1,e0,e1,e2,col,bit);
-        memset(e0,0,sizeof(err[0]));   // becomes the row two ahead
+        uint32_t* bits=rows[py&7];
+        if(ph==0)atk_row(hz[0],3,hz[0],0,e0,e1,e2,bits);
+        else if(ph==1)atk_row(hz[0],1,hz[1],2,e0,e1,e2,bits);
+        else atk_row(hz[1],2,hz[2],1,e0,e1,e2,bits);
+        memset(e0-1,0,sizeof(err_buf[0]));   // becomes the row two ahead
         PROF(P_ATK);
         if((py&7)==7||oy==PIC_H-1) {
-            int byte=py>>3;
-            for(int x=0;x<W;++x)fb[x][byte]=col[x];
-            memset(col,0,sizeof(col));
+            pack_rows(rows,py>>3);
+            memset(rows,0,sizeof(rows));   // a partial last group leaves its other rows white
             PROF(P_PACK);
         }
     }
