@@ -27,8 +27,12 @@ flags="$CFLAGS -DNORMALUNIX -DLINUX -D_DEFAULT_SOURCE -DCMAP256 -DDOOMGENERIC_RE
 obj=$(mktemp -d)
 trap 'rm -rf "$obj"' EXIT
 export CC flags d obj
-printf '%s\n' $objs | xargs -P "${JOBS:-8}" -I{} sh -c '"$CC" $flags -c "$d/{}.c" -o "$obj/{}.o"'
-"$CC" $flags -Wall -Wextra -I"$d" -c "$here/doomgeneric_papers3.c" -o "$obj/doomgeneric_papers3.o"
+# -O2 (speed) instead of the size-first -Os for the hot code: the frame conversion and Doom's
+# column/span drawers. -Os turns divisions by constants into divide instructions.
+fast="r_draw m_fixed"
+export fast
+printf '%s\n' $objs | xargs -P "${JOBS:-8}" -I{} sh -c 'o=; case " $fast " in *" {} "*) o=-O2;; esac; "$CC" $flags $o -c "$d/{}.c" -o "$obj/{}.o"'
+"$CC" $flags -O2 -Wall -Wextra -I"$d" -c "$here/doomgeneric_papers3.c" -o "$obj/doomgeneric_papers3.o"
 # Doom recurses through the BSP while rendering: a bigger stack than the 64 KiB default.
 "$CC" $CFLAGS -Wl,--gc-sections,-z,stack-size=131072 "$obj"/*.o -o "$out" -lm
 "${CC%gcc}strip" "$out"

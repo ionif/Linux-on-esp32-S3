@@ -56,6 +56,8 @@ static unsigned char luma[256];          // palette index -> gray 0..255 (255 = 
 static unsigned char tone[256];          // palette index -> gray after levels + gamma, this frame
 static int luma_valid, lv_lo=-1, lv_hi;  // levels, smoothed (x16)
 static double gam=0.8;
+#define GAMMA_STEPS 1024
+static unsigned char gamma_lut[GAMMA_STEPS+1];   // t in 0..1 (x GAMMA_STEPS) -> pow(t,gam)*255
 static unsigned frame_ms=120, hold_ms=180, last_frame;
 static struct timespec t_start;
 static int kick;                         // an input event arrived: convert the next frame at once
@@ -101,6 +103,7 @@ void DG_Init(void) {
     if((e=getenv("DOOM_FRAME_MS")))frame_ms=(unsigned)atoi(e);
     if((e=getenv("DOOM_HOLD_MS")))hold_ms=(unsigned)atoi(e);
     clock_gettime(CLOCK_MONOTONIC,&t_start);
+    for(int i=0;i<=GAMMA_STEPS;++i)gamma_lut[i]=(unsigned char)(pow((double)i/GAMMA_STEPS,gam)*255.0+0.5);
     epd=open("/dev/epd",O_WRONLY);
     if(epd<0){perror("doom: /dev/epd");exit(1);}
     if(isatty(STDIN_FILENO)&&!tcgetattr(STDIN_FILENO,&saved)) {
@@ -163,11 +166,12 @@ static void build_tone(const uint8_t* src) {
     if(hi<lo+16)hi=lo+16;
     if(lv_lo<0){lv_lo=(int)lo*16;lv_hi=(int)hi*16;}
     else{lv_lo+=((int)lo*16-lv_lo)/4;lv_hi+=((int)hi*16-lv_hi)/4;}
-    double l=lv_lo/16.0,h=lv_hi/16.0;
+    // Integer only: the S3 has no double-precision FPU, and pow() per entry per frame was slow.
+    int l=lv_lo, span=lv_hi-lv_lo;   // x16
+    if(span<16)span=16;
     for(int i=0;i<256;++i) {
-        double t=(luma[i]-l)/(h-l);
-        t=t<0?0:t>1?1:t;
-        tone[i]=(unsigned char)(pow(t,gam)*255.0+0.5);
+        int t=((luma[i]*16-l)*GAMMA_STEPS)/span;
+        tone[i]=gamma_lut[t<0?0:t>GAMMA_STEPS?GAMMA_STEPS:t];
     }
 }
 // Source row r after the unsharp mask: 2c - (4c + N + S + E + W)/8.
@@ -178,6 +182,15 @@ static void sharp_row(const uint8_t* src,int r,int16_t* out) {
         int b=(4*c+tone[up[x]]+tone[dn[x]]+tone[row[x>0?x-1:x]]+tone[row[x<SW-1?x+1:x]])/8;
         int v=2*c-b;
         out[x]=(int16_t)(v<0?0:v>255?255:v);
+    }
+}
+// Source row r sharpened, then scaled 2 -> 3 across: out[3i]=3s[2i], out[3i+1]=s[2i]+2s[2i+1],
+// out[3i+2]=2s[2i+1]+s[2i+2] (values x3).
+static void hz_row(const uint8_t* src,int r,int16_t* s,int16_t* out) {
+    sharp_row(src,r,s);
+    for(int i=0;i<W/3;++i) {
+        int p=s[2*i], q=s[2*i+1], n=2*i+2<SW?s[2*i+2]:q;
+        out[3*i]=(int16_t)(3*p);out[3*i+1]=(int16_t)(p+2*q);out[3*i+2]=(int16_t)(2*q+n);
     }
 }
 void DG_DrawFrame(void) {
@@ -191,39 +204,46 @@ void DG_DrawFrame(void) {
     if(palette_changed||!luma_valid){build_luma();palette_changed=false;}
     const uint8_t* src=(const uint8_t*)DG_ScreenBuffer;
     build_tone(src);
-    // Rows go out in order: two sharpened source rows for the bilinear step, and the Atkinson error
-    // for this row and the next two (2 columns of padding each side).
-    static int16_t sa[SW],sb[SW];
+    // The 1.5x bilinear step has a fixed pattern: every 2 source pixels give 3 output pixels with
+    // weights (3,0) (1,2) (2,1), in both directions. Each sharpened source row is scaled across once
+    // (hz_row, x3); output rows mix two of those (x3 again), so values are 0..2295 (x9) and the
+    // Atkinson threshold and error work in the same units - no division per pixel.
+    // Output bits collect 8 rows at a time in col[] and then go into the column-major fb.
+    static int16_t hz[3][W], vrow[W], sharp[SW];
     static int16_t err[3][W+4];
-    int16_t *s0=sa,*s1=sb;
-    int have=-1;
+    static unsigned char col[W];
     memset(err,0,sizeof(err));
-    for(int x=0;x<W;++x)memset(fb[x]+YB0,0,YB1-YB0);
+    memset(col,0,sizeof(col));
+    hz_row(src,0,sharp,hz[0]);
+    int have=0;        // hz[0] holds source row 2k
     for(int oy=0;oy<PIC_H;++oy) {
-        // source position in thirds: oy*2/3 = sy + fy/3
-        int sy=oy*2/3, fy=(oy*2)%3;
-        int sy1=sy+1<SH?sy+1:sy;
-        if(have!=sy){
-            if(have==sy-1&&have>=0){int16_t* t=s0;s0=s1;s1=t;}
-            else sharp_row(src,sy,s0);
-            sharp_row(src,sy1,s1);have=sy;
+        int k=oy/3, ph=oy%3;
+        if(ph==0) {
+            if(have!=2*k){memcpy(hz[0],hz[2],sizeof(hz[0]));have=2*k;}   // row 2k = last row 2k+2
+            hz_row(src,2*k+1<SH?2*k+1:SH-1,sharp,hz[1]);
+            hz_row(src,2*k+2<SH?2*k+2:SH-1,sharp,hz[2]);
         }
+        const int16_t *a=hz[0],*b=hz[1],*c=hz[2];
+        if(ph==0)for(int x=0;x<W;++x)vrow[x]=(int16_t)(3*a[x]);
+        else if(ph==1)for(int x=0;x<W;++x)vrow[x]=(int16_t)(a[x]+2*b[x]);
+        else for(int x=0;x<W;++x)vrow[x]=(int16_t)(2*b[x]+c[x]);
         int16_t *e0=err[oy%3]+2,*e1=err[(oy+1)%3]+2,*e2=err[(oy+2)%3]+2;
         int py=PIC_Y0+oy;
         unsigned char bit=(unsigned char)(1u<<(py&7));
-        int byte=py>>3;
         for(int ox=0;ox<W;++ox) {
-            int sx=ox*2/3, fx=(ox*2)%3, sx1=sx+1<SW?sx+1:sx;
-            int top=s0[sx]*(3-fx)+s0[sx1]*fx, bot=s1[sx]*(3-fx)+s1[sx1]*fx;
-            int v=(top*(3-fy)+bot*fy)/9+e0[ox];
-            int q;
-            if(v<128){q=v;fb[ox][byte]|=bit;}else q=v-255;
+            int v=vrow[ox]+e0[ox], q;
+            if(v<1152){q=v;col[ox]|=bit;}else q=v-2295;   // 128 and 255, x9
             q/=8;   // Atkinson: 1/8 to six neighbours, 2/8 dropped
             e0[ox+1]+=(int16_t)q;e0[ox+2]+=(int16_t)q;
             e1[ox-1]+=(int16_t)q;e1[ox]+=(int16_t)q;e1[ox+1]+=(int16_t)q;
             e2[ox]+=(int16_t)q;
         }
         memset(err[oy%3],0,sizeof(err[0]));   // becomes the row two ahead
+        if((py&7)==7||oy==PIC_H-1) {
+            int byte=py>>3;
+            for(int x=0;x<W;++x)fb[x][byte]=col[x];
+            memset(col,0,sizeof(col));
+        }
     }
     unsigned long long t1=now_us();
     flush();
