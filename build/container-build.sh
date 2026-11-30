@@ -146,6 +146,8 @@ userspace() {
         -Os -Wall -Wextra "$repo/paperboard/linux/epd-shell.c" -o "$exp/out/programs/epd-shell"
     "$base/crosstool-NG/builds/xtensa-esp32s3-linux-uclibcfdpic/bin/xtensa-esp32s3-linux-uclibcfdpic-gcc" \
         -Os -Wall -Wextra "$repo/paperboard/linux/gfxdemo.c" -o "$exp/out/programs/gfxdemo"
+    "$base/crosstool-NG/builds/xtensa-esp32s3-linux-uclibcfdpic/bin/xtensa-esp32s3-linux-uclibcfdpic-gcc" \
+        -O2 -Wall -Wextra "$repo/paperboard/linux/cpubench.c" -o "$exp/out/programs/cpubench"
     # Doom (doomgeneric, GPL-2.0) for the panel window; pinned in paperboard/doom/build-doom.sh.
     doom_rev=$(sed -n 's/^DOOMGENERIC_REV=//p' "$repo/paperboard/doom/build-doom.sh")
     clone_locked https://github.com/ozkl/doomgeneric "$doom_rev" "$exp/out/doomgeneric-src"
