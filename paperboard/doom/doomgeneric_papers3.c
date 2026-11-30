@@ -10,7 +10,8 @@
 // driving (ESC G !, or ESC G . if nothing changed), and Doom converts the next frame so that it
 // arrives as that drive ends (DOOM_DRIVE_MS, default 125, minus the measured conversion and send
 // time): one frame per drive, from the newest game state, instead of frames waiting in the queue.
-// Without reports (older firmware) frames are converted every DOOM_FRAME_MS (default 120), and at
+// When the reports say the panel takes frames at once (ESC G ., per-pixel drive) every rendered
+// frame is converted. Without reports (older firmware) frames are converted every DOOM_FRAME_MS (default 120), and at
 // once after a key or pad event.
 // The picture sits at portrait y 64..363 of the 480x432 window.
 //
@@ -70,6 +71,7 @@ static int kick;                         // an input event arrived: convert the 
 // reported; ready_at = when the panel should be ready for the next one; lead_ms = conversion +
 // send time (smoothed), so conversion starts that long before ready_at.
 static int paced, in_flight;
+static int free_run;   // the panel takes frames at once (ESC G .: per-pixel drive): convert every frame
 static uint32_t ready_at, sent_at, lead_ms=80, drive_ms=125;
 // Stats (printed at exit): converted frames, conversion and flush time, bytes sent, and the time
 // from an input event to the end of the next frame's flush.
@@ -209,7 +211,10 @@ static void read_input(void);
 void DG_DrawFrame(void) {
     read_input();   // pick up the panel's latest report
     uint32_t now=DG_GetTicksMs();
-    if(paced) {
+    if(free_run) {
+        // Per-pixel drive takes every frame at once: no waiting for reports. A report that says the
+        // panel is busy again (row mode, ESC G !) switches pacing back on.
+    } else if(paced) {
         if(in_flight && now-sent_at<500)return;                 // not reported yet (500 ms: lost)
         if(luma_valid && (int32_t)(now+lead_ms-ready_at)<0)return;   // too early: it would wait
     } else if(luma_valid && now-last_frame<frame_ms && !palette_changed && !kick)return;
@@ -322,7 +327,7 @@ static void read_input(void) {
                 if(i+2<n && buf[i+1]=='G') {
                     unsigned char c=buf[i+2];
                     if(c=='!'||c=='.') {   // the panel started driving our frame (or had nothing to do)
-                        paced=1;in_flight=0;
+                        paced=1;in_flight=0;free_run=c=='.';
                         ready_at=DG_GetTicksMs()+(c=='!'?drive_ms:0);
                     } else pad_event(c);
                     i+=2;continue;
