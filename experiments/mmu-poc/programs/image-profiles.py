@@ -30,7 +30,11 @@ PACKAGES = {
                         'usr/share/fork-real/peer.sh', 'usr/share/fork-real/Makefile.test']},
     'micropython': {'binary': 'usr/bin/micropython', 'source': 'programs/micropython-linux',
                    'extras': ['usr/share/licenses/micropython', 'usr/lib/micropython',
-                              'usr/share/program-tests/micropython-test.py']},
+                              'usr/share/program-tests/micropython-test.py',
+                              # MMU proof-of-concept's own MicroPython (~384 KB): same program, also
+                              # dropped when micropython is (PaperS3: room for Doom)
+                              'usr/share/mmu/micropython.elf', 'usr/share/mmu/selftest.py',
+                              'usr/bin/micropython-mmu']},
     'socat': {'binary': 'usr/bin/socat', 'source': 'programs/socat',
               'extras': ['usr/share/licenses/socat', 'usr/share/program-tests/network-tools-test.sh']}}
 
