@@ -821,7 +821,9 @@ static void pb_gfx(bool on) {   // IPC task: same task as the pixel packets, so 
         memset(eT,0,E_PLANE*4);for(int r=0;r<E_WROWS;++r)e_dirty[r]=1;
     }
     e_gfx=on;
-    if(!on)req_term_redraw=true;
+    // Back to the terminal: a full clean first (white, black, white). Pixel mode's fast-changing
+    // dither leaves the window gray, which the terminal's 4-push redraw does not clear.
+    if(!on){req_term_redraw=true;req_clear=true;}
 }
 static void pb_gfx_sync(void) {
     if(!e_on || !e_gfx)return;
