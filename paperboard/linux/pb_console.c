@@ -47,6 +47,7 @@ void pb_console_write(const uint8_t* data,size_t len);
 //   ESC ] pbgfx=N BEL   engine: 1 = pixel mode (ESC _ px packets draw the window), 0 = terminal
 //   ESC ] pbsync BEL    engine, pixel mode: end of frame; shown once the previous frame has settled
 //   ESC ] pbgfxframes=N BEL  engine, pixel mode: pushes per change (default 6; terminal uses pbframes)
+//   ESC ] pbgfxpix=N BEL  engine, pixel mode: 1 = per-pixel push counters (default), 0 = per row
 //   ESC ] pbgfxack=N BEL  engine, pixel mode: 1 = report each shown frame as ESC G ! / ESC G . on input
 //   ESC ] pbpad=N BEL   engine, pixel mode: 1 = game-pad buttons in the keyboard area (see pad_names)
 static volatile int req_clk, req_clk_msg, req_rot=-1, req_win=-1, req_swap=-1, req_cols=-1;
@@ -108,6 +109,15 @@ static int e_push_frames=4;            // PaperBoy: push a changed pixel for 4 f
 // where black turns white, 6 looked good (~7 shown frames/s), 8 cleanest (~5.5/s).
 static int e_gfx_push_frames=6;
 static volatile bool e_gfx;            // pixel mode (see pb_pixels)
+// Per-pixel drive in pixel mode (ESC]pbgfxpix=1, the default): every pixel has its own push counter
+// (0..7, bit-sliced over eM = bit 0, eQ1, eQ2: 32 pixels per word op), so a pixel that is idle starts
+// toward a new frame's color on the very next push, while pixels still moving finish their pushes
+// first (the smear rule holds per pixel: no drive is cut short or reversed). New frames are taken at
+// once instead of waiting for the whole previous frame to settle. eC = color a pixel is driven
+// toward / holds. Off (or no SRAM for the planes): the row counters below.
+static volatile bool e_pix_wanted=true;
+static bool e_pix;                     // engine task: per-pixel counters in use
+static uint32_t *eQ1,*eQ2;
 // Non-flashing tidy-up against ghosting: once the window has been still for e_tidy_ms, push every
 // pixel toward its current color for e_tidy_frames frames (ESC]pbtidy=MS, 0 disables).
 static int e_tidy_ms=1500, e_tidy_frames=3;
@@ -226,6 +236,34 @@ static void e_row(int r,uint8_t* out,bool last,bool full) {
             *out++=(uint8_t)v;*out++=(uint8_t)(v>>8);
         }
     }
+}
+// Per-pixel drive of one window row; returns whether any pixel of the row is still moving.
+static bool e_row_pix(int r,uint8_t* out) {
+    uint32_t *t=eT+r*E_SW,*c=eC+r*E_SW,*q0=eM+r*E_SW,*q1=eQ1+r*E_SW,*q2=eQ2+r*E_SW;
+    const unsigned n1=(unsigned)(e_gfx_push_frames>7?7:e_gfx_push_frames)-1;   // count after this push
+    uint32_t left=0;
+    for(int w=0;w<E_SW;++w) {
+        uint32_t a0=q0[w],a1=q1[w],a2=q2[w];
+        uint32_t act=a0|a1|a2;
+        uint32_t st=~act&(t[w]^c[w]);           // idle and wrong: start toward the target
+        c[w]=(c[w]&~st)|(t[w]&st);
+        // moving pixels: count - 1 (borrow ripples through the bit planes)
+        uint32_t b1=act&~a0, b2=b1&~a1;
+        a0^=act;a1^=b1;a2^=b2;
+        // starting pixels: count n1
+        if(n1&1)a0|=st;
+        if(n1&2)a1|=st;
+        if(n1&4)a2|=st;
+        q0[w]=a0;q1[w]=a1;q2[w]=a2;
+        left|=a0|a1|a2;
+        uint32_t drv=act|st, blk=drv&c[w], wht=drv&~c[w];
+        int nbytes=(w==E_SW-1)?2:4;
+        for(int j=0;j<nbytes;++j) {
+            uint16_t v=e_lutb[(blk>>(8*j))&255]|e_lutw[(wht>>(8*j))&255];
+            *out++=(uint8_t)v;*out++=(uint8_t)(v>>8);
+        }
+    }
+    return left!=0;
 }
 static void e_frame_start(void) {
     gpio_set_level(E_GDCK,1);esp_rom_delay_us(7);gpio_set_level(E_GDSP,0);esp_rom_delay_us(10);
@@ -478,12 +516,13 @@ static bool e_frame(void) {   // returns whether any row carried a real change
     unsigned rows=0;int k=0;bool changed=false;
     e_frame_start();
     for(int r=0;r<E_WROWS;++r) {
-        if(e_dirty[r]){e_dirty[r]=0;e_rowcnt[r]=(uint8_t)(e_gfx?e_gfx_push_frames:e_push_frames);e_tidycnt[r]=0;}   // (re)start the push
+        if(e_dirty[r]){e_dirty[r]=0;e_rowcnt[r]=e_pix?1:(uint8_t)(e_gfx?e_gfx_push_frames:e_push_frames);e_tidycnt[r]=0;}   // (re)start the push
         int px=(e_rot&1)?(E_WROWS-1-r):r;
         bool kb=kb_row_active(px);
         if(!e_rowcnt[r] && !e_tidycnt[r] && !kb){e_send(e_zero);continue;}
         uint8_t* b=e_buf[k];
-        if(e_rowcnt[r]) {e_row(r,b+e_col0/4,--e_rowcnt[r]==0,false);changed=true;}
+        if(e_rowcnt[r] && e_pix) {e_rowcnt[r]=e_row_pix(r,b+e_col0/4)?1:0;changed=true;}
+        else if(e_rowcnt[r]) {e_row(r,b+e_col0/4,--e_rowcnt[r]==0,false);changed=true;}
         else if(e_tidycnt[r]) {--e_tidycnt[r];e_row(r,b+e_col0/4,false,true);}
         else memset(b+e_col0/4,0,E_WCOLS/4);
         if(kb_enabled) {if(kb)kb_row(px,b+E_WCOLS/4);else memset(b+E_WCOLS/4,0,KB_H/4);}
@@ -503,6 +542,7 @@ static void e_push(uint8_t code,int n) {
 }
 static void e_state_white(void) {   // panel window is white and settled
     memset(eC,0,E_PLANE*4);memset(eM,0,E_PLANE*4);
+    if(eQ1){memset(eQ1,0,E_PLANE*4);memset(eQ2,0,E_PLANE*4);}
     memset(e_rowcnt,0,sizeof(e_rowcnt));memset(e_tidycnt,0,sizeof(e_tidycnt));for(int r=0;r<E_WROWS;++r)e_dirty[r]=1;
 }
 static void e_gfx_apply(void);   // pixel mode, below
@@ -528,6 +568,18 @@ static void e_task_fn(void* arg) {
             e_push(W,8);e_push(B,8);e_push(W,8);e_state_white();
             if(kb_enabled)kb_draw_all();
             idle_since=esp_timer_get_time();
+        }
+        {   // per-pixel drive on/off: switch only when no row is mid-push, with the counters cleared
+            bool want=e_gfx && e_pix_wanted && eQ1 && eQ2;
+            if(want!=e_pix) {
+                bool busy=false;
+                for(int r=0;r<E_WROWS && !busy;++r)busy=e_rowcnt[r]!=0;
+                if(!busy || !want) {
+                    memset(eM,0,E_PLANE*4);memset(eQ1,0,E_PLANE*4);memset(eQ2,0,E_PLANE*4);
+                    if(!want)for(int r=0;r<E_WROWS;++r){e_rowcnt[r]=0;e_dirty[r]=1;}   // row mode re-checks every row
+                    e_pix=want;
+                }
+            }
         }
         kb_service();
         e_gfx_apply();
@@ -799,14 +851,14 @@ static bool pb_pixels(const uint8_t* d,size_t n) {
 // Engine task: show the staged frame if one is complete and the previous one has settled.
 static void e_gfx_apply(void) {
     if(!gfx_commit || !e_gfx || !eP)return;
-    for(int r=0;r<E_WROWS;++r)if(e_dirty[r]||e_rowcnt[r])return;
+    if(!e_pix)for(int r=0;r<E_WROWS;++r)if(e_dirty[r]||e_rowcnt[r])return;   // per-pixel: take it now
     gfx_commit=false;
     bool changed=false;
     for(int r=0;r<E_WROWS;++r) {
         uint32_t *src=eP+r*E_SW, *dst=eT+r*E_SW;
         if(memcmp(src,dst,E_SW*4)){memcpy(dst,src,E_SW*4);e_dirty[r]=1;changed=true;}
     }
-    if(gfx_ack)kb_emit(changed?"\033G!":"\033G.",3);
+    if(gfx_ack)kb_emit(changed&&!e_pix?"\033G!":"\033G.",3);   // per-pixel: ready for the next one now
     ++gfx_shown;
     int64_t w=esp_timer_get_time()-gfx_sync_at;gfx_wait_us+=w;if(w>gfx_wait_max)gfx_wait_max=w;
 }
@@ -816,6 +868,12 @@ static void pb_gfx(bool on) {   // IPC task: same task as the pixel packets, so 
     if(on) {
         // Staging plane: allocated on first use and kept (freeing it could race the engine).
         if(!eP)eP=heap_caps_aligned_calloc(4,1,E_PLANE*4,MALLOC_CAP_INTERNAL|MALLOC_CAP_8BIT);
+        // Per-pixel counter planes (kept once allocated; without them pixel mode uses row counters).
+        if(eP && !eQ1 && !eQ2) {
+            uint32_t* a=heap_caps_aligned_calloc(4,1,E_PLANE*4,MALLOC_CAP_INTERNAL|MALLOC_CAP_8BIT);
+            uint32_t* b=a?heap_caps_aligned_calloc(4,1,E_PLANE*4,MALLOC_CAP_INTERNAL|MALLOC_CAP_8BIT):NULL;
+            if(a&&b){eQ2=b;eQ1=a;}else free(a);
+        }
         if(eP)memset(eP,0,E_PLANE*4);
         gfx_commit=false;
         memset(eT,0,E_PLANE*4);for(int r=0;r<E_WROWS;++r)e_dirty[r]=1;
@@ -873,9 +931,9 @@ static void pb_mem_line(char* out,size_t n) {
              (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_DMA));
     if(len<0||(size_t)len>=n)return;
     if(e_on)snprintf(out+len,n-len,"[eng] clk=%dMHz frames=%u last %u rows %u us push=%d tidy=%dms/%u rot=%d win=%d dropped=%u keys-dropped=%u\r\n"
-                     "[gfx] mode=%d push=%d staged=%d packets=%u columns=%u rejected=%u frames %u sent %u shown, wait %u ms avg %u max\r\n",
+                     "[gfx] mode=%d pix=%d push=%d staged=%d packets=%u columns=%u rejected=%u frames %u sent %u shown, wait %u ms avg %u max\r\n",
                      e_clk,e_frames,e_rows_last,(unsigned)e_frame_us,e_push_frames,e_tidy_ms,e_tidies,e_rot,e_col0,dropped_chunks,kb_dropped,
-                     e_gfx?1:0,e_gfx_push_frames,eP?1:0,gfx_pkts,gfx_cols,gfx_bad,gfx_syncs,gfx_shown,
+                     e_gfx?1:0,e_pix?1:(eQ1?0:-1),e_gfx_push_frames,eP?1:0,gfx_pkts,gfx_cols,gfx_bad,gfx_syncs,gfx_shown,
                      (unsigned)(gfx_shown?gfx_wait_us/1000/gfx_shown:0),(unsigned)(gfx_wait_max/1000));
     else snprintf(out+len,n-len,"[epd] clk=%dMHz last update %u rows in %u ms, draw errors=%u\r\n",
                   cur_clk,last_rows,(unsigned)(last_update_us/1000),err_count);
@@ -899,6 +957,7 @@ static bool pb_control(const uint8_t* d,size_t n) {
     else if(m>5 && !memcmp(p,"tidy=",5)){int v=pb_num(d,9,n-1);e_tidy_ms=v>60000?60000:v;}
     else if(m>4 && !memcmp(p,"gfx=",4))pb_gfx(pb_num(d,8,n-1)!=0);
     else if(m==4 && !memcmp(p,"sync",4))pb_gfx_sync();
+    else if(m>7 && !memcmp(p,"gfxpix=",7))e_pix_wanted=pb_num(d,11,n-1)!=0;
     else if(m>7 && !memcmp(p,"gfxack=",7)){if(e_gfx)gfx_ack=pb_num(d,11,n-1)!=0;}
     else if(m>4 && !memcmp(p,"pad=",4)){if(e_gfx||!pb_num(d,8,n-1))req_pad=pb_num(d,8,n-1)!=0;}
     else if(m>4 && !memcmp(p,"eng=",4)){eng_wanted=pb_num(d,8,n-1)!=0;if(eng_wanted&&!e_on)e_tried=false;}
