@@ -575,16 +575,14 @@ static void e_task_fn(void* arg) {
             if(kb_enabled)kb_draw_all();
             idle_since=esp_timer_get_time();
         }
-        {   // per-pixel drive on/off: switch only when no row is mid-push, with the counters cleared
+        {   // per-pixel drive on/off. Switch at once: waiting for every row to finish its push never
+            // happened while frames kept arriving (each restarts rows). Rows mid-push are re-checked
+            // from scratch; at worst a pixel caught mid-push is left a little gray, once.
             bool want=e_gfx && gfx_pix;
             if(want!=e_pix) {
-                bool busy=false;
-                for(int r=0;r<E_WROWS && !busy;++r)busy=e_rowcnt[r]!=0;
-                if(!busy || !want) {
-                    memset(eM,0,E_PLANE*4);memset(eP,0,E_PLANE*4);
-                    if(!want)for(int r=0;r<E_WROWS;++r){e_rowcnt[r]=0;e_dirty[r]=1;}   // row mode re-checks every row
-                    e_pix=want;
-                }
+                memset(eM,0,E_PLANE*4);memset(eP,0,E_PLANE*4);
+                for(int r=0;r<E_WROWS;++r){e_rowcnt[r]=0;e_dirty[r]=1;}
+                e_pix=want;
             }
         }
         kb_service();
