@@ -47,7 +47,8 @@ void pb_console_write(const uint8_t* data,size_t len);
 //   ESC ] pbgfx=N BEL   engine: 1 = pixel mode (ESC _ px packets draw the window), 0 = terminal
 //   ESC ] pbsync BEL    engine, pixel mode: end of frame; shown once the previous frame has settled
 //   ESC ] pbgfxframes=N BEL  engine, pixel mode: pushes per change (default 6; terminal uses pbframes)
-//   ESC ] pbgfxpix=N BEL  engine, pixel mode: 1 = per-pixel push counters (default), 0 = per row
+//   ESC ] pbgfxpix=N BEL  engine, pixel mode: 1 = per-pixel push counters (default), 2 = same but a
+//                         pixel turns round at once when its target flips, 0 = per row
 //   ESC ] pbgfxack=N BEL  engine, pixel mode: 1 = report each shown frame as ESC G ! / ESC G . on input
 //   ESC ] pbpad=N BEL   engine, pixel mode: 1 = game-pad buttons in the keyboard area (see pad_names)
 static volatile int req_clk, req_clk_msg, req_rot=-1, req_win=-1, req_swap=-1, req_cols=-1;
@@ -115,7 +116,9 @@ static volatile bool e_gfx;            // pixel mode (see pb_pixels)
 // first (the smear rule holds per pixel: no drive is cut short or reversed). New frames are taken at
 // once instead of waiting for the whole previous frame to settle. eC = color a pixel is driven
 // toward / holds. Off (or no SRAM for the planes): the row counters below.
-static volatile bool e_pix_wanted=true;
+// ESC]pbgfxpix=2: a moving pixel whose target flips turns round at once with a full count toward
+// the new color (no tail behind moving things; fast movers may not reach full black on the way).
+static volatile int e_pix_wanted=1;
 static bool e_pix;                     // engine task: per-pixel counters in use
 static uint32_t *eQ1,*eQ2;
 // Non-flashing tidy-up against ghosting: once the window has been still for e_tidy_ms, push every
@@ -245,8 +248,9 @@ static bool e_row_pix(int r,uint8_t* out) {
     for(int w=0;w<E_SW;++w) {
         uint32_t a0=q0[w],a1=q1[w],a2=q2[w];
         uint32_t act=a0|a1|a2;
-        uint32_t st=~act&(t[w]^c[w]);           // idle and wrong: start toward the target
+        uint32_t st=(e_pix_wanted==2?~0u:~act)&(t[w]^c[w]);   // idle (or turning round) and wrong: start
         c[w]=(c[w]&~st)|(t[w]&st);
+        a0&=~st;a1&=~st;a2&=~st;act&=~st;   // turning round: the old count is dropped
         // moving pixels: count - 1 (borrow ripples through the bit planes)
         uint32_t b1=act&~a0, b2=b1&~a1;
         a0^=act;a1^=b1;a2^=b2;
@@ -957,7 +961,7 @@ static bool pb_control(const uint8_t* d,size_t n) {
     else if(m>5 && !memcmp(p,"tidy=",5)){int v=pb_num(d,9,n-1);e_tidy_ms=v>60000?60000:v;}
     else if(m>4 && !memcmp(p,"gfx=",4))pb_gfx(pb_num(d,8,n-1)!=0);
     else if(m==4 && !memcmp(p,"sync",4))pb_gfx_sync();
-    else if(m>7 && !memcmp(p,"gfxpix=",7))e_pix_wanted=pb_num(d,11,n-1)!=0;
+    else if(m>7 && !memcmp(p,"gfxpix=",7))e_pix_wanted=pb_num(d,11,n-1);
     else if(m>7 && !memcmp(p,"gfxack=",7)){if(e_gfx)gfx_ack=pb_num(d,11,n-1)!=0;}
     else if(m>4 && !memcmp(p,"pad=",4)){if(e_gfx||!pb_num(d,8,n-1))req_pad=pb_num(d,8,n-1)!=0;}
     else if(m>4 && !memcmp(p,"eng=",4)){eng_wanted=pb_num(d,8,n-1)!=0;if(eng_wanted&&!e_on)e_tried=false;}
