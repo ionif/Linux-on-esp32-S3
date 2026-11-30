@@ -192,30 +192,64 @@ static void build_tone(const uint8_t* src) {
         tone[i]=gamma_lut[t<0?0:t>GAMMA_STEPS?GAMMA_STEPS:t];
     }
 }
-// Source row r after the unsharp mask: 2c - (4c + N + S + E + W)/8.
-static void sharp_row(const uint8_t* src,int r,int16_t* out) {
-    const uint8_t *row=src+r*SW, *up=src+(r>0?r-1:r)*SW, *dn=src+(r<SH-1?r+1:r)*SW;
-    for(int x=0;x<SW;++x) {
-        int c=tone[row[x]];
-        int b=(4*c+tone[up[x]]+tone[dn[x]]+tone[row[x>0?x-1:x]]+tone[row[x<SW-1?x+1:x]])/8;
-        int v=2*c-b;
-        out[x]=(int16_t)(v<0?0:v>255?255:v);
+// On this chip Linux's memory is PSRAM behind a cache, and every load or store costs several cycles
+// even on a hit (profiled: ~4 cycles per access), so the conversion is written to touch memory as
+// little as possible: toned rows are cached, neighbours and error terms live in registers.
+//
+// Toned source rows (tone[] applied), a ring of 4 keyed by row; reset every frame (tone changes).
+static uint8_t trows[4][SW];
+static int trow_tag[4];
+static const uint8_t* trow(const uint8_t* src,int r) {
+    int i=r&3;
+    if(trow_tag[i]!=r) {
+        const uint8_t* s=src+r*SW;
+        uint8_t* d=trows[i];
+        for(int x=0;x<SW;++x)d[x]=tone[s[x]];
+        trow_tag[i]=r;
+    }
+    return trows[i];
+}
+// Source row r after the unsharp mask, 2c - (4c + N + S + E + W)/8 (edges clamped), scaled 2 -> 3
+// across: out[3i]=3s[2i], out[3i+1]=s[2i]+2s[2i+1], out[3i+2]=2s[2i+1]+s[2i+2] (values x3).
+#define SHARP(x,L,C,R) ({int b_=(4*(C)+u[x]+d[x]+(L)+(R))>>3, v_=2*(C)-b_; v_<0?0:v_>255?255:v_;})
+static void hz_row(const uint8_t* src,int r,int16_t* out) {
+    const uint8_t *u=trow(src,r>0?r-1:r), *m=trow(src,r), *d=trow(src,r<SH-1?r+1:r);
+    int mL=m[0], mC=m[0], mR=m[1];   // neighbours of x=0 (left edge clamped)
+    int s0=SHARP(0,mL,mC,mR);
+    for(int i=0;i<W/3;++i) {
+        int x1=2*i+1;
+        mL=mC;mC=mR;mR=x1+1<SW?m[x1+1]:mC;
+        int s1=SHARP(x1,mL,mC,mR), s2;
+        if(x1+1<SW){mL=mC;mC=mR;mR=x1+2<SW?m[x1+2]:mC;s2=SHARP(x1+1,mL,mC,mR);}
+        else s2=s1;   // right edge clamped
+        out[3*i]=(int16_t)(3*s0);out[3*i+1]=(int16_t)(s0+2*s1);out[3*i+2]=(int16_t)(2*s1+s2);
+        s0=s2;
     }
 }
-// Source row r sharpened, then scaled 2 -> 3 across: out[3i]=3s[2i], out[3i+1]=s[2i]+2s[2i+1],
-// out[3i+2]=2s[2i+1]+s[2i+2] (values x3).
-static void hz_row(const uint8_t* src,int r,int16_t* s,int16_t* out) {
-    sharp_row(src,r,s);
-    for(int i=0;i<W/3;++i) {
-        int p=s[2*i], q=s[2*i+1], n=2*i+2<SW?s[2*i+2]:q;
-        out[3*i]=(int16_t)(3*p);out[3*i+1]=(int16_t)(p+2*q);out[3*i+2]=(int16_t)(2*q+n);
+#undef SHARP
+// One output row: value kp*P[x] + kq*Q[x] (the 2 -> 3 step down, x9), Atkinson with the error for
+// the next two pixels in registers and each next-row error cell written once.
+//   e0: this row's error from earlier rows; e1: next row (adds q from x-1, x, x+1); e2: row after
+//   (zero on entry, gets q from x). Same sums as adding q into six cells per pixel.
+static inline __attribute__((always_inline)) void atk_row(const int16_t* P,int kp,const int16_t* Q,
+        int kq,const int16_t* e0,int16_t* e1,int16_t* e2,unsigned char* col,unsigned char bit) {
+    int r1=0,r2=0,qm1=0,qm2=0;
+    for(int x=0;x<W;++x) {
+        int v=kp*P[x]+(kq?kq*Q[x]:0)+e0[x]+r1, q;
+        if(v<1152){q=v;col[x]|=bit;}else q=v-2295;   // 128 and 255, x9
+        q/=8;   // Atkinson: 1/8 to six neighbours, 2/8 dropped
+        r1=r2+q;r2=q;
+        if(x>0)e1[x-1]=(int16_t)(e1[x-1]+qm2+qm1+q);
+        qm2=qm1;qm1=q;
+        e2[x]=(int16_t)q;
     }
+    e1[W-1]=(int16_t)(e1[W-1]+qm2+qm1);
 }
 // Profiling (DOOM_PROFILE=1): time per conversion stage, in game and, at exit, for the last frame
 // converted 20 more times in a row (warm caches): if that is much faster, Doom's own rendering
 // evicts the conversion's data; if not, the code itself is slow on this core.
 enum {P_TONE,P_HZ,P_VERT,P_ATK,P_PACK,P_N};
-static const char* const prof_names[P_N]={"tone table","sharpen+scale across","scale down","Atkinson","pack bits"};
+static const char* const prof_names[P_N]={"tone table","sharpen+scale across","(in Atkinson)","scale down+Atkinson","pack bits"};
 static unsigned long long prof_us[P_N], prof_last, prof_cpu_us, prof_frames;
 #define PROF_START() do{if(prof)prof_last=now_us();}while(0)
 #define PROF(i) do{if(prof){unsigned long long t_=now_us();prof_us[i]+=t_-prof_last;prof_last=t_;}}while(0)
@@ -232,42 +266,33 @@ static void convert(void) {
     PROF(P_TONE);
     // The 1.5x bilinear step has a fixed pattern: every 2 source pixels give 3 output pixels with
     // weights (3,0) (1,2) (2,1), in both directions. Each sharpened source row is scaled across once
-    // (hz_row, x3); output rows mix two of those (x3 again), so values are 0..2295 (x9) and the
-    // Atkinson threshold and error work in the same units - no division per pixel.
+    // (hz_row, x3); output rows mix two of those (x3 again, inside atk_row), so values are 0..2295
+    // (x9) and the Atkinson threshold and error work in the same units - no division per pixel.
     // Output bits collect 8 rows at a time in col[] and then go into the column-major fb.
-    static int16_t hz[3][W], vrow[W], sharp[SW];
-    static int16_t err[3][W+4];
+    static int16_t hz[3][W];
+    static int16_t err[3][W];
     static unsigned char col[W];
     memset(err,0,sizeof(err));
     memset(col,0,sizeof(col));
-    hz_row(src,0,sharp,hz[0]);
+    for(int i=0;i<4;++i)trow_tag[i]=-1;
+    hz_row(src,0,hz[0]);
     PROF(P_HZ);
     int have=0;        // hz[0] holds source row 2k
     for(int oy=0;oy<PIC_H;++oy) {
         int k=oy/3, ph=oy%3;
         if(ph==0) {
             if(have!=2*k){memcpy(hz[0],hz[2],sizeof(hz[0]));have=2*k;}   // row 2k = last row 2k+2
-            hz_row(src,2*k+1<SH?2*k+1:SH-1,sharp,hz[1]);
-            hz_row(src,2*k+2<SH?2*k+2:SH-1,sharp,hz[2]);
+            hz_row(src,2*k+1<SH?2*k+1:SH-1,hz[1]);
+            hz_row(src,2*k+2<SH?2*k+2:SH-1,hz[2]);
             PROF(P_HZ);
         }
-        const int16_t *a=hz[0],*b=hz[1],*c=hz[2];
-        if(ph==0)for(int x=0;x<W;++x)vrow[x]=(int16_t)(3*a[x]);
-        else if(ph==1)for(int x=0;x<W;++x)vrow[x]=(int16_t)(a[x]+2*b[x]);
-        else for(int x=0;x<W;++x)vrow[x]=(int16_t)(2*b[x]+c[x]);
-        PROF(P_VERT);
-        int16_t *e0=err[oy%3]+2,*e1=err[(oy+1)%3]+2,*e2=err[(oy+2)%3]+2;
+        int16_t *e0=err[oy%3],*e1=err[(oy+1)%3],*e2=err[(oy+2)%3];
         int py=PIC_Y0+oy;
         unsigned char bit=(unsigned char)(1u<<(py&7));
-        for(int ox=0;ox<W;++ox) {
-            int v=vrow[ox]+e0[ox], q;
-            if(v<1152){q=v;col[ox]|=bit;}else q=v-2295;   // 128 and 255, x9
-            q/=8;   // Atkinson: 1/8 to six neighbours, 2/8 dropped
-            e0[ox+1]+=(int16_t)q;e0[ox+2]+=(int16_t)q;
-            e1[ox-1]+=(int16_t)q;e1[ox]+=(int16_t)q;e1[ox+1]+=(int16_t)q;
-            e2[ox]+=(int16_t)q;
-        }
-        memset(err[oy%3],0,sizeof(err[0]));   // becomes the row two ahead
+        if(ph==0)atk_row(hz[0],3,hz[0],0,e0,e1,e2,col,bit);
+        else if(ph==1)atk_row(hz[0],1,hz[1],2,e0,e1,e2,col,bit);
+        else atk_row(hz[1],2,hz[2],1,e0,e1,e2,col,bit);
+        memset(e0,0,sizeof(err[0]));   // becomes the row two ahead
         PROF(P_ATK);
         if((py&7)==7||oy==PIC_H-1) {
             int byte=py>>3;
