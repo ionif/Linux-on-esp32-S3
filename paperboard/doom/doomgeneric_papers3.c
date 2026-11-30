@@ -23,8 +23,9 @@
 //
 // Environment: DOOM_GAMMA (default 0.8, after the levels stretch; lower = brighter), DOOM_FRAME_MS,
 // DOOM_DRIVE_MS, DOOM_HOLD_MS. At exit Doom prints frame and timing counts to stderr and /tmp/doom.stats.
-// Defaults: the IWAD is looked for in /home/doom (DOOMWADDIR), and the zone is 2048 KiB in all unless
-// -kb or -mb is given (no MMU: -kb takes it in chunks of up to 1 MB; see doomgeneric-papers3.patch).
+// Defaults: without -iwad Doom runs in /home/doom (DOOMWADDIR) and finds the IWAD there; the zone is
+// 2048 KiB in all unless -kb or -mb is given (no MMU: -kb takes it in chunks of up to 1 MB; see
+// doomgeneric-papers3.patch).
 #include <errno.h>
 #include <fcntl.h>
 #include <math.h>
@@ -359,8 +360,17 @@ int main(int argc,char** argv) {
     sync();
     int dc=open("/proc/sys/vm/drop_caches",O_WRONLY);
     if(dc>=0){if(write(dc,"3\n",2)<0){}close(dc);}
-    int has_zone=0;
-    for(int i=1;i<argc;++i)if(!strcmp(argv[i],"-kb")||!strcmp(argv[i],"-mb"))has_zone=1;
+    int has_zone=0,has_iwad=0;
+    for(int i=1;i<argc;++i) {
+        if(!strcmp(argv[i],"-kb")||!strcmp(argv[i],"-mb"))has_zone=1;
+        if(!strcmp(argv[i],"-iwad"))has_iwad=1;
+    }
+    // doomgeneric only searches the current directory for an IWAD (DOOMWADDIR is compiled out), so
+    // without -iwad run from DOOMWADDIR; its config and saves land there too.
+    if(!has_iwad) {
+        const char* dir=getenv("DOOMWADDIR");
+        if(dir && chdir(dir)!=0)fprintf(stderr,"doom: cannot enter %s\n",dir);
+    }
     static char* args[64];
     int n=0;
     for(int i=0;i<argc&&n<60;++i)args[n++]=argv[i];
