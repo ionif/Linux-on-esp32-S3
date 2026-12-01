@@ -94,8 +94,15 @@ int main(int argc,char** argv) {
             if(write_all(master,buf,n))break;
         }
         if(fds[2].revents&POLLIN) {   // on-screen keyboard keys
-            ssize_t n=read(display,buf,sizeof(buf));
-            if(n>0){if(write_all(master,buf,n))break;}
+            // One read = one packet from core 0. A packet starting "ESC P pb:" is a report (pbmem),
+            // not typing: it goes to /tmp/pbmem.txt so it can be read over USB or ssh.
+            static char rx[2048];
+            ssize_t n=read(display,rx,sizeof(rx));
+            if(n>=5 && !memcmp(rx,"\033Ppb:",5)) {
+                int f=open("/tmp/pbmem.txt",O_WRONLY|O_CREAT|O_TRUNC|O_CLOEXEC,0644);
+                if(f>=0){if(write_all(f,rx+5,(size_t)n-5)){}close(f);}
+            }
+            else if(n>0){if(write_all(master,rx,n))break;}
             else if(n<0&&errno!=EINTR&&errno!=EAGAIN)fds[2].fd=-1;   // older kernel: no keyboard input
         } else if(fds[2].revents&(POLLERR|POLLNVAL))fds[2].fd=-1;
     }

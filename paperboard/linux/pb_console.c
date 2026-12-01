@@ -1021,6 +1021,21 @@ static void pb_mem_line(char* out,size_t n) {
     else snprintf(out+len,n-len,"[epd] clk=%dMHz last update %u rows in %u ms, draw errors=%u\r\n",
                   cur_clk,last_rows,(unsigned)(last_update_us/1000),err_count);
 }
+// ESC]pbmem BEL: the report goes on the panel and, as one "ESC P pb:" packet, to Linux, where
+// epd-shell writes it to /tmp/pbmem.txt (readable over USB). Kept under 2 KB (one epd-shell read).
+static void pb_mem_report(PbTerminal* t) {
+    static char rep[1600];
+    int len=snprintf(rep,sizeof(rep),"\033Ppb:");
+    pb_mem_line(rep+len,sizeof(rep)-len);
+    pb_feed(t,(const uint8_t*)rep+len,strlen(rep+len));
+    len+=strlen(rep+len);
+    if((size_t)len<sizeof(rep)-1) {
+        pb_heap_line(rep+len,sizeof(rep)-len);
+        pb_feed(t,(const uint8_t*)rep+len,strlen(rep+len));
+        len+=strlen(rep+len);
+    }
+    kb_emit(rep,(size_t)len);
+}
 static int pb_num(const uint8_t* d,size_t i,size_t end) {
     int v=0;for(;i<end&&d[i]>='0'&&d[i]<='9';++i)v=v*10+d[i]-'0';return v;
 }
@@ -1072,7 +1087,7 @@ static void console_task(void* arg) {
             if(req_rot>=0){e_rot=req_rot;req_rot=-1;memset(eT,0,E_PLANE*4);e_shown_valid=false;pending=true;}
             if(req_cols>0){pb_set_cols(&current,(unsigned)req_cols);req_cols=-1;memset(eT,0,E_PLANE*4);e_shown_valid=false;pending=true;}
             if(req_swap>=0){e_swap=req_swap;req_swap=-1;e_build_luts();}
-            if(req_mem){req_mem=false;pb_mem_line(msg,sizeof(msg));pb_feed(&current,(const uint8_t*)msg,strlen(msg));pb_heap_line(msg,sizeof(msg));pb_feed(&current,(const uint8_t*)msg,strlen(msg));pending=true;}
+            if(req_mem){req_mem=false;pb_mem_report(&current);pending=true;}
             if(req_term_redraw){req_term_redraw=false;memset(eT,0,E_PLANE*4);e_shown_valid=false;pending=true;}
             if(pending && !e_gfx && uxQueueMessagesWaiting(queue)==0){e_render(&current);pending=false;}
             continue;
@@ -1093,7 +1108,7 @@ static void console_task(void* arg) {
             req_poweroff=false;pb_power_off_pulse();
             pb_feed(&current,(const uint8_t*)pb_still_on,sizeof(pb_still_on)-1);pending=true;
         }
-        if(req_mem) {req_mem=false;pb_mem_line(msg,sizeof(msg));pb_feed(&current,(const uint8_t*)msg,strlen(msg));pb_heap_line(msg,sizeof(msg));pb_feed(&current,(const uint8_t*)msg,strlen(msg));pending=true;}
+        if(req_mem){req_mem=false;pb_mem_report(&current);pending=true;}
         if(!pending || failed || xTaskGetTickCount()-last<pdMS_TO_TICKS(500))continue;
         int64_t t0=esp_timer_get_time();
         epd_poweron();
