@@ -64,8 +64,23 @@ toolchain() {
     make -j"$JOBS"
     ./ct-ng xtensa-esp32s3-linux-uclibcfdpic
     python3 "$repo/build/pin-toolchain.py" .config
+    # PaperS3: no Xtensa hardware loops (`loop`) in user code. mbedTLS's bignum code built with them
+    # never returned on the board (every HTTPS handshake hung); the same code without them works.
+    # CT_TARGET_CFLAGS covers the toolchain's own target libraries (uClibc, libgcc); the specs file
+    # below covers everything compiled later (Buildroot, our programs). Kernel builds (-D__KERNEL__)
+    # keep them.
+    if grep -q '^CT_TARGET_CFLAGS=' .config; then
+        sed -i 's/^CT_TARGET_CFLAGS=.*/CT_TARGET_CFLAGS="-fno-branch-count-reg"/' .config
+    else
+        echo 'CT_TARGET_CFLAGS="-fno-branch-count-reg"' >> .config
+    fi
+    grep -qx 'CT_TARGET_CFLAGS="-fno-branch-count-reg"' .config
     CT_PREFIX="$PWD/builds" ./ct-ng build
     test -x builds/xtensa-esp32s3-linux-uclibcfdpic/bin/xtensa-esp32s3-linux-uclibcfdpic-gcc
+    tgcc=builds/xtensa-esp32s3-linux-uclibcfdpic/bin/xtensa-esp32s3-linux-uclibcfdpic-gcc
+    specs="$(dirname "$("$tgcc" -print-libgcc-file-name)")/specs"
+    "$tgcc" -dumpspecs | awk '{ print } /^\*cc1_options:$/ { getline; print $0 " %{!D__KERNEL__:-fno-branch-count-reg}" }' > "$specs"
+    grep -q 'D__KERNEL__:-fno-branch-count-reg' "$specs"
 }
 
 rootfs_base() {
