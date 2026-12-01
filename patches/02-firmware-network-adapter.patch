@@ -490,7 +490,7 @@ diff --git a/esp_hosted_ng/esp/esp_driver/network_adapter/main/shmem_slave_api.c
 + * fast download, core 0's internal heap ran down to ~1 KB. At most IPC_TX_SLOTS copies are in
 + * flight; when all are out the sender waits for Linux (and Wi-Fi's own RX buffers then apply
 + * backpressure), dropping the packet after 200 ms like a failed allocation. */
-+#define IPC_TX_SLOTS 8
++#define IPC_TX_SLOTS 6
 +static SemaphoreHandle_t ipc_tx_slots;
  static QueueHandle_t shmem_rx_queue[MAX_PRIORITY_QUEUES];
  

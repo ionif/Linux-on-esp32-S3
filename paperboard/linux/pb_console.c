@@ -18,6 +18,7 @@
 #include "esp_lcd_panel_io.h"
 #include "soc/soc.h"
 #include "soc/rtc_cntl_reg.h"
+#include "esp_mmu_map.h"
 #if CONFIG_HEAP_TASK_TRACKING
 #include "esp_heap_task_info.h"
 #endif
@@ -1013,6 +1014,14 @@ static void pb_mem_line(char* out,size_t n) {
              (unsigned)heap_caps_get_largest_free_block(in),(unsigned)heap_caps_get_free_size(MALLOC_CAP_DMA),
              (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_DMA));
     if(len<0||(size_t)len>=n)return;
+    {   // largest free virtual block for PSRAM in the data-bus window (room for a remapped page pool)
+        size_t vfree=0;
+        if(esp_mmu_map_get_max_consecutive_free_block_size(MMU_MEM_CAP_READ|MMU_MEM_CAP_WRITE|MMU_MEM_CAP_8BIT|MMU_MEM_CAP_32BIT,
+                                                           MMU_TARGET_PSRAM0,&vfree)!=ESP_OK)vfree=0;
+        int l2=snprintf(out+len,n-len,"[mmu] largest free PSRAM virtual block %u KB\r\n",(unsigned)(vfree/1024));
+        if(l2<0||(size_t)(len+l2)>=n)return;
+        len+=l2;
+    }
     if(e_on)snprintf(out+len,n-len,"[eng] clk=%dMHz frames=%u last %u rows %u us push=%d tidy=%dms/%u rot=%d win=%d dropped=%u keys-dropped=%u\r\n"
                      "[gfx] mode=%d pix=%d push=%d staged=%d packets=%u columns=%u rejected=%u frames %u sent %u shown, wait %u ms avg %u max\r\n",
                      e_clk,e_frames,e_rows_last,(unsigned)e_frame_us,e_push_frames,e_tidy_ms,e_tidies,e_rot,e_col0,dropped_chunks,kb_dropped,
