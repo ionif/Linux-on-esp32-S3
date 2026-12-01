@@ -19,6 +19,11 @@ if ! patch -d "$kernel_dir" --force --dry-run -R -p1 < "$task_dir/pagepool-nommu
     patch -d "$kernel_dir" --forward --batch --dry-run -p1 < "$task_dir/pagepool-nommu.patch"
     patch -d "$kernel_dir" --forward --batch -p1 < "$task_dir/pagepool-nommu.patch"
 fi
+# PaperS3: NOMMU maple-tree fixes (mremap left stale ranges -> fork deadlock; split munmap warned).
+if ! patch -d "$kernel_dir" --force --dry-run -R -p1 < "$task_dir/nommu-maple-fixes.patch" >/dev/null 2>&1; then
+    patch -d "$kernel_dir" --forward --batch --dry-run -p1 < "$task_dir/nommu-maple-fixes.patch"
+    patch -d "$kernel_dir" --forward --batch -p1 < "$task_dir/nommu-maple-fixes.patch"
+fi
 make -C "$kernel_dir" -j"${JOBS:-8}" ARCH=xtensa CROSS_COMPILE="$prefix-" xipImage \
     2>&1 | tee "$experiment_dir/out/kernel-quiet-details.log"
 test "$(wc -c < "$kernel_dir/arch/xtensa/boot/xipImage")" -le $((0x400000))

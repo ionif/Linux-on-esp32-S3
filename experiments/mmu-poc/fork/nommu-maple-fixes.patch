@@ -1,0 +1,52 @@
+diff --git a/mm/nommu.c b/mm/nommu.c
+index 4623d52..ae1f470 100644
+--- a/mm/nommu.c
++++ b/mm/nommu.c
+@@ -1421,11 +1421,15 @@ static int vmi_shrink_vma(struct vma_iterator *vmi,
+ 
+ 	/* adjust the VMA's pointers, which may reposition it in the MM's tree
+ 	 * and list */
++	/* PaperS3: split_vma() leaves the iterator at the new VMA; re-aim it at the range to clear
++	 * (else __mas_set_range warns and the store starts from the wrong slot). */
+ 	if (from > vma->vm_start) {
++		vma_iter_set(vmi, from);
+ 		if (vma_iter_clear_gfp(vmi, from, vma->vm_end, GFP_KERNEL))
+ 			return -ENOMEM;
+ 		vma->vm_end = from;
+ 	} else {
++		vma_iter_set(vmi, vma->vm_start);
+ 		if (vma_iter_clear_gfp(vmi, vma->vm_start, to, GFP_KERNEL))
+ 			return -ENOMEM;
+ 		vma->vm_start = to;
+@@ -1602,8 +1606,29 @@ static unsigned long do_mremap(unsigned long addr,
+ 	if (new_len > vma->vm_region->vm_end - vma->vm_region->vm_start)
+ 		return (unsigned long) -ENOMEM;
+ 
+-	/* all checks complete - do it */
+-	vma->vm_end = vma->vm_start + new_len;
++	/*
++	 * all checks complete - do it. PaperS3: keep the maple tree in step with vm_end. Setting
++	 * vm_end alone left the old range pointing at the VMA, and a later fork (vm_area_dup in the
++	 * bank backend) faulted on a stale entry while holding mmap_lock: the system hung.
++	 */
++	if (new_len < old_len) {
++		VMA_ITERATOR(vmi, current->mm, vma->vm_start + new_len);
++
++		if (vma_iter_clear_gfp(&vmi, vma->vm_start + new_len, vma->vm_end, GFP_KERNEL))
++			return (unsigned long) -ENOMEM;
++		vma->vm_end = vma->vm_start + new_len;
++	} else if (new_len > old_len) {
++		VMA_ITERATOR(vmi, current->mm, vma->vm_start);
++		unsigned long old_end = vma->vm_end;
++
++		if (find_vma_intersection(current->mm, old_end, vma->vm_start + new_len))
++			return (unsigned long) -ENOMEM;
++		vma->vm_end = vma->vm_start + new_len;
++		if (vma_iter_store_gfp(&vmi, vma, GFP_KERNEL)) {
++			vma->vm_end = old_end;
++			return (unsigned long) -ENOMEM;
++		}
++	}
+ 	return vma->vm_start;
+ }
+ 
