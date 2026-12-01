@@ -7,7 +7,7 @@
 // in pages (no scrolling: one refresh per page turn suits e-paper). Inside <main>/<article> only that
 // part is shown. No JavaScript, no CSS. Links get small numbers; type the number and Enter to follow.
 // Keys: space n j (down/right arrow) next page; b p k (up/left) previous; 0-9 + Enter follow link;
-//       g type a URL + Enter; h or Backspace back; c clean refresh; r reload; q or Ctrl-C quit.
+//       g or / type a URL or search words + Enter (words go to DuckDuckGo lite); h or Backspace back; c clean refresh; r reload; q or Ctrl-C quit.
 // Environment: BROWSE_CA (CA bundle, default /usr/share/browse/roots.pem: mkroots.py), BROWSE_INSECURE=1 (no TLS checks).
 #define _GNU_SOURCE
 #include <ctype.h>
@@ -83,6 +83,7 @@ struct parser {
     char* t; size_t tn, tcap;          // current block's text
     int type, depth, style, emitted, link, linkvis, space, pre, quote, intitle, titlen;
     int lists, ol[8], olc[8];
+    int cell;                          // inside a table cell: block tags become spaces
     char prefix[16];
     int main_depth;
     char skipname[16]; int skip;       // skipping an element (and same-name nesting)
@@ -199,6 +200,28 @@ static void end_entity(struct parser* p, int terminated) {
     if (terminated) put_cp(p, ';');
 }
 
+static void decode_attr(char* v) {   // &amp; &lt; &gt; &quot; &apos; &#NN; &#xHH; in attribute values
+    char* o = v;
+    for (char* s = v; *s; ) {
+        if (*s == '&') {
+            char* e = strchr(s, ';');
+            if (e && e - s < 10) {
+                unsigned cp = 0; int ok = 1;
+                if (s[1] == '#') cp = (unsigned)(s[2] == 'x' || s[2] == 'X' ? strtoul(s + 3, NULL, 16) : strtoul(s + 2, NULL, 10));
+                else if (!strncmp(s, "&amp;", 5)) cp = '&';
+                else if (!strncmp(s, "&lt;", 4)) cp = '<';
+                else if (!strncmp(s, "&gt;", 4)) cp = '>';
+                else if (!strncmp(s, "&quot;", 6)) cp = '"';
+                else if (!strncmp(s, "&apos;", 6)) cp = '\'';
+                else ok = 0;
+                if (ok && cp && cp < 0x80) { *o++ = (char)cp; s = e + 1; continue; }
+                if (ok && cp >= 0x80 && cp < 0x800) { *o++ = (char)(0xc0 | cp >> 6); *o++ = (char)(0x80 | (cp & 63)); s = e + 1; continue; }
+            }
+        }
+        *o++ = *s++;
+    }
+    *o = 0;
+}
 static int attr(const char* tag, const char* name, char* out, size_t outsz) {   // 1 if present
     size_t nl = strlen(name);
     const char* s = tag;
@@ -217,7 +240,7 @@ static int attr(const char* tag, const char* name, char* out, size_t outsz) {   
             else { v = s; while (*s && !isspace((unsigned char)*s)) ++s; vn = (size_t)(s - v); }
         }
         if (an == nl && !strncasecmp(a, name, nl)) {
-            if (out) { if (vn >= outsz) vn = outsz - 1; memcpy(out, v, vn); out[vn] = 0; }
+            if (out) { if (vn >= outsz) vn = outsz - 1; memcpy(out, v, vn); out[vn] = 0; decode_attr(out); }
             return 1;
         }
         if (!an) break;
@@ -286,7 +309,9 @@ static void handle_tag(struct parser* p) {
         emit_block(p, close ? B_P : name[1] == '1' ? B_H1 : name[1] == '2' ? B_H2 : B_H3);
         return;
     }
-    if (is(name, "p div section header figure figcaption table tr dl address details summary center fieldset caption")) {
+    if (is(name, "table tr")) { p->cell = 0; emit_block(p, B_P); p->depth = p->lists; return; }
+    if (is(name, "p div section header figure figcaption dl address details summary center fieldset caption")) {
+        if (p->cell) { if (p->tn) p->space = 1; return; }   // a table row reads as one line
         emit_block(p, B_P); p->depth = p->lists; return;
     }
     if (is(name, "ul ol menu")) {
@@ -312,13 +337,14 @@ static void handle_tag(struct parser* p) {
     if (!strcmp(name, "dd")) { emit_block(p, B_P); p->quote += close ? -1 : 1; if (p->quote < 0) p->quote = 0; return; }
     if (!strcmp(name, "br")) { if (p->tn) put_cp(p, '\n'); return; }
     if (!strcmp(name, "hr")) { emit_block(p, B_P); p->type = B_HR; put_bytes(p, "-", 1); emit_block(p, B_P); return; }
-    if (is(name, "td th")) { if (!close && p->tn) p->space = 1; return; }
+    if (is(name, "td th")) { p->cell = !close; if (p->tn) p->space = 1; return; }
     if (is(name, "b strong")) { p->style = close ? p->style & ~ST_B : p->style | ST_B; return; }
     if (is(name, "i em cite var dfn")) { p->style = close ? p->style & ~ST_I : p->style | ST_I; return; }
     if (is(name, "code kbd samp tt")) { p->style = close ? p->style & ~ST_M : p->style | ST_M; return; }
     if (!strcmp(name, "a")) {
         if (p->style & ST_LINK) {     // end the open link (also on a new <a>: HTML allows no nesting)
             if (p->linkvis) put_id(p, 2, p->link);
+            else if (p->link == p->d->nl - 1) { p->d->nl--; p->d->ln = p->d->loff[p->d->nl]; }   // no text: no number
             p->style &= ~ST_LINK; p->link = -1; p->linkvis = 0;
         }
         char href[1024];
@@ -493,6 +519,32 @@ strip: {
     }
 }
 
+static int hexv(int c) { return c >= '0' && c <= '9' ? c - '0' : c >= 'a' && c <= 'f' ? c - 'a' + 10 : c >= 'A' && c <= 'F' ? c - 'A' + 10 : -1; }
+// DuckDuckGo wraps result links in its own redirect (duckduckgo.com/l/?uddg=TARGET): go to the
+// target directly, which saves a TLS handshake per click.
+static void unwrap(char* url, size_t sz) {
+    char* q = strstr(url, "duckduckgo.com/l/?");
+    char* u = q ? strstr(q, "uddg=") : NULL;
+    if (!u) return;
+    char out[2048]; size_t n = 0;
+    for (u += 5; *u && *u != '&' && n + 1 < sizeof(out); ++u) {
+        if (*u == '%' && hexv(u[1]) >= 0 && hexv(u[2]) >= 0) { out[n++] = (char)(hexv(u[1]) * 16 + hexv(u[2])); u += 2; }
+        else out[n++] = *u == '+' ? ' ' : *u;
+    }
+    out[n] = 0;
+    if (!strncmp(out, "http", 4)) snprintf(url, sz, "%s", out);
+}
+static void search_url(const char* q, char* out, size_t sz) {
+    size_t n = (size_t)snprintf(out, sz, "https://lite.duckduckgo.com/lite/?q=");
+    for (; *q && n + 4 < sz; ++q) {
+        unsigned char c = (unsigned char)*q;
+        if (isalnum(c) || c == '-' || c == '_' || c == '.' || c == '~') out[n++] = (char)c;
+        else if (c == ' ') out[n++] = '+';
+        else n += (size_t)snprintf(out + n, sz - n, "%%%02X", c);
+    }
+    out[n] = 0;
+}
+
 // ---- rendering: 1-bit portrait window, column-major (like gfxdemo) -------------------------------
 #define W 480
 #define H 432
@@ -597,6 +649,7 @@ static int layout_page(const struct doc* d, struct pos* ps, int draw) {
             int lstyle = style, llink = link;
             const char* ls = s;
             int brk = 0, pending_space = 0;
+            int g_nu = 0, g_lw = 0, g_style = style, g_link = link; const char* g_s = s;   // glued group: pieces with no space between
             while (s < e && nu < MAXUNITS - 2) {
                 unsigned char c = (unsigned char)*s;
                 if (c == 1) { int st = s[1] & 15; s += 2; if (st & ST_LINK) { link = link_id(s); s += 2; } else link = -1; style = st; continue; }
@@ -606,7 +659,10 @@ static int layout_page(const struct doc* d, struct pos* ps, int draw) {
                     snprintf(marker_txt[nu], sizeof(marker_txt[nu]), "%d", id + 1);
                     m.s = marker_txt[nu]; m.e = m.s + strlen(m.s);
                     m.w = text_w(&f_small, m.s, m.e) + 2;
-                    if (lw + m.w > maxw + MARGIN - 4 && nu) break;   // a number may run into the margin rather than wrap alone
+                    if (lw + m.w > maxw + MARGIN - 4 && nu) {   // a number may run into the margin; else it wraps with its word
+                        if (g_nu > 0) { nu = g_nu; lw = g_lw; s = g_s; style = g_style; link = g_link; }
+                        break;
+                    }
                     u[nu++] = m; lw += m.w; s += 3; continue;
                 }
                 if (c == '\n') { s++; brk = 1; break; }
@@ -617,8 +673,13 @@ static int layout_page(const struct doc* d, struct pos* ps, int draw) {
                 const struct face* f = face_for(type, style);
                 int sw = pending_space && nu ? text_w(f, " ", &" "[1]) : 0;
                 int w = text_w(f, ws, s);
+                if (pending_space || !nu) { g_nu = nu; g_lw = lw; g_s = ws; g_style = style; g_link = link; }
                 if (lw + sw + w > maxw && !(!sw && nu && w <= MARGIN - 4 && lw + w <= maxw + MARGIN - 4)) {   // unspaced punctuation may run into the margin
-                    if (nu && !(type == B_PRE)) { s = ws; break; }
+                    if (nu && !(type == B_PRE)) {   // wrap before this word, with what it is glued to: "(link"
+                        if (!sw && g_nu > 0) { nu = g_nu; lw = g_lw; s = g_s; style = g_style; link = g_link; }
+                        else s = ws;
+                        break;
+                    }
                     // a word wider than the line (or preformatted text): break it by characters
                     const char* cut = ws; int cw = 0;
                     while (cut < s) { const char* nx = cut; next_cp(&nx, s); int gw = text_w(f, cut, nx); if (lw + sw + cw + gw > maxw && cut > ws) break; cw += gw; cut = nx; }
@@ -797,7 +858,7 @@ int main(int argc, char** argv) {
         if (load(&doc, url, final, sizeof(final), err, sizeof(err)) < 0) { fprintf(stderr, "browse: %s\n", err); return 1; }
         if (err[0]) fprintf(stderr, "browse: %s\n", err);
         print_text(&doc);
-        for (int i = 0; i < doc.nl; ++i) { char a[2048]; resolve(doc.base, doc.lk + doc.loff[i], a, sizeof(a)); printf("  %d: %s\n", i + 1, a); }
+        for (int i = 0; i < doc.nl; ++i) { char a[2048]; resolve(doc.base, doc.lk + doc.loff[i], a, sizeof(a)); unwrap(a, sizeof(a)); printf("  %d: %s\n", i + 1, a); }
         return 0;
     }
     if (argc > 4 && !strcmp(argv[1], "--dump")) {
@@ -828,11 +889,11 @@ int main(int argc, char** argv) {
         int newpage = page, redraw = 0;
         if (c == 3) break;
         if (typing) {
-            if (c == '\r' || c == '\n') { typing = 0; typed[tl] = 0; if (tl) { normalize(typed, url, sizeof(url)); hpage[nhist - 1] = page; if (nhist < HIST) nhist++; else memmove(hist, hist + 1, sizeof(hist[0]) * (HIST - 1)); snprintf(hist[nhist - 1], sizeof(hist[0]), "%s", url); go(url, 0); page = 0; } else redraw = 1; }
+            if (c == '\r' || c == '\n') { typing = 0; typed[tl] = 0; if (tl) { if (strchr(typed, ' ') || (!strchr(typed, '.') && !strstr(typed, "://"))) search_url(typed, url, sizeof(url)); else normalize(typed, url, sizeof(url)); hpage[nhist - 1] = page; if (nhist < HIST) nhist++; else memmove(hist, hist + 1, sizeof(hist[0]) * (HIST - 1)); snprintf(hist[nhist - 1], sizeof(hist[0]), "%s", url); go(url, 0); page = 0; } else redraw = 1; }
             else if (c == 27) { typing = 0; redraw = 1; }
             else if (c == 127 || c == 8) { if (tl) tl--; }
             else if (c >= ' ' && tl < (int)sizeof(typed) - 1) typed[tl++] = (char)c;
-            if (typing) { typed[tl] = 0; char s[600]; snprintf(s, sizeof(s), "Go to: %s_", typed); if (npages) { render(&doc, page, s); } else { memset(fb, 0, sizeof(fb)); footer(s, ""); } flush_panel(); continue; }
+            if (typing) { typed[tl] = 0; char s[600]; snprintf(s, sizeof(s), "Go to or search: %s_", typed); if (npages) { render(&doc, page, s); } else { memset(fb, 0, sizeof(fb)); footer(s, ""); } flush_panel(); continue; }
         } else if (c >= '0' && c <= '9') {
             if (nn < 6) num[nn++] = (char)c;
             num[nn] = 0;
@@ -843,6 +904,7 @@ int main(int argc, char** argv) {
             int id = atoi(num) - 1; nn = 0; num[0] = 0;
             if (id >= 0 && id < doc.nl) {
                 resolve(doc.base, doc.lk + doc.loff[id], url, sizeof(url));
+                unwrap(url, sizeof(url));
                 hpage[nhist - 1] = page;
                 if (nhist < HIST) nhist++; else memmove(hist, hist + 1, sizeof(hist[0]) * (HIST - 1));
                 snprintf(hist[nhist - 1], sizeof(hist[0]), "%s", url);
@@ -855,7 +917,7 @@ int main(int argc, char** argv) {
             if (nn) { nn = 0; num[0] = 0; redraw = 1; }
         } else if (c == ' ' || c == 'n' || c == 'j') newpage++;
         else if (c == 'b' || c == 'p' || c == 'k') newpage--;
-        else if (c == 'g') { typing = 1; tl = 0; typed[0] = 0; char s[32] = "Go to: _"; if (npages) render(&doc, page, s); else { memset(fb, 0, sizeof(fb)); footer(s, ""); } flush_panel(); continue; }
+        else if (c == 'g' || c == '/') { typing = 1; tl = 0; typed[0] = 0; char s[32] = "Go to or search: _"; if (npages) render(&doc, page, s); else { memset(fb, 0, sizeof(fb)); footer(s, ""); } flush_panel(); continue; }
         else if (c == 'h' || c == 127 || c == 8) {
             if (nn) { nn = 0; num[0] = 0; redraw = 1; }
             else if (nhist > 1) { nhist--; go(hist[nhist - 1], hpage[nhist - 1]); page = npages ? hpage[nhist - 1] : 0; if (page >= npages) page = npages - 1; continue; }
