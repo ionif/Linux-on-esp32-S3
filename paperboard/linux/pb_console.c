@@ -18,7 +18,6 @@
 #include "esp_lcd_panel_io.h"
 #include "soc/soc.h"
 #include "soc/rtc_cntl_reg.h"
-#include "esp_mmu_map.h"
 #if CONFIG_HEAP_TASK_TRACKING
 #include "esp_heap_task_info.h"
 #endif
@@ -1014,11 +1013,12 @@ static void pb_mem_line(char* out,size_t n) {
              (unsigned)heap_caps_get_largest_free_block(in),(unsigned)heap_caps_get_free_size(MALLOC_CAP_DMA),
              (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_DMA));
     if(len<0||(size_t)len>=n)return;
-    {   // largest free virtual block for PSRAM in the data-bus window (room for a remapped page pool)
-        size_t vfree=0;
-        if(esp_mmu_map_get_max_consecutive_free_block_size(MMU_MEM_CAP_READ|MMU_MEM_CAP_WRITE|MMU_MEM_CAP_8BIT|MMU_MEM_CAP_32BIT,
-                                                           MMU_TARGET_PSRAM0,&vfree)!=ESP_OK)vfree=0;
-        int l2=snprintf(out+len,n-len,"[mmu] largest free PSRAM virtual block %u KB\r\n",(unsigned)(vfree/1024));
+    {   // MMU entries free in the hole Linux's boot leaves (0x100-0x17f) and in the page-pool window
+        // (0x140-0x17f). esp_mm's own free count doesn't see init_linux_mmap's direct writes.
+        void esp_linux_mmu_stats(unsigned* pool_free,unsigned* hole_free);
+        unsigned pf=0,hf=0;
+        esp_linux_mmu_stats(&pf,&hf);
+        int l2=snprintf(out+len,n-len,"[mmu] hole 0x100-0x17f: %u/128 entries free, pool window: %u/64 free\r\n",hf,pf);
         if(l2<0||(size_t)(len+l2)>=n)return;
         len+=l2;
     }

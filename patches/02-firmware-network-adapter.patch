@@ -1,15 +1,15 @@
 diff --git a/esp_hosted_ng/esp/esp_driver/network_adapter/main/CMakeLists.txt b/esp_hosted_ng/esp/esp_driver/network_adapter/main/CMakeLists.txt
-index a46af63..b238aeb 100644
+index a46af63..472c275 100644
 --- a/esp_hosted_ng/esp/esp_driver/network_adapter/main/CMakeLists.txt
 +++ b/esp_hosted_ng/esp/esp_driver/network_adapter/main/CMakeLists.txt
 @@ -1,4 +1,4 @@
 -set(COMPONENT_SRCS "app_main.c" "slave_bt.c" "cmd.c" "stats.c" "linux_boot.c" "linux_ipc.c" "linux_flash.c")
-+set(COMPONENT_SRCS "app_main.c" "slave_bt.c" "cmd.c" "stats.c" "linux_boot.c" "linux_ipc.c" "linux_flash.c" "ble_prov.c" "pb_console.c" "terminal.c")
++set(COMPONENT_SRCS "app_main.c" "slave_bt.c" "cmd.c" "stats.c" "linux_boot.c" "linux_ipc.c" "linux_flash.c" "linux_mmu.c" "ble_prov.c" "pb_console.c" "terminal.c")
  set(COMPONENT_ADD_INCLUDEDIRS "./include")
  
  if(CONFIG_IDF_TARGET_ESP32S3)
 diff --git a/esp_hosted_ng/esp/esp_driver/network_adapter/main/app_main.c b/esp_hosted_ng/esp/esp_driver/network_adapter/main/app_main.c
-index e7f35ad..c30f93a 100644
+index e7f35ad..f9d6b72 100644
 --- a/esp_hosted_ng/esp/esp_driver/network_adapter/main/app_main.c
 +++ b/esp_hosted_ng/esp/esp_driver/network_adapter/main/app_main.c
 @@ -43,10 +43,17 @@
@@ -57,7 +57,17 @@ index e7f35ad..c30f93a 100644
  	}
  	/* Free buffer handle */
  	if (buf_handle->free_buf_handle && buf_handle->priv_buffer_handle) {
-@@ -636,7 +652,6 @@ void app_main()
+@@ -615,6 +631,9 @@ void app_main()
+ 	void esp_linux_flash_init(void);
+ 	esp_linux_flash_init();
+ 
++	void esp_linux_mmu_init(void);
++	esp_linux_mmu_init();
++
+ 	debug_log_firmware_version();
+ 
+ 	/*Initialize NVS*/
+@@ -636,7 +655,6 @@ void app_main()
  	}
  
  #ifdef CONFIG_BT_ENABLED
@@ -65,7 +75,7 @@ index e7f35ad..c30f93a 100644
  
  	ret = esp_read_mac(mac, ESP_MAC_BT);
  	if (ret) {
-@@ -671,6 +686,10 @@ void app_main()
+@@ -671,6 +689,10 @@ void app_main()
  		assert(to_host_queue[prio_q_idx] != NULL);
  	}
  
@@ -76,7 +86,7 @@ index e7f35ad..c30f93a 100644
  	assert(xTaskCreate(recv_task , "recv_task" , TASK_DEFAULT_STACK_SIZE , NULL , TASK_DEFAULT_PRIO, NULL) == pdTRUE);
  	assert(xTaskCreate(send_task , "send_task" , TASK_DEFAULT_STACK_SIZE, NULL , TASK_DEFAULT_PRIO , NULL) == pdTRUE);
  
-@@ -682,6 +701,9 @@ void app_main()
+@@ -682,6 +704,9 @@ void app_main()
  
  	ESP_LOGI(TAG,"Initial set up done");
  
@@ -86,79 +96,9 @@ index e7f35ad..c30f93a 100644
  	void linux_boot(void);
  	linux_boot();
  }
-diff --git a/esp_hosted_ng/esp/esp_driver/network_adapter/main/cmd.c b/esp_hosted_ng/esp/esp_driver/network_adapter/main/cmd.c
-index 68001e1..0d90181 100644
---- a/esp_hosted_ng/esp/esp_driver/network_adapter/main/cmd.c
-+++ b/esp_hosted_ng/esp/esp_driver/network_adapter/main/cmd.c
-@@ -71,6 +71,8 @@ int esp_wifi_register_wpa_cb_internal(struct wpa_funcs *cb);
- int esp_wifi_unregister_wpa_cb_internal(void);
- extern esp_err_t wlan_sta_rx_callback(void *buffer, uint16_t len, void *eb);
- 
-+extern int wpa_sm_set_ap_rsnxe(const uint8_t *ie, size_t len);
-+
- extern int wpa_parse_wpa_ie(const u8 *wpa_ie, size_t wpa_ie_len, wifi_wpa_ie_t *data);
- static inline void WPA_PUT_LE16(u8 *a, u16 val)
- {
-@@ -691,6 +693,7 @@ esp_err_t initialise_wifi(void)
- 	wpa_cb.wpa3_parse_sae_msg = rx_sae_msg;
- 	wpa_cb.wpa_config_done = config_done;
- 	wpa_cb.wpa_config_parse_string  = wpa_config_parse_string;
-+	wpa_cb.wpa_sta_set_ap_rsnxe = wpa_sm_set_ap_rsnxe;
- 
- 	esp_wifi_register_wpa_cb_internal(&wpa_cb);
- 
-diff --git a/esp_hosted_ng/esp/esp_driver/network_adapter/main/include/adapter.h b/esp_hosted_ng/esp/esp_driver/network_adapter/main/include/adapter.h
-index ed95897..34aa149 100644
---- a/esp_hosted_ng/esp/esp_driver/network_adapter/main/include/adapter.h
-+++ b/esp_hosted_ng/esp/esp_driver/network_adapter/main/include/adapter.h
-@@ -56,6 +56,8 @@ enum ESP_INTERFACE_TYPE {
- 	ESP_HCI_IF,
- 	ESP_INTERNAL_IF,
- 	ESP_TEST_IF,
-+	ESP_BLE_PROV_IF,
-+	ESP_EPD_IF,
- 	ESP_MAX_IF,
- };
- 
-diff --git a/esp_hosted_ng/esp/esp_driver/network_adapter/main/linux_ll_esp32s3.c b/esp_hosted_ng/esp/esp_driver/network_adapter/main/linux_ll_esp32s3.c
-index e19c62a..09905e8 100644
---- a/esp_hosted_ng/esp/esp_driver/network_adapter/main/linux_ll_esp32s3.c
-+++ b/esp_hosted_ng/esp/esp_driver/network_adapter/main/linux_ll_esp32s3.c
-@@ -6,6 +6,7 @@
- #include "linux_ll.h"
- #include "hal/cache_hal.h"
- #include "hal/mmu_ll.h"
-+#include "esp_log.h"
- 
- static uint32_t first_free_mmu = ~0;
- 
-@@ -26,6 +27,11 @@ void init_linux_mmap(void)
- 			abort();
- 		}
- 	}
-+	printf("MMU: first_free_mmu=%u (firmware uses entries 0..%u)\n",
-+	       (unsigned)first_free_mmu, (unsigned)first_free_mmu - 1);
-+	printf("MMU: kernel e0x14=0x%04x rootfs e0x54=0x%04x\n",
-+	       (unsigned)dst[0x14], (unsigned)dst[0x54]);
-+
- #ifdef CONFIG_LINUX_PSRAM_8M
- 	for (i = 0x100; i < 0x180; ++i) {
- 		dst[i] = 0x4000;
-diff --git a/esp_hosted_ng/esp/esp_driver/network_adapter/sdkconfig.defaults.esp32s3 b/esp_hosted_ng/esp/esp_driver/network_adapter/sdkconfig.defaults.esp32s3
-index 57f5958..97a07bd 100644
---- a/esp_hosted_ng/esp/esp_driver/network_adapter/sdkconfig.defaults.esp32s3
-+++ b/esp_hosted_ng/esp/esp_driver/network_adapter/sdkconfig.defaults.esp32s3
-@@ -1446,7 +1446,7 @@ CONFIG_MBEDTLS_CERTIFICATE_BUNDLE_MAX_CERTS=200
- # CONFIG_MBEDTLS_CMAC_C is not set
- CONFIG_MBEDTLS_HARDWARE_AES=y
- CONFIG_MBEDTLS_AES_USE_INTERRUPT=y
--CONFIG_MBEDTLS_HARDWARE_MPI=y
-+CONFIG_MBEDTLS_HARDWARE_MPI=n
- CONFIG_MBEDTLS_MPI_USE_INTERRUPT=y
- CONFIG_MBEDTLS_HARDWARE_SHA=y
- CONFIG_MBEDTLS_ROM_MD5=y
 diff --git a/esp_hosted_ng/esp/esp_driver/network_adapter/main/ble_prov.c b/esp_hosted_ng/esp/esp_driver/network_adapter/main/ble_prov.c
 new file mode 100644
+index 0000000..9659b15
 --- /dev/null
 +++ b/esp_hosted_ng/esp/esp_driver/network_adapter/main/ble_prov.c
 @@ -0,0 +1,277 @@
@@ -439,8 +379,43 @@ new file mode 100644
 +}
 +
 +#endif
+diff --git a/esp_hosted_ng/esp/esp_driver/network_adapter/main/cmd.c b/esp_hosted_ng/esp/esp_driver/network_adapter/main/cmd.c
+index 68001e1..0d90181 100644
+--- a/esp_hosted_ng/esp/esp_driver/network_adapter/main/cmd.c
++++ b/esp_hosted_ng/esp/esp_driver/network_adapter/main/cmd.c
+@@ -71,6 +71,8 @@ int esp_wifi_register_wpa_cb_internal(struct wpa_funcs *cb);
+ int esp_wifi_unregister_wpa_cb_internal(void);
+ extern esp_err_t wlan_sta_rx_callback(void *buffer, uint16_t len, void *eb);
+ 
++extern int wpa_sm_set_ap_rsnxe(const uint8_t *ie, size_t len);
++
+ extern int wpa_parse_wpa_ie(const u8 *wpa_ie, size_t wpa_ie_len, wifi_wpa_ie_t *data);
+ static inline void WPA_PUT_LE16(u8 *a, u16 val)
+ {
+@@ -691,6 +693,7 @@ esp_err_t initialise_wifi(void)
+ 	wpa_cb.wpa3_parse_sae_msg = rx_sae_msg;
+ 	wpa_cb.wpa_config_done = config_done;
+ 	wpa_cb.wpa_config_parse_string  = wpa_config_parse_string;
++	wpa_cb.wpa_sta_set_ap_rsnxe = wpa_sm_set_ap_rsnxe;
+ 
+ 	esp_wifi_register_wpa_cb_internal(&wpa_cb);
+ 
+diff --git a/esp_hosted_ng/esp/esp_driver/network_adapter/main/include/adapter.h b/esp_hosted_ng/esp/esp_driver/network_adapter/main/include/adapter.h
+index ed95897..34aa149 100644
+--- a/esp_hosted_ng/esp/esp_driver/network_adapter/main/include/adapter.h
++++ b/esp_hosted_ng/esp/esp_driver/network_adapter/main/include/adapter.h
+@@ -56,6 +56,8 @@ enum ESP_INTERFACE_TYPE {
+ 	ESP_HCI_IF,
+ 	ESP_INTERNAL_IF,
+ 	ESP_TEST_IF,
++	ESP_BLE_PROV_IF,
++	ESP_EPD_IF,
+ 	ESP_MAX_IF,
+ };
+ 
 diff --git a/esp_hosted_ng/esp/esp_driver/network_adapter/main/include/ble_prov.h b/esp_hosted_ng/esp/esp_driver/network_adapter/main/include/ble_prov.h
 new file mode 100644
+index 0000000..1dd3f92
 --- /dev/null
 +++ b/esp_hosted_ng/esp/esp_driver/network_adapter/main/include/ble_prov.h
 @@ -0,0 +1,17 @@
@@ -462,9 +437,10 @@ new file mode 100644
 +
 +#endif
 diff --git a/esp_hosted_ng/esp/esp_driver/network_adapter/main/linux_ipc.c b/esp_hosted_ng/esp/esp_driver/network_adapter/main/linux_ipc.c
+index 13b2ba7..7a6bca0 100644
 --- a/esp_hosted_ng/esp/esp_driver/network_adapter/main/linux_ipc.c
 +++ b/esp_hosted_ng/esp/esp_driver/network_adapter/main/linux_ipc.c
-@@ -163,7 +163,12 @@
+@@ -163,7 +163,12 @@ static void esp_shmem_tx_task(void *p)
  {
  	for (;;) {
  		esp_shmem_hw_queue_write();
@@ -478,10 +454,35 @@ diff --git a/esp_hosted_ng/esp/esp_driver/network_adapter/main/linux_ipc.c b/esp
  	}
  }
  
+diff --git a/esp_hosted_ng/esp/esp_driver/network_adapter/main/linux_ll_esp32s3.c b/esp_hosted_ng/esp/esp_driver/network_adapter/main/linux_ll_esp32s3.c
+index e19c62a..09905e8 100644
+--- a/esp_hosted_ng/esp/esp_driver/network_adapter/main/linux_ll_esp32s3.c
++++ b/esp_hosted_ng/esp/esp_driver/network_adapter/main/linux_ll_esp32s3.c
+@@ -6,6 +6,7 @@
+ #include "linux_ll.h"
+ #include "hal/cache_hal.h"
+ #include "hal/mmu_ll.h"
++#include "esp_log.h"
+ 
+ static uint32_t first_free_mmu = ~0;
+ 
+@@ -26,6 +27,11 @@ void init_linux_mmap(void)
+ 			abort();
+ 		}
+ 	}
++	printf("MMU: first_free_mmu=%u (firmware uses entries 0..%u)\n",
++	       (unsigned)first_free_mmu, (unsigned)first_free_mmu - 1);
++	printf("MMU: kernel e0x14=0x%04x rootfs e0x54=0x%04x\n",
++	       (unsigned)dst[0x14], (unsigned)dst[0x54]);
++
+ #ifdef CONFIG_LINUX_PSRAM_8M
+ 	for (i = 0x100; i < 0x180; ++i) {
+ 		dst[i] = 0x4000;
 diff --git a/esp_hosted_ng/esp/esp_driver/network_adapter/main/shmem_slave_api.c b/esp_hosted_ng/esp/esp_driver/network_adapter/main/shmem_slave_api.c
+index 0e9780c..2f20263 100644
 --- a/esp_hosted_ng/esp/esp_driver/network_adapter/main/shmem_slave_api.c
 +++ b/esp_hosted_ng/esp/esp_driver/network_adapter/main/shmem_slave_api.c
-@@ -37,6 +37,13 @@
+@@ -37,6 +37,13 @@ static interface_context_t context;
  static interface_handle_t if_handle_g;
  
  static SemaphoreHandle_t read_semaphore;
@@ -495,7 +496,7 @@ diff --git a/esp_hosted_ng/esp/esp_driver/network_adapter/main/shmem_slave_api.c
  static QueueHandle_t shmem_rx_queue[MAX_PRIORITY_QUEUES];
  
  static int32_t esp_shmem_write(interface_handle_t *handle, interface_buffer_handle_t *buf_handle)
-@@ -65,8 +72,12 @@
+@@ -65,8 +72,12 @@ static int32_t esp_shmem_write(interface_handle_t *handle, interface_buffer_hand
  		return ESP_FAIL;
  	}
  
@@ -508,7 +509,7 @@ diff --git a/esp_hosted_ng/esp/esp_driver/network_adapter/main/shmem_slave_api.c
  		ESP_LOGE(TAG, "couldn't allocate packet copy\n");
  		return ESP_FAIL;
  	}
-@@ -95,6 +106,8 @@
+@@ -95,6 +106,8 @@ static int32_t esp_shmem_write(interface_handle_t *handle, interface_buffer_hand
  
  	if (esp_ipc_tx(ESP_IPC_WIFI_ADDR, priority, payload) != ESP_OK) {
  		free(header);
@@ -517,7 +518,7 @@ diff --git a/esp_hosted_ng/esp/esp_driver/network_adapter/main/shmem_slave_api.c
  		return ESP_FAIL;
  	}
  
-@@ -265,6 +278,9 @@
+@@ -265,6 +278,9 @@ esp_err_t send_bootup_event_to_host(uint8_t cap)
  static void esp_shmem_tx_done(void *p, void *data)
  {
  	free(data);
@@ -527,7 +528,7 @@ diff --git a/esp_hosted_ng/esp/esp_driver/network_adapter/main/shmem_slave_api.c
  }
  
  static interface_handle_t *esp_shmem_init(void)
-@@ -274,6 +290,8 @@
+@@ -274,6 +290,8 @@ static interface_handle_t *esp_shmem_init(void)
  	ESP_LOGD(TAG, "%s", __func__);
  
  	read_semaphore = xSemaphoreCreateBinary();
@@ -536,3 +537,16 @@ diff --git a/esp_hosted_ng/esp/esp_driver/network_adapter/main/shmem_slave_api.c
  	for (i = 0; i < MAX_PRIORITY_QUEUES; ++i) {
  		shmem_rx_queue[i] = xQueueCreate(ESP_WIFI_RX_QUEUE_SIZE,
  						 sizeof(interface_buffer_handle_t));
+diff --git a/esp_hosted_ng/esp/esp_driver/network_adapter/sdkconfig.defaults.esp32s3 b/esp_hosted_ng/esp/esp_driver/network_adapter/sdkconfig.defaults.esp32s3
+index 57f5958..97a07bd 100644
+--- a/esp_hosted_ng/esp/esp_driver/network_adapter/sdkconfig.defaults.esp32s3
++++ b/esp_hosted_ng/esp/esp_driver/network_adapter/sdkconfig.defaults.esp32s3
+@@ -1446,7 +1446,7 @@ CONFIG_MBEDTLS_CERTIFICATE_BUNDLE_MAX_CERTS=200
+ # CONFIG_MBEDTLS_CMAC_C is not set
+ CONFIG_MBEDTLS_HARDWARE_AES=y
+ CONFIG_MBEDTLS_AES_USE_INTERRUPT=y
+-CONFIG_MBEDTLS_HARDWARE_MPI=y
++CONFIG_MBEDTLS_HARDWARE_MPI=n
+ CONFIG_MBEDTLS_MPI_USE_INTERRUPT=y
+ CONFIG_MBEDTLS_HARDWARE_SHA=y
+ CONFIG_MBEDTLS_ROM_MD5=y
