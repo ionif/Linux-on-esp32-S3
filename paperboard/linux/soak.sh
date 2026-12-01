@@ -4,7 +4,7 @@
 # After each batch: memory, buddy blocks and pool counters are logged, and the pool's program
 # allocations and used slots must be back at the idle baseline (taken at start). Any poolstress FAIL
 # or a count above baseline stops the soak at once with dmesg and the pool status. The log (default
-# /tmp/soak.log; /tmp is RAM) is capped at 2000 lines. Don't run poolstress inject before or during a
+# /tmp/soak.log; /tmp is RAM) is capped at 500 lines. Don't run poolstress inject before or during a
 # soak: it leaks a slot on purpose.
 min=${1:-60}; log=${2:-/tmp/soak.log}
 P=/dev/pagepool
@@ -15,7 +15,7 @@ sample() {
 	cat /proc/buddyinfo
 	sed -n 1,2p $P
 }
-cap() { tail -n 2000 "$log" > "$log.t" && mv "$log.t" "$log"; }
+cap() { tail -n 500 "$log" > "$log.t" && mv "$log.t" "$log"; }   # /tmp is RAM
 die() {
 	{ echo "FAIL-FAST batch $i: $1"; sample; dmesg | tail -40; cat $P; } >> "$log"
 	echo "soak: FAIL - $1 (see $log)"; exit 1

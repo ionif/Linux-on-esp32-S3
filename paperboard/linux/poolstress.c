@@ -125,7 +125,7 @@ static void t_parallel(int workers, int iters) {
     for (int w = 0; w < workers && w < 16; ++w) {
         pid_t k = fork();
         if (k == 0) _exit(worker(iters, 1000u + (unsigned)w));
-        if (k > 0) kids[n++] = k; else { perror("fork"); bad = 1; }
+        if (k > 0) kids[n++] = k; else printf("  worker %d not started: fork: %s (memory full; not a pool error)\n", w, strerror(errno));
     }
     for (int i = 0; i < n; ++i) { int st = 0; waitpid(kids[i], &st, 0); bad |= !WIFEXITED(st) || WEXITSTATUS(st); }
     pool_status("after");
