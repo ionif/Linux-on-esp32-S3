@@ -12,5 +12,6 @@ clang "${flags[@]}" -DCONFIG_IDF_TARGET_ESP32S3=1 -I tests/stubs -I epdiy/src \
 clang -std=c11 -Wall -Wextra -Werror -Wno-deprecated-declarations -fsyntax-only linux/epd-shell.c
 clang -std=c11 -Wall -Wextra -Werror -fsyntax-only linux/gfxdemo.c
 clang -std=c11 -Wall -Wextra -Werror -fsyntax-only linux/cpubench.c
+clang -std=gnu11 -Wall -Wextra -Werror -fsyntax-only linux/pooltest.c
 
 python3 tests/test_login_mirror.py
