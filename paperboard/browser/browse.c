@@ -1,0 +1,880 @@
+// browse - a reader web browser for the PaperS3 (Linux side; 480x432 pixel window, 1 bit per pixel).
+//   browse [URL|FILE]             read pages on the panel
+//   browse --text URL|FILE        print the extracted content (debugging, works anywhere)
+//   browse --dump N URL|FILE OUT  write page N (from 1) as a PGM image (debugging, works anywhere)
+// Pages stream through libcurl into a small HTML reader: scripts, styles, menus, footers and other
+// page furniture are dropped; headings, paragraphs, lists, quotes, code and links are kept, laid out
+// in pages (no scrolling: one refresh per page turn suits e-paper). Inside <main>/<article> only that
+// part is shown. No JavaScript, no CSS. Links get small numbers; type the number and Enter to follow.
+// Keys: space n j (down/right arrow) next page; b p k (up/left) previous; 0-9 + Enter follow link;
+//       g type a URL + Enter; h or Backspace back; c clean refresh; r reload; q or Ctrl-C quit.
+// Environment: BROWSE_CA (CA bundle, default /usr/share/browse/roots.pem: mkroots.py), BROWSE_INSECURE=1 (no TLS checks).
+#define _GNU_SOURCE
+#include <ctype.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <poll.h>
+#include <signal.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <strings.h>
+#include <sys/stat.h>
+#include <termios.h>
+#include <time.h>
+#include <unistd.h>
+#include <curl/curl.h>
+#include "fonts.h"
+
+// ---- document: blocks of text with inline style codes --------------------------------------------
+// Block: [type][depth][flags][0][u32 len] then len bytes of UTF-8 text. In the text:
+//   0x01 S [id id]  style becomes S & 15 (S = 0x10 | bits); with ST_LINK two id bytes follow
+//   0x02 id id      end of link id: its number is drawn here
+//   '\n'            line break
+// Link ids are two bytes 0x80|(id>>7), 0x80|(id&127): no NULs or control bytes inside the text.
+enum { B_P, B_H1, B_H2, B_H3, B_LI, B_PRE, B_QUOTE, B_HR, B_DT };
+enum { ST_B = 1, ST_I = 2, ST_M = 4, ST_LINK = 8 };
+#define BF_MAIN 1
+#define MAXDOC (3u << 20)
+#define MAXLINKS 16000
+
+struct doc {
+    char* b; size_t n, cap;           // blocks
+    char* lk; size_t ln, lcap;        // raw hrefs, NUL-separated
+    uint32_t* loff; int nl, nlcap;
+    char title[200];
+    char base[1024];                  // <base href>, else the final URL
+    int has_main, truncated, plain;
+};
+
+static void* xrealloc(void* p, size_t n) {
+    void* q = realloc(p, n);
+    if (!q) { fprintf(stderr, "browse: out of memory (%zu bytes)\n", n); exit(1); }
+    return q;
+}
+static void grow(char** b, size_t* cap, size_t need) {
+    if (need <= *cap) return;
+    size_t c = *cap ? *cap : 4096;
+    while (c < need) c *= 2;
+    *b = xrealloc(*b, c);
+    *cap = c;
+}
+static int add_link(struct doc* d, const char* href) {
+    if (d->nl >= MAXLINKS) return -1;
+    size_t n = strlen(href) + 1;
+    grow(&d->lk, &d->lcap, d->ln + n);
+    memcpy(d->lk + d->ln, href, n);
+    if (d->nl == d->nlcap) { d->nlcap = d->nlcap ? d->nlcap * 2 : 64; d->loff = xrealloc(d->loff, d->nlcap * sizeof(uint32_t)); }
+    d->loff[d->nl] = (uint32_t)d->ln;
+    d->ln += n;
+    return d->nl++;
+}
+static void doc_free(struct doc* d) { free(d->b); free(d->lk); free(d->loff); memset(d, 0, sizeof(*d)); }
+
+// ---- streaming HTML reader -----------------------------------------------------------------------
+enum { S_TEXT, S_TAG, S_COMMENT, S_RAW, S_ENT };
+struct parser {
+    struct doc* d;
+    int st;
+    char tag[2048]; int tl, q;
+    char ent[12]; int el;
+    char raw[12]; int rawn, rawm;      // S_RAW: skip until "</raw"
+    char* t; size_t tn, tcap;          // current block's text
+    int type, depth, style, emitted, link, linkvis, space, pre, quote, intitle, titlen;
+    int lists, ol[8], olc[8];
+    char prefix[16];
+    int main_depth;
+    char skipname[16]; int skip;       // skipping an element (and same-name nesting)
+    int latin1;
+};
+
+static void put_bytes(struct parser* p, const void* s, size_t n) {
+    grow(&p->t, &p->tcap, p->tn + n + 8);
+    memcpy(p->t + p->tn, s, n);
+    p->tn += n;
+}
+static void put_id(struct parser* p, int code, int id) {
+    char c[3] = { (char)code, (char)(0x80 | (id >> 7)), (char)(0x80 | (id & 127)) };
+    put_bytes(p, c, 3);
+}
+static void flush_block(struct parser* p) {
+    while (p->tn && p->t[p->tn - 1] == ' ') p->tn--;
+    if (p->tn) {
+        struct doc* d = p->d;
+        if (d->n + 8 + p->tn > MAXDOC) d->truncated = 1;
+        else {
+            grow(&d->b, &d->cap, d->n + 8 + p->tn);
+            unsigned char* h = (unsigned char*)d->b + d->n;
+            h[0] = (unsigned char)(p->pre ? B_PRE : p->type == B_P && p->quote ? B_QUOTE : p->type);
+            h[1] = (unsigned char)p->depth;
+            h[2] = p->main_depth > 0 ? BF_MAIN : 0;
+            h[3] = 0;
+            uint32_t n = (uint32_t)p->tn;
+            memcpy(h + 4, &n, 4);
+            memcpy(h + 8, p->t, p->tn);
+            d->n += 8 + p->tn;
+            if (p->main_depth > 0) d->has_main = 1;
+        }
+    }
+    p->tn = 0;
+    p->emitted = 0;
+    p->space = 0;
+    p->prefix[0] = 0;
+}
+static void emit_block(struct parser* p, int type) {   // flush, then the next text starts a new block
+    flush_block(p);
+    p->type = type;
+}
+static void title_bytes(struct parser* p, const char* u, int n) {
+    if (p->titlen + n < (int)sizeof(p->d->title)) { memcpy(p->d->title + p->titlen, u, n); p->titlen += n; p->d->title[p->titlen] = 0; }
+}
+// Before a visible character: list prefix, pending space, style code.
+static void visible(struct parser* p) {
+    if (!p->tn && p->prefix[0]) { put_bytes(p, p->prefix, strlen(p->prefix)); p->prefix[0] = 0; }
+    if (p->space) { put_bytes(p, " ", 1); p->space = 0; }
+    int want = (p->style | 0x10) + (p->style & ST_LINK ? (p->link + 1) * 32 : 0);
+    if (p->emitted != want) {
+        char c[2] = { 1, (char)(0x10 | p->style) };
+        put_bytes(p, c, 2);
+        if (p->style & ST_LINK) { char id[2] = { (char)(0x80 | (p->link >> 7)), (char)(0x80 | (p->link & 127)) }; put_bytes(p, id, 2); }
+        p->emitted = want;
+    }
+    if (p->style & ST_LINK) p->linkvis = 1;
+}
+static void put_cp(struct parser* p, unsigned cp) {    // one character from the page
+    char u[4]; int n = 0;
+    if (cp < 0x80) u[n++] = (char)cp;
+    else if (cp < 0x800) { u[n++] = (char)(0xc0 | cp >> 6); u[n++] = (char)(0x80 | (cp & 63)); }
+    else if (cp < 0x10000) { u[n++] = (char)(0xe0 | cp >> 12); u[n++] = (char)(0x80 | (cp >> 6 & 63)); u[n++] = (char)(0x80 | (cp & 63)); }
+    else u[n++] = '?';
+    int ws = cp == ' ' || cp == '\t' || cp == '\n' || cp == '\r' || cp == '\f';
+    if (p->intitle) {
+        if (ws) { if (p->titlen && p->d->title[p->titlen - 1] != ' ') title_bytes(p, " ", 1); return; }
+        title_bytes(p, u, n);
+        return;
+    }
+    if (p->skip) return;
+    if (!p->pre && ws) { if (p->tn) p->space = 1; return; }
+    if (cp == '\r') return;
+    if (cp == '\t') { cp = ' '; u[0] = ' '; }
+    if (cp == '\n') { if (p->tn) { put_bytes(p, "\n", 1); p->space = 0; } return; }
+    visible(p);
+    put_bytes(p, u, n);
+}
+static void put_raw(struct parser* p, unsigned char c) {   // a byte of a UTF-8 sequence from the page
+    if (p->intitle) { title_bytes(p, (char*)&c, 1); return; }
+    if (p->skip) return;
+    if (c >= 0xc0) visible(p);
+    put_bytes(p, &c, 1);
+}
+
+static const struct { const char* n; unsigned cp; } entities[] = {
+    {"amp",'&'},{"lt",'<'},{"gt",'>'},{"quot",'"'},{"apos",'\''},{"nbsp",' '},{"ensp",' '},{"emsp",' '},
+    {"thinsp",' '},{"mdash",0x2014},{"ndash",0x2013},{"hellip",0x2026},{"lsquo",0x2018},{"rsquo",0x2019},
+    {"ldquo",0x201c},{"rdquo",0x201d},{"sbquo",0x201a},{"bdquo",0x201e},{"bull",0x2022},{"middot",0xb7},
+    {"copy",0xa9},{"reg",0xae},{"trade",0x2122},{"laquo",0xab},{"raquo",0xbb},{"euro",0x20ac},{"pound",0xa3},
+    {"yen",0xa5},{"cent",0xa2},{"sect",0xa7},{"para",0xb6},{"deg",0xb0},{"plusmn",0xb1},{"times",0xd7},
+    {"divide",0xf7},{"frac12",0xbd},{"frac14",0xbc},{"frac34",0xbe},{"larr",0x2190},{"rarr",0x2192},
+    {"eacute",0xe9},{"egrave",0xe8},{"aacute",0xe1},{"agrave",0xe0},{"ouml",0xf6},{"uuml",0xfc},{"auml",0xe4},
+    {"szlig",0xdf},{"ccedil",0xe7},{"ntilde",0xf1},{"iacute",0xed},{"oacute",0xf3},{"uacute",0xfa},
+    {"shy",0},{"zwj",0},{"zwnj",0},{"lrm",0},{"rlm",0},
+};
+static void end_entity(struct parser* p, int terminated) {
+    p->ent[p->el] = 0;
+    unsigned cp = 0; int ok = 0;
+    if (p->ent[0] == '#') {
+        char* e;
+        cp = (unsigned)(p->ent[1] == 'x' || p->ent[1] == 'X' ? strtoul(p->ent + 2, &e, 16) : strtoul(p->ent + 1, &e, 10));
+        ok = p->el > 1 && !*e;
+        if (cp == 0xa0) cp = ' ';
+    } else {
+        for (size_t i = 0; i < sizeof(entities) / sizeof(entities[0]); ++i)
+            if (!strcmp(p->ent, entities[i].n)) { cp = entities[i].cp; ok = 1; break; }
+    }
+    p->st = S_TEXT;
+    if (ok) { if (cp) put_cp(p, cp); return; }
+    put_cp(p, '&');
+    for (int i = 0; i < p->el; ++i) put_cp(p, (unsigned char)p->ent[i]);
+    if (terminated) put_cp(p, ';');
+}
+
+static int attr(const char* tag, const char* name, char* out, size_t outsz) {   // 1 if present
+    size_t nl = strlen(name);
+    const char* s = tag;
+    while (*s && !isspace((unsigned char)*s)) ++s;        // skip the tag name
+    while (*s) {
+        while (isspace((unsigned char)*s) || *s == '/') ++s;
+        const char* a = s;
+        while (*s && !isspace((unsigned char)*s) && *s != '=' && *s != '/') ++s;
+        size_t an = (size_t)(s - a);
+        while (isspace((unsigned char)*s)) ++s;
+        const char* v = ""; size_t vn = 0;
+        if (*s == '=') {
+            ++s;
+            while (isspace((unsigned char)*s)) ++s;
+            if (*s == '"' || *s == '\'') { char qc = *s++; v = s; while (*s && *s != qc) ++s; vn = (size_t)(s - v); if (*s) ++s; }
+            else { v = s; while (*s && !isspace((unsigned char)*s)) ++s; vn = (size_t)(s - v); }
+        }
+        if (an == nl && !strncasecmp(a, name, nl)) {
+            if (out) { if (vn >= outsz) vn = outsz - 1; memcpy(out, v, vn); out[vn] = 0; }
+            return 1;
+        }
+        if (!an) break;
+    }
+    return 0;
+}
+
+static int is(const char* n, const char* list) {   // n in a space-separated list
+    size_t l = strlen(n);
+    for (const char* s = list; *s; ) {
+        const char* e = strchr(s, ' ');
+        size_t k = e ? (size_t)(e - s) : strlen(s);
+        if (k == l && !strncmp(s, n, l)) return 1;
+        if (!e) break;
+        s = e + 1;
+    }
+    return 0;
+}
+static const char* furniture[] = {   // class/id words of page furniture (reader view drops them)
+    "nav", "menu", "footer", "sidebar", "share", "social", "related", "advert", "cookie", "banner", "promo",
+    "newsletter", "subscribe", "comment", "breadcrumb", "skip", "editsection", "noprint", "navbox",
+    "catlinks", "mw-jump", "dropdown", "sr-only", "visually-hidden", "screen-reader", "popup", "modal", "toolbar",
+};
+static int is_furniture(const char* tag) {
+    char v[512], low[512];
+    for (int k = 0; k < 2; ++k) {
+        if (!attr(tag, k ? "id" : "class", v, sizeof(v))) continue;
+        size_t i = 0;
+        for (; v[i]; ++i) low[i] = (char)tolower((unsigned char)v[i]);
+        low[i] = 0;
+        for (size_t j = 0; j < sizeof(furniture) / sizeof(furniture[0]); ++j)
+            if (strstr(low, furniture[j])) return 1;
+    }
+    return 0;
+}
+
+static void handle_tag(struct parser* p) {
+    char* tg = p->tag;
+    tg[p->tl] = 0;
+    int close = tg[0] == '/';
+    char name[16]; int nn = 0;
+    for (char* s = tg + close; *s && (isalnum((unsigned char)*s) || *s == '-') && nn < 15; ++s) name[nn++] = (char)tolower((unsigned char)*s);
+    name[nn] = 0;
+    if (!nn) return;
+    if (p->skip) {                     // only the skipped element's own name counts
+        if (!strcmp(name, p->skipname)) { if (close) { if (!--p->skip) p->space = p->tn > 0; } else if (tg[p->tl - 1] != '/') ++p->skip; }
+        if (!close && (!strcmp(name, "script") || !strcmp(name, "style"))) { strcpy(p->raw, name); p->rawn = (int)strlen(name); p->rawm = 0; p->st = S_RAW; }
+        return;
+    }
+    if (!close) {
+        if (is(name, "script style")) { strcpy(p->raw, name); p->rawn = (int)strlen(name); p->rawm = 0; p->st = S_RAW; return; }
+        if (!strcmp(name, "title") && !p->d->title[0]) { p->intitle = 1; p->titlen = 0; return; }
+        int hidden = attr(tg, "hidden", NULL, 0);
+        char v[128];
+        if (attr(tg, "aria-hidden", v, sizeof(v)) && !strcmp(v, "true")) hidden = 1;
+        if (attr(tg, "style", v, sizeof(v))) { char* s = v; char* o = v; for (; *s; ++s) if (!isspace((unsigned char)*s)) *o++ = (char)tolower((unsigned char)*s); *o = 0; if (strstr(v, "display:none")) hidden = 1; }
+        int skippable = is(name, "nav footer aside noscript svg form button select template iframe object canvas math dialog");
+        if (!skippable && is(name, "div section ul ol table span sup header figure dl"))
+            skippable = hidden || is_furniture(tg) || (!strcmp(name, "sup") && attr(tg, "class", v, sizeof(v)) && strstr(v, "reference"));
+        else if (!skippable) skippable = hidden && is(name, "p li a h1 h2 h3 h4 h5 h6 article main");
+        if (skippable && tg[p->tl - 1] != '/') { strcpy(p->skipname, name); p->skip = 1; return; }
+    } else if (!strcmp(name, "title")) { p->intitle = 0; return; }
+
+    if (is(name, "main article")) { emit_block(p, B_P); p->main_depth += close ? -1 : 1; if (p->main_depth < 0) p->main_depth = 0; return; }
+    if (name[0] == 'h' && name[1] >= '1' && name[1] <= '6' && !name[2]) {
+        emit_block(p, close ? B_P : name[1] == '1' ? B_H1 : name[1] == '2' ? B_H2 : B_H3);
+        return;
+    }
+    if (is(name, "p div section header figure figcaption table tr dl address details summary center fieldset caption")) {
+        emit_block(p, B_P); p->depth = p->lists; return;
+    }
+    if (is(name, "ul ol menu")) {
+        emit_block(p, B_P);
+        if (!close) { if (p->lists < 8) { p->ol[p->lists] = name[0] == 'o'; p->olc[p->lists] = 0; } p->lists++; }
+        else if (p->lists) p->lists--;
+        p->depth = p->lists;
+        return;
+    }
+    if (!strcmp(name, "li")) {
+        emit_block(p, close ? B_P : B_LI);
+        if (!close) {
+            int l = p->lists ? p->lists - 1 : 0;
+            p->depth = p->lists ? p->lists : 1;
+            if (l < 8 && p->ol[l]) snprintf(p->prefix, sizeof(p->prefix), "%d. ", ++p->olc[l]);
+            else snprintf(p->prefix, sizeof(p->prefix), "\xe2\x80\xa2 ");
+        }
+        return;
+    }
+    if (!strcmp(name, "pre")) { emit_block(p, B_P); p->pre = !close; return; }
+    if (!strcmp(name, "blockquote")) { emit_block(p, B_P); p->quote += close ? -1 : 1; if (p->quote < 0) p->quote = 0; return; }
+    if (!strcmp(name, "dt")) { emit_block(p, close ? B_P : B_DT); return; }
+    if (!strcmp(name, "dd")) { emit_block(p, B_P); p->quote += close ? -1 : 1; if (p->quote < 0) p->quote = 0; return; }
+    if (!strcmp(name, "br")) { if (p->tn) put_cp(p, '\n'); return; }
+    if (!strcmp(name, "hr")) { emit_block(p, B_P); p->type = B_HR; put_bytes(p, "-", 1); emit_block(p, B_P); return; }
+    if (is(name, "td th")) { if (!close && p->tn) p->space = 1; return; }
+    if (is(name, "b strong")) { p->style = close ? p->style & ~ST_B : p->style | ST_B; return; }
+    if (is(name, "i em cite var dfn")) { p->style = close ? p->style & ~ST_I : p->style | ST_I; return; }
+    if (is(name, "code kbd samp tt")) { p->style = close ? p->style & ~ST_M : p->style | ST_M; return; }
+    if (!strcmp(name, "a")) {
+        if (p->style & ST_LINK) {     // end the open link (also on a new <a>: HTML allows no nesting)
+            if (p->linkvis) put_id(p, 2, p->link);
+            p->style &= ~ST_LINK; p->link = -1; p->linkvis = 0;
+        }
+        char href[1024];
+        if (!close && attr(tg, "href", href, sizeof(href)) && href[0] && href[0] != '#' && strncasecmp(href, "javascript:", 11) && strncasecmp(href, "mailto:", 7)) {
+            int id = add_link(p->d, href);
+            if (id >= 0) { p->style |= ST_LINK; p->link = id; p->linkvis = 0; }
+        }
+        return;
+    }
+    if (!strcmp(name, "img") && !close) {
+        char alt[160];
+        if (attr(tg, "alt", alt, sizeof(alt)) && alt[0]) {
+            int st = p->style; p->style |= ST_I;
+            put_cp(p, '[');
+            for (char* s = alt; *s; ++s) put_cp(p, (unsigned char)*s);
+            put_cp(p, ']');
+            p->style = st;
+        }
+        return;
+    }
+    if (!strcmp(name, "base") && !close) { char b[1024]; if (attr(tg, "href", b, sizeof(b))) snprintf(p->d->base, sizeof(p->d->base), "%s", b); return; }
+}
+
+static void feed(struct parser* p, const char* buf, size_t n) {
+    for (size_t i = 0; i < n; ++i) {
+        unsigned char c = (unsigned char)buf[i];
+        switch (p->st) {
+        case S_TEXT:
+            if (p->d->plain) { put_cp(p, c); break; }
+            if (c == '<') { p->st = S_TAG; p->tl = 0; p->q = 0; }
+            else if (c == '&') { p->st = S_ENT; p->el = 0; }
+            else if (c < 0x80) put_cp(p, c);
+            else if (p->latin1) put_cp(p, c);   // Latin-1 / Windows-1252 page
+            else put_raw(p, c);                 // UTF-8: copied through (no byte of it is a control code)
+            break;
+        case S_ENT:
+            if (c == ';') end_entity(p, 1);
+            else if ((isalnum(c) || c == '#') && p->el < (int)sizeof(p->ent) - 1) p->ent[p->el++] = (char)c;
+            else { end_entity(p, 0); --i; }
+            break;
+        case S_TAG:
+            if (p->tl == 3 && !memcmp(p->tag, "!--", 3)) { p->st = S_COMMENT; p->tl = 0; --i; break; }
+            if (p->q) { if (c == p->q) p->q = 0; }
+            else if (c == '"' || c == '\'') { if (p->tl && p->tag[p->tl - 1] == '=') p->q = c; }
+            else if (c == '>') { p->st = S_TEXT; handle_tag(p); break; }
+            if (p->tl < (int)sizeof(p->tag) - 1) p->tag[p->tl++] = (char)c;
+            break;
+        case S_COMMENT:   // tl counts trailing '-'
+            if (c == '>' && p->tl >= 2) p->st = S_TEXT;
+            p->tl = c == '-' ? p->tl + 1 : 0;
+            break;
+        case S_RAW:       // skip until "</name"
+            if (p->rawm == 0) { if (c == '<') p->rawm = 1; }
+            else if (p->rawm == 1) p->rawm = c == '/' ? 2 : c == '<';
+            else if (tolower(c) == p->raw[p->rawm - 2]) { if (++p->rawm - 2 == p->rawn) { p->st = S_TAG; p->tl = 0; p->q = 0; memcpy(p->tag, "/", 1); p->tl = 1; memcpy(p->tag + 1, p->raw, p->rawn); p->tl += p->rawn; } }
+            else p->rawm = c == '<';
+            break;
+        }
+    }
+}
+
+// ---- fetching (libcurl) --------------------------------------------------------------------------
+struct fetch { struct parser* p; size_t got; int ctype_checked; char err[160]; };
+static size_t on_data(char* b, size_t s, size_t n, void* u) {
+    struct fetch* f = u;
+    size_t len = s * n;
+    f->got += len;
+    if (f->got > 8u << 20) { snprintf(f->err, sizeof(f->err), "page larger than 8 MB"); return 0; }
+    feed(f->p, b, len);
+    return len;
+}
+static size_t on_header(char* b, size_t s, size_t n, void* u) {
+    struct fetch* f = u;
+    size_t len = s * n;
+    if (len > 13 && !strncasecmp(b, "content-type:", 13)) {
+        char v[128]; size_t k = len - 13 < sizeof(v) - 1 ? len - 13 : sizeof(v) - 1;
+        memcpy(v, b + 13, k); v[k] = 0;
+        for (char* c = v; *c; ++c) *c = (char)tolower((unsigned char)*c);
+        f->p->d->plain = strstr(v, "text/plain") != NULL;
+        f->p->latin1 = strstr(v, "iso-8859-1") || strstr(v, "windows-1252") || strstr(v, "latin1");
+        if (f->p->d->plain) f->p->pre = 1;
+    }
+    return len;
+}
+
+static int load(struct doc* d, const char* url, char* final_url, size_t fsz, char* err, size_t esz) {
+    static struct parser p;
+    memset(&p, 0, sizeof(p));
+    doc_free(d);
+    p.d = d; p.link = -1;
+    struct fetch f = { .p = &p };
+    CURL* c = curl_easy_init();
+    if (!c) { snprintf(err, esz, "curl init failed"); return -1; }
+    curl_easy_setopt(c, CURLOPT_URL, url);
+    curl_easy_setopt(c, CURLOPT_FOLLOWLOCATION, 1L);
+    curl_easy_setopt(c, CURLOPT_MAXREDIRS, 8L);
+    curl_easy_setopt(c, CURLOPT_ACCEPT_ENCODING, "");
+    curl_easy_setopt(c, CURLOPT_USERAGENT, "Mozilla/5.0 (Linux; PaperS3 e-paper) browse/0.1");
+    curl_easy_setopt(c, CURLOPT_CONNECTTIMEOUT, 20L);
+    curl_easy_setopt(c, CURLOPT_TIMEOUT, 90L);
+    curl_easy_setopt(c, CURLOPT_WRITEFUNCTION, on_data);
+    curl_easy_setopt(c, CURLOPT_WRITEDATA, &f);
+    curl_easy_setopt(c, CURLOPT_HEADERFUNCTION, on_header);
+    curl_easy_setopt(c, CURLOPT_HEADERDATA, &f);
+    curl_easy_setopt(c, CURLOPT_BUFFERSIZE, 16384L);
+    const char* ca = getenv("BROWSE_CA");
+    if (!ca && !access("/usr/share/browse/roots.pem", R_OK)) ca = "/usr/share/browse/roots.pem";
+    if (ca) curl_easy_setopt(c, CURLOPT_CAINFO, ca);
+    if (getenv("BROWSE_INSECURE")) { curl_easy_setopt(c, CURLOPT_SSL_VERIFYPEER, 0L); curl_easy_setopt(c, CURLOPT_SSL_VERIFYHOST, 0L); }
+    CURLcode r = curl_easy_perform(c);
+    char* eff = NULL;
+    curl_easy_getinfo(c, CURLINFO_EFFECTIVE_URL, &eff);
+    snprintf(final_url, fsz, "%s", eff ? eff : url);
+    long code = 0;
+    curl_easy_getinfo(c, CURLINFO_RESPONSE_CODE, &code);
+    if (p.st == S_ENT) end_entity(&p, 0);
+    if (p.style & ST_LINK && p.linkvis) put_id(&p, 2, p.link);
+    flush_block(&p);
+    free(p.t);
+    curl_easy_cleanup(c);
+    if (!d->base[0]) snprintf(d->base, sizeof(d->base), "%s", final_url);
+    if (r != CURLE_OK && !(r == CURLE_WRITE_ERROR && f.err[0])) { snprintf(err, esz, "%s", curl_easy_strerror(r)); return -1; }
+    if (f.err[0]) d->truncated = 1;
+    if (code >= 400) snprintf(err, esz, "HTTP %ld", code);
+    else err[0] = 0;
+    return 0;
+}
+
+// Resolve href against base (absolute http(s) URL) into out.
+static void resolve(const char* base, const char* href, char* out, size_t osz) {
+    while (isspace((unsigned char)*href)) ++href;
+    const char* colon = strchr(href, ':');
+    const char* slash = strchr(href, '/');
+    if (colon && (!slash || colon < slash)) { snprintf(out, osz, "%s", href); goto strip; }
+    const char* sch = strstr(base, "://");
+    size_t schl = sch ? (size_t)(sch - base) : 0;
+    if (href[0] == '/' && href[1] == '/') { snprintf(out, osz, "%.*s:%s", (int)schl, base, href); goto strip; }
+    const char* host = sch ? sch + 3 : base;
+    const char* path = strchr(host, '/');
+    size_t origin = path ? (size_t)(path - base) : strlen(base);
+    if (href[0] == '/') { snprintf(out, osz, "%.*s%s", (int)origin, base, href); goto strip; }
+    if (href[0] == '?') {
+        const char* qm = strpbrk(base + origin, "?#");
+        snprintf(out, osz, "%.*s%s", (int)(qm ? (size_t)(qm - base) : strlen(base)), base, href);
+        goto strip;
+    }
+    {   // relative path: base directory + href, then ./ and ../ removed
+        const char* end = strpbrk(base + origin, "?#");
+        size_t bl = end ? (size_t)(end - base) : strlen(base);
+        size_t dir = bl;
+        while (dir > origin && base[dir - 1] != '/') --dir;
+        char tmp[2048];
+        if (dir == origin) snprintf(tmp, sizeof(tmp), "%.*s/%s", (int)origin, base, href);
+        else snprintf(tmp, sizeof(tmp), "%.*s%s", (int)dir, base, href);
+        char* o = out; size_t ol = 0;
+        const char* s = tmp;
+        size_t keep = origin + 1;   // never remove the "scheme://host/" part
+        while (*s && ol + 1 < osz) {
+            if ((size_t)(s - tmp) >= keep && s[-1] == '/' && s[0] == '.' && (s[1] == '/' || !s[1])) { s += s[1] ? 2 : 1; continue; }
+            if ((size_t)(s - tmp) >= keep && s[-1] == '/' && s[0] == '.' && s[1] == '.' && (s[2] == '/' || !s[2])) {
+                s += s[2] ? 3 : 2;
+                if (ol > keep) { --ol; while (ol > keep && o[ol - 1] != '/') --ol; }
+                continue;
+            }
+            o[ol++] = *s++;
+        }
+        o[ol] = 0;
+    }
+strip: {
+        char* h = strchr(out, '#');
+        if (h) *h = 0;
+    }
+}
+
+// ---- rendering: 1-bit portrait window, column-major (like gfxdemo) -------------------------------
+#define W 480
+#define H 432
+#define NB (H / 8)
+#define MAXPKT 512
+#define HDR 10
+#define MARGIN 14
+#define TOP 8
+#define FOOT 20
+static unsigned char fb[W][NB], shown[W][NB];
+static void px(int x, int y) { if ((unsigned)x < W && (unsigned)y < H) fb[x][y >> 3] |= (unsigned char)(1u << (y & 7)); }
+static void hline(int x0, int x1, int y) { for (int x = x0; x < x1; ++x) px(x, y); }
+static void vline(int x, int y0, int y1) { for (int y = y0; y < y1; ++y) px(x, y); }
+
+static const struct glyph* glyph(const struct face* f, unsigned cp) {
+    int lo = 0, hi = f->n - 1;
+    while (lo <= hi) { int m = (lo + hi) / 2; if (f->g[m].cp == cp) return &f->g[m]; if (f->g[m].cp < cp) lo = m + 1; else hi = m - 1; }
+    return cp == '?' ? NULL : glyph(f, '?');
+}
+static unsigned next_cp(const char** s, const char* e) {
+    const unsigned char* u = (const unsigned char*)*s;
+    unsigned c = *u++;
+    if (c >= 0xc0 && c < 0xe0 && (const char*)u < e) c = (c & 31) << 6 | (*u++ & 63);
+    else if (c >= 0xe0 && c < 0xf0 && (const char*)u + 1 < e) { c = (c & 15) << 12 | (u[0] & 63) << 6 | (u[1] & 63); u += 2; }
+    else if (c >= 0xf0) { while ((const char*)u < e && (*u & 0xc0) == 0x80) ++u; c = 0; }   // emoji etc.: dropped
+    else if (c >= 0x80) c = '?';
+    *s = (const char*)u;
+    if (c == 0xa0 || c == 0x200b) c = c == 0xa0 ? ' ' : 0;
+    return c;
+}
+static int text_w(const struct face* f, const char* s, const char* e) {
+    int w = 0;
+    while (s < e) { unsigned c = next_cp(&s, e); if (!c) continue; const struct glyph* g = glyph(f, c); if (g) w += g->adv; }
+    return w;
+}
+static int draw_text(const struct face* f, int x, int base, const char* s, const char* e) {
+    while (s < e) {
+        unsigned c = next_cp(&s, e);
+        if (!c) continue;
+        const struct glyph* g = glyph(f, c);
+        if (!g) continue;
+        const uint8_t* b = f->bits + g->off;
+        int rb = (g->w + 1) / 2;
+        for (int y = 0; y < g->h; ++y)
+            for (int xx = 0; xx < g->w; ++xx) {
+                int v = b[y * rb + xx / 2] >> (xx & 1 ? 0 : 4) & 15;
+                if (v >= 7) px(x + g->x0 + xx, base + g->y0 + y);
+            }
+        x += g->adv;
+    }
+    return x;
+}
+
+// ---- layout ---------------------------------------------------------------------------------------
+// A position: block offset, byte offset in its text, style and link at that point. Laying out from
+// a page's start position is deterministic, so pages are just their start positions.
+struct pos { uint32_t blk, at; int style, link; };
+struct unit { const struct face* f; const char* s; const char* e; int w, x, link, marker, space; };
+#define MAXUNITS 160
+static const struct face* face_for(int type, int style) {
+    if (type == B_H1) return &f_h1;
+    if (type == B_H2) return &f_h2;
+    if (type == B_H3 || type == B_DT) return &f_bold;
+    if (type == B_PRE || style & ST_M) return &f_mono;
+    if (style & ST_B) return &f_bold;
+    if (style & ST_I) return &f_italic;
+    return &f_body;
+}
+static int blk_visible(const struct doc* d, uint32_t b) { return !d->has_main || ((unsigned char)d->b[b + 2] & BF_MAIN); }
+static uint32_t blk_len(const struct doc* d, uint32_t b) { uint32_t n; memcpy(&n, d->b + b + 4, 4); return n; }
+static int link_id(const char* s) { return ((unsigned char)s[0] & 127) << 7 | ((unsigned char)s[1] & 127); }
+
+static char marker_txt[MAXUNITS][8];
+// Lay out one page from *ps; draw it if draw. Returns 1 if more content follows (next start in *ps).
+static int layout_page(const struct doc* d, struct pos* ps, int draw) {
+    int y = TOP, bottom = H - FOOT;
+    uint32_t b = ps->blk, at = ps->at;
+    int style = ps->style, link = ps->link, first = 1;
+    while (b < d->n) {
+        if (!blk_visible(d, b)) { b += 8 + blk_len(d, b); at = 0; style = 0; link = -1; continue; }
+        int type = (unsigned char)d->b[b], depth = (unsigned char)d->b[b + 1];
+        uint32_t len = blk_len(d, b);
+        const char* t = d->b + b + 8;
+        const char* e = t + len;
+        int indent = MARGIN + (type == B_LI ? 4 + 16 * (depth > 0 ? depth - 1 : 0) : 0) + (type == B_QUOTE ? 18 * (depth + 1) : 0);
+        int hang = 0;
+        if (type == B_LI) { const char* sp = memchr(t, ' ', len); if (sp && sp - t < 6) hang = text_w(&f_body, t, sp + 1); }
+        const struct face* bf = face_for(type, 0);
+        int gap = !first && at == 0 ? (type == B_H1 || type == B_H2 ? bf->line * 3 / 4 : type == B_LI || type == B_DT ? 3 : bf->line / 3) : 0;
+        if (type == B_HR) {
+            if (y + 14 > bottom) { ps->blk = b; ps->at = 0; ps->style = 0; ps->link = -1; return 1; }
+            if (draw) hline(MARGIN + 40, W - MARGIN - 40, y + 7);
+            y += 14; first = 0; b += 8 + len; at = 0; continue;
+        }
+        y += gap;
+        const char* s = t + at;
+        int line_first = at == 0;
+        while (s < e) {
+            // Build one line of units.
+            struct unit u[MAXUNITS]; int nu = 0;
+            int x0 = indent + (line_first ? 0 : hang), maxw = W - MARGIN - x0, lw = 0, lh = 0, asc = 0;
+            int lstyle = style, llink = link;
+            const char* ls = s;
+            int brk = 0, pending_space = 0;
+            while (s < e && nu < MAXUNITS - 2) {
+                unsigned char c = (unsigned char)*s;
+                if (c == 1) { int st = s[1] & 15; s += 2; if (st & ST_LINK) { link = link_id(s); s += 2; } else link = -1; style = st; continue; }
+                if (c == 2) {
+                    int id = link_id(s + 1);
+                    struct unit m = { &f_small, NULL, NULL, 0, 0, -1, 1, 0 };
+                    snprintf(marker_txt[nu], sizeof(marker_txt[nu]), "%d", id + 1);
+                    m.s = marker_txt[nu]; m.e = m.s + strlen(m.s);
+                    m.w = text_w(&f_small, m.s, m.e) + 2;
+                    if (lw + m.w > maxw + MARGIN - 4 && nu) break;   // a number may run into the margin rather than wrap alone
+                    u[nu++] = m; lw += m.w; s += 3; continue;
+                }
+                if (c == '\n') { s++; brk = 1; break; }
+                if (c == ' ' && type != B_PRE) { s++; pending_space = 1; continue; }
+                // a word: bytes up to a space, newline or control code
+                const char* ws = s;
+                while (s < e && (unsigned char)*s >= ' ' && !(*s == ' ' && type != B_PRE)) { if (type == B_PRE && *s == ' ') { ++s; break; } ++s; }
+                const struct face* f = face_for(type, style);
+                int sw = pending_space && nu ? text_w(f, " ", &" "[1]) : 0;
+                int w = text_w(f, ws, s);
+                if (lw + sw + w > maxw && !(!sw && nu && w <= MARGIN - 4 && lw + w <= maxw + MARGIN - 4)) {   // unspaced punctuation may run into the margin
+                    if (nu && !(type == B_PRE)) { s = ws; break; }
+                    // a word wider than the line (or preformatted text): break it by characters
+                    const char* cut = ws; int cw = 0;
+                    while (cut < s) { const char* nx = cut; next_cp(&nx, s); int gw = text_w(f, cut, nx); if (lw + sw + cw + gw > maxw && cut > ws) break; cw += gw; cut = nx; }
+                    if (cut == ws && nu) { s = ws; break; }
+                    struct unit un = { f, ws, cut, cw, 0, style & ST_LINK ? link : -1, 0, sw };
+                    u[nu++] = un; lw += sw + cw; s = cut; pending_space = 0;
+                    break;
+                }
+                struct unit un = { f, ws, s, w, 0, style & ST_LINK ? link : -1, 0, sw };
+                u[nu++] = un; lw += sw + w; pending_space = 0;
+                if (f->asc > asc) asc = f->asc;
+                if (f->line > lh) lh = f->line;
+            }
+            if (!lh) { lh = bf->line; asc = bf->asc; }
+            if (y + lh > bottom) {   // page full: this line starts the next page
+                ps->blk = b; ps->at = (uint32_t)(ls - t); ps->style = lstyle; ps->link = llink;
+                return 1;
+            }
+            if (draw) {
+                int x = x0, base = y + asc;
+                for (int i = 0; i < nu; ++i) {
+                    x += u[i].space;
+                    if (u[i].marker) { draw_text(u[i].f, x + 1, base - 7, u[i].s, u[i].e); x += u[i].w; continue; }
+                    int xe = draw_text(u[i].f, x, base, u[i].s, u[i].e);
+                    if (u[i].link >= 0) { hline(x, xe, base + 2); if (i + 1 < nu && u[i + 1].link == u[i].link && !u[i + 1].marker) hline(xe, xe + u[i + 1].space, base + 2); }
+                    x = xe;
+                }
+                if (type == B_QUOTE) vline(indent - 10, y, y + lh);
+                if (type == B_H1 && s >= e) hline(MARGIN, W - MARGIN, y + lh - 3);
+            }
+            (void)brk;
+            y += lh;
+            line_first = 0;
+            first = 0;
+        }
+        b += 8 + len; at = 0;
+    }
+    ps->blk = b; ps->at = 0;
+    return 0;
+}
+
+// ---- pages, footer, panel --------------------------------------------------------------------------
+static struct pos* pages; static int npages, pcap;
+static void paginate(const struct doc* d) {
+    npages = 0;
+    struct pos p = { 0, 0, 0, -1 };
+    for (;;) {
+        if (npages == pcap) { pcap = pcap ? pcap * 2 : 32; pages = xrealloc(pages, pcap * sizeof(*pages)); }
+        pages[npages++] = p;
+        if (!layout_page(d, &p, 0) || npages > 5000) break;
+    }
+}
+static void footer(const char* left, const char* right) {
+    for (int x = 0; x < W; ++x) for (int y = H - FOOT; y < H; ++y) fb[x][y >> 3] &= (unsigned char)~(1u << (y & 7));
+    hline(MARGIN, W - MARGIN, H - FOOT + 1);
+    int base = H - 5;
+    int rw = text_w(&f_small, right, right + strlen(right));
+    // left text, cut to fit
+    const char* e = left + strlen(left);
+    while (e > left && text_w(&f_small, left, e) > W - 2 * MARGIN - rw - 12) { --e; while (e > left && ((unsigned char)*e & 0xc0) == 0x80) --e; }
+    draw_text(&f_small, MARGIN, base, left, e);
+    draw_text(&f_small, W - MARGIN - rw, base, right, right + strlen(right));
+}
+static void render(const struct doc* d, int page, const char* status) {
+    memset(fb, 0, sizeof(fb));
+    struct pos p = pages[page];
+    layout_page(d, &p, 1);
+    char r[48];
+    snprintf(r, sizeof(r), "%d/%d", page + 1, npages);
+    footer(status && *status ? status : d->title[0] ? d->title : d->base, r);
+}
+
+static int fd = -1;
+static struct termios saved; static int raw;
+static volatile sig_atomic_t stop;
+static void on_sig(int s) { (void)s; stop = 1; }
+static int put(const void* p, size_t n) {
+    for (;;) { ssize_t r = write(fd, p, n); if (r == (ssize_t)n) return 0; if (r < 0 && errno == EINTR) continue; return -1; }
+}
+static void ctl(const char* s) { put(s, strlen(s)); }
+static void flush_panel(void) {   // send the changed columns (gfxdemo's packets), then end the frame
+    unsigned char pkt[MAXPKT];
+    int x = 0;
+    while (x < W) {
+        if (!memcmp(fb[x], shown[x], NB)) { ++x; continue; }
+        int lo = NB, hi = -1, x1 = x;
+        while (x1 < W && memcmp(fb[x1], shown[x1], NB)) {
+            int l = 0, h = NB - 1;
+            while (fb[x1][l] == shown[x1][l]) ++l;
+            while (fb[x1][h] == shown[x1][h]) --h;
+            int nlo = l < lo ? l : lo, nhi = h > hi ? h : hi;
+            if ((x1 - x + 1) * (nhi - nlo + 1) > MAXPKT - HDR) break;
+            lo = nlo; hi = nhi; ++x1;
+        }
+        int nb = hi - lo + 1, nc = x1 - x;
+        pkt[0] = 0x1b; pkt[1] = '_'; pkt[2] = 'p'; pkt[3] = 'x';
+        pkt[4] = (unsigned char)x; pkt[5] = (unsigned char)(x >> 8); pkt[6] = (unsigned char)lo; pkt[7] = (unsigned char)nb;
+        pkt[8] = (unsigned char)nc; pkt[9] = (unsigned char)(nc >> 8);
+        for (int i = 0; i < nc; ++i) { memcpy(pkt + HDR + i * nb, fb[x + i] + lo, nb); memcpy(shown[x + i] + lo, fb[x + i] + lo, nb); }
+        if (put(pkt, HDR + (size_t)nc * nb)) return;
+        x = x1;
+    }
+    ctl("\033]pbsync\007");
+}
+static void message(const char* m) {   // a page with one line of text (loading, errors)
+    memset(fb, 0, sizeof(fb));
+    draw_text(&f_body, MARGIN, TOP + 40, m, m + strlen(m));
+    footer("browse", "");
+    flush_panel();
+}
+
+// ---- debugging outputs -------------------------------------------------------------------------------
+static void print_text(const struct doc* d) {
+    printf("title: %s\nbase: %s\nmain: %d  blocks: %zu bytes  links: %d%s\n", d->title, d->base, d->has_main, d->n, d->nl, d->truncated ? "  (truncated)" : "");
+    static const char* tn[] = { "P", "H1", "H2", "H3", "LI", "PRE", "QUOTE", "HR", "DT" };
+    for (uint32_t b = 0; b < d->n; b += 8 + blk_len(d, b)) {
+        if (!blk_visible(d, b)) continue;
+        printf("[%s%d] ", tn[(unsigned char)d->b[b]], (unsigned char)d->b[b + 1]);
+        const char* s = d->b + b + 8, * e = s + blk_len(d, b);
+        while (s < e) {
+            if (*s == 1) { int st = s[1] & 15; s += 2; if (st & ST_LINK) s += 2; continue; }
+            if (*s == 2) { printf("[%d]", link_id(s + 1) + 1); s += 3; continue; }
+            putchar(*s++);
+        }
+        putchar('\n');
+    }
+}
+static int dump_pgm(const struct doc* d, int page, const char* out) {
+    if (page < 0 || page >= npages) { fprintf(stderr, "browse: no page %d (%d pages)\n", page + 1, npages); return 1; }
+    render(d, page, NULL);
+    FILE* f = fopen(out, "wb");
+    if (!f) { perror(out); return 1; }
+    fprintf(f, "P5\n%d %d\n255\n", W, H);
+    for (int y = 0; y < H; ++y) for (int x = 0; x < W; ++x) fputc(fb[x][y >> 3] >> (y & 7) & 1 ? 0 : 255, f);
+    fclose(f);
+    return 0;
+}
+
+static void normalize(const char* in, char* out, size_t osz) {   // "example.com" -> https://..., files -> file://
+    struct stat st;
+    if (strstr(in, "://")) snprintf(out, osz, "%s", in);
+    else if (!stat(in, &st)) { char rp[1024]; if (realpath(in, rp)) snprintf(out, osz, "file://%s", rp); else snprintf(out, osz, "file://%s", in); }
+    else snprintf(out, osz, "https://%s", in);
+}
+
+// ---- interactive -------------------------------------------------------------------------------------
+#define HIST 32
+static char hist[HIST][1024]; static int hpage[HIST], nhist;
+static struct doc doc;
+static char cur[1024];
+
+static void go(const char* url, int page) {
+    char msg[1100], err[200], final[1024];
+    snprintf(msg, sizeof(msg), "Loading %s", url);
+    message(msg);
+    if (load(&doc, url, final, sizeof(final), err, sizeof(err)) < 0) {
+        snprintf(msg, sizeof(msg), "Failed: %s", err);
+        message(msg);
+        snprintf(cur, sizeof(cur), "%s", url);
+        npages = 0;
+        return;
+    }
+    snprintf(cur, sizeof(cur), "%s", final);
+    paginate(&doc);
+    if (page >= npages) page = npages - 1;
+    hpage[nhist ? nhist - 1 : 0] = page;
+    render(&doc, page, err[0] ? err : NULL);
+    flush_panel();
+}
+
+int main(int argc, char** argv) {
+    curl_global_init(CURL_GLOBAL_DEFAULT);
+    char url[1024], final[1024], err[200];
+    if (argc > 2 && !strcmp(argv[1], "--text")) {
+        normalize(argv[2], url, sizeof(url));
+        if (load(&doc, url, final, sizeof(final), err, sizeof(err)) < 0) { fprintf(stderr, "browse: %s\n", err); return 1; }
+        if (err[0]) fprintf(stderr, "browse: %s\n", err);
+        print_text(&doc);
+        for (int i = 0; i < doc.nl; ++i) { char a[2048]; resolve(doc.base, doc.lk + doc.loff[i], a, sizeof(a)); printf("  %d: %s\n", i + 1, a); }
+        return 0;
+    }
+    if (argc > 4 && !strcmp(argv[1], "--dump")) {
+        normalize(argv[3], url, sizeof(url));
+        if (load(&doc, url, final, sizeof(final), err, sizeof(err)) < 0) { fprintf(stderr, "browse: %s\n", err); return 1; }
+        paginate(&doc);
+        fprintf(stderr, "browse: %d pages\n", npages);
+        return dump_pgm(&doc, atoi(argv[2]) - 1, argv[4]);
+    }
+    fd = open("/dev/epd", O_WRONLY);
+    if (fd < 0) { perror("browse: /dev/epd"); return 1; }
+    if (isatty(STDIN_FILENO) && !tcgetattr(STDIN_FILENO, &saved)) {
+        struct termios t = saved; t.c_lflag &= ~(ICANON | ECHO | ISIG); t.c_cc[VMIN] = 1; t.c_cc[VTIME] = 0;
+        raw = !tcsetattr(STDIN_FILENO, TCSANOW, &t);
+    }
+    signal(SIGINT, on_sig); signal(SIGTERM, on_sig); signal(SIGHUP, on_sig);
+    ctl("\033]pbgfx=1\007");
+    normalize(argc > 1 ? argv[1] : "text.npr.org", url, sizeof(url));
+    snprintf(hist[0], sizeof(hist[0]), "%s", url); nhist = 1;
+    go(url, 0);
+    int page = 0, turns = 0;
+    char num[8] = ""; int nn = 0;
+    char typed[512] = ""; int typing = 0, tl = 0;
+    while (!stop) {
+        unsigned char c;
+        ssize_t r = read(STDIN_FILENO, &c, 1);
+        if (r <= 0) { if (r < 0 && errno == EINTR) continue; break; }
+        int newpage = page, redraw = 0;
+        if (c == 3) break;
+        if (typing) {
+            if (c == '\r' || c == '\n') { typing = 0; typed[tl] = 0; if (tl) { normalize(typed, url, sizeof(url)); hpage[nhist - 1] = page; if (nhist < HIST) nhist++; else memmove(hist, hist + 1, sizeof(hist[0]) * (HIST - 1)); snprintf(hist[nhist - 1], sizeof(hist[0]), "%s", url); go(url, 0); page = 0; } else redraw = 1; }
+            else if (c == 27) { typing = 0; redraw = 1; }
+            else if (c == 127 || c == 8) { if (tl) tl--; }
+            else if (c >= ' ' && tl < (int)sizeof(typed) - 1) typed[tl++] = (char)c;
+            if (typing) { typed[tl] = 0; char s[600]; snprintf(s, sizeof(s), "Go to: %s_", typed); if (npages) { render(&doc, page, s); } else { memset(fb, 0, sizeof(fb)); footer(s, ""); } flush_panel(); continue; }
+        } else if (c >= '0' && c <= '9') {
+            if (nn < 6) num[nn++] = (char)c;
+            num[nn] = 0;
+            char s[64]; snprintf(s, sizeof(s), "Link %s_  (Enter to follow)", num);
+            if (npages) { render(&doc, page, s); flush_panel(); }
+            continue;
+        } else if ((c == '\r' || c == '\n') && nn) {
+            int id = atoi(num) - 1; nn = 0; num[0] = 0;
+            if (id >= 0 && id < doc.nl) {
+                resolve(doc.base, doc.lk + doc.loff[id], url, sizeof(url));
+                hpage[nhist - 1] = page;
+                if (nhist < HIST) nhist++; else memmove(hist, hist + 1, sizeof(hist[0]) * (HIST - 1));
+                snprintf(hist[nhist - 1], sizeof(hist[0]), "%s", url);
+                go(url, 0); page = 0; continue;
+            }
+            redraw = 1;
+        } else if (c == 27) {   // arrows: ESC [ A/B/C/D
+            unsigned char s2[2];
+            if (read(STDIN_FILENO, s2, 2) == 2 && s2[0] == '[') { if (s2[1] == 'B' || s2[1] == 'C') newpage++; else if (s2[1] == 'A' || s2[1] == 'D') newpage--; }
+            if (nn) { nn = 0; num[0] = 0; redraw = 1; }
+        } else if (c == ' ' || c == 'n' || c == 'j') newpage++;
+        else if (c == 'b' || c == 'p' || c == 'k') newpage--;
+        else if (c == 'g') { typing = 1; tl = 0; typed[0] = 0; char s[32] = "Go to: _"; if (npages) render(&doc, page, s); else { memset(fb, 0, sizeof(fb)); footer(s, ""); } flush_panel(); continue; }
+        else if (c == 'h' || c == 127 || c == 8) {
+            if (nn) { nn = 0; num[0] = 0; redraw = 1; }
+            else if (nhist > 1) { nhist--; go(hist[nhist - 1], hpage[nhist - 1]); page = npages ? hpage[nhist - 1] : 0; if (page >= npages) page = npages - 1; continue; }
+        }
+        else if (c == 'r') { go(cur, page); if (page >= npages) page = npages ? npages - 1 : 0; continue; }
+        else if (c == 'c') { ctl("\033]pbclear\007"); redraw = 1; }
+        else if (c == 'q') break;
+        if (!npages) continue;
+        if (newpage < 0) newpage = 0;
+        if (newpage >= npages) newpage = npages - 1;
+        if (newpage != page || redraw) {
+            page = newpage;
+            if (++turns % 8 == 0) ctl("\033]pbclear\007");   // every few turns, a clean refresh against ghosting
+            render(&doc, page, NULL);
+            flush_panel();
+        }
+    }
+    ctl("\033]pbgfx=0\007");
+    if (raw) tcsetattr(STDIN_FILENO, TCSANOW, &saved);
+    curl_global_cleanup();
+    return 0;
+}

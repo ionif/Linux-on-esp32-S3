@@ -150,6 +150,12 @@ userspace() {
         -O2 -Wall -Wextra "$repo/paperboard/linux/cpubench.c" -o "$exp/out/programs/cpubench"
     "$base/crosstool-NG/builds/xtensa-esp32s3-linux-uclibcfdpic/bin/xtensa-esp32s3-linux-uclibcfdpic-gcc" \
         -O2 -Wall -Wextra "$repo/paperboard/linux/pooltest.c" -o "$exp/out/programs/pooltest"
+    # browse (paperboard/browser): reader web browser. Buildroot's compiler wrapper (its sysroot has
+    # libcurl + mbedTLS); the Xtensa tools need the ESP32-S3 core config to read its libraries.
+    XTENSA_GNU_CONFIG="$base/xtensa-dynconfig/esp32s3.so" \
+    "$base/build-buildroot-esp32s3_devkit_c1_16m/host/bin/xtensa-esp32s3-linux-uclibcfdpic-gcc" \
+        -Os -Wall -Wextra -Wno-format-truncation "$repo/paperboard/browser/browse.c" \
+        -o "$exp/out/programs/browse" -Wl,-z,stack-size=65536 -lcurl
     # poolstress forks: link the NOMMU fork backend (libfork) like the other forking programs.
     (source "$exp/programs/env.sh" && "$CC" $CFLAGS -O2 -Wall -Wextra "$repo/paperboard/linux/poolstress.c" \
         -o "$exp/out/programs/poolstress" $LDFLAGS $LIBS)
