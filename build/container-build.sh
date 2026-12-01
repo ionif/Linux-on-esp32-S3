@@ -64,23 +64,16 @@ toolchain() {
     make -j"$JOBS"
     ./ct-ng xtensa-esp32s3-linux-uclibcfdpic
     python3 "$repo/build/pin-toolchain.py" .config
-    # PaperS3: no Xtensa hardware loops (`loop`) in user code. mbedTLS's bignum code built with them
-    # never returned on the board (every HTTPS handshake hung); the same code without them works.
-    # CT_TARGET_CFLAGS covers the toolchain's own target libraries (uClibc, libgcc); the specs file
-    # below covers everything compiled later (Buildroot, our programs). Kernel builds (-D__KERNEL__)
-    # keep them, and an explicit -fbranch-count-reg still turns them on (for debugging).
-    if grep -q '^CT_TARGET_CFLAGS=' .config; then
-        sed -i 's/^CT_TARGET_CFLAGS=.*/CT_TARGET_CFLAGS="-fno-branch-count-reg"/' .config
-    else
-        echo 'CT_TARGET_CFLAGS="-fno-branch-count-reg"' >> .config
-    fi
-    grep -qx 'CT_TARGET_CFLAGS="-fno-branch-count-reg"' .config
+    # PaperS3: hardware loops stay on; binutils gets our fix for relaxed long loops in FDPIC code
+    # (experiments/toolchain/fdpic-long-loop: without it a loop body > 256 bytes ran once).
+    sed -i -e 's/^CT_PATCH_ORDER=.*/CT_PATCH_ORDER="bundled,local"/' .config
+    grep -q '^CT_LOCAL_PATCH_DIR=' .config && sed -i "s|^CT_LOCAL_PATCH_DIR=.*|CT_LOCAL_PATCH_DIR=\"$repo/experiments/toolchain/ctng-patches\"|" .config \
+        || echo "CT_LOCAL_PATCH_DIR=\"$repo/experiments/toolchain/ctng-patches\"" >> .config
+    grep -qx 'CT_PATCH_ORDER="bundled,local"' .config
     CT_PREFIX="$PWD/builds" ./ct-ng build
     test -x builds/xtensa-esp32s3-linux-uclibcfdpic/bin/xtensa-esp32s3-linux-uclibcfdpic-gcc
-    tgcc=builds/xtensa-esp32s3-linux-uclibcfdpic/bin/xtensa-esp32s3-linux-uclibcfdpic-gcc
-    specs="$(dirname "$("$tgcc" -print-libgcc-file-name)")/specs"
-    "$tgcc" -dumpspecs | awk '{ print } /^\*cc1_options:$/ { getline; print $0 " %{!D__KERNEL__:%{!fbranch-count-reg:-fno-branch-count-reg}}" }' > "$specs"
-    grep -q 'fbranch-count-reg:-fno-branch-count-reg' "$specs"
+    # The patched gas must be in place: it knows the FDPIC loop rules (LABELDIFF literal).
+    grep -q 'LABELDIFF' .build/src/binutils-*/gas/config/xtensa-relax.c
 }
 
 rootfs_base() {

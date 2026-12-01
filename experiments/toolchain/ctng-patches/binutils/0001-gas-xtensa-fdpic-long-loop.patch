@@ -1,0 +1,295 @@
+--- a/gas/config/xtensa-istack.h	2026-12-01 19:54:47.353319635 +0000
++++ b/gas/config/xtensa-istack.h	2026-12-01 19:56:50.842920928 +0000
+@@ -23,7 +23,8 @@
+ 
+ #include "xtensa-isa.h"
+ 
+-#define MAX_ISTACK 12
++/* 20: the FDPIC loop expansions in xtensa-relax.c take up to 17 entries.  */
++#define MAX_ISTACK 20
+ #define MAX_INSN_ARGS 64
+ 
+ enum itype_enum
+--- a/gas/config/xtensa-relax.h	2026-12-01 19:54:00.717721794 +0000
++++ b/gas/config/xtensa-relax.h	2026-12-01 19:56:50.840403720 +0000
+@@ -101,6 +101,8 @@
+   OP_OPERAND_F32MINUS,		/* 32 - immed.  */
+   OP_OPERAND_LOW16U,		/* Low 16 bits of immed.  */
+   OP_OPERAND_HI16U,		/* High 16 bits of immed.  */
++  OP_OPERAND_LABELDIFF,		/* Literal only: immed - LABEL (a same-section
++				   distance, position independent).  */
+   OP_LITERAL,
+   OP_FREEREG,
+   OP_LABEL
+@@ -171,6 +173,9 @@
+ extern TransitionTable *xg_build_widen_table (transition_cmp_fn);
+ 
+ extern bool xg_has_userdef_op_fn (OpType);
++/* Provided by the assembler: FDPIC output, and the call0 ABI.  */
++extern bool xg_fdpic_p (void);
++extern bool xg_call0_abi_p (void);
+ extern long xg_apply_userdef_op_fn (OpType, long);
+ 
+ enum flix_level
+--- a/gas/config/xtensa-relax.c	2026-12-01 19:54:00.718522002 +0000
++++ b/gas/config/xtensa-relax.c	2026-12-01 19:56:50.841097137 +0000
+@@ -296,8 +296,123 @@
+   {"l32i %at,%as,%imm | %at!=%as ? IsaUseConst16",
+    "const16 %at,HI16U(%imm); const16 %at,LOW16U(%imm); add %at,%at,%as; l32i %at,%at,0"},
+ 
++  /* Widening loops for FDPIC (call0 ABI).  The rules below load the
++     loop end as an absolute address, which nothing relocates in FDPIC
++     code (text is shared or executed in place).  These compute it from
++     LEND, which the short loop sets PC-relatively, plus a same-section
++     distance (a PDIFF32 literal the linker keeps right when relaxing).
++     A second register is borrowed through the stack.  */
++  {"loop %as,%label | %as!=1 | %as!=2 ? IsaUseLoops ? IsaUseL32R ? IsaUseFDPIC ? IsaUseCall0ABI",
++   "loop %as,%LABEL;"
++   "addi        a1, a1, 4294967280;"	/* -16: borrow a2 (call0: below SP is free) */
++   "s32i        a2, a1, 0;"
++   "rsr.lend    %as;"		/* runtime address of LABEL */
++   "wsr.lbeg    %as;"		/* LBEG */
++   "LITERAL     LABELDIFF(%label);"	/* %label - LABEL: no absolute address */
++   "l32r        a2, %LITERAL;"
++   "nop;"
++   "add         %as, %as, a2;"
++   "wsr.lend    %as;"		/* LEND = runtime address of %label */
++   "isync;"
++   "l32i        a2, a1, 0;"
++   "addi        a1, a1, 16;"
++   "rsr.lcount    %as;"		/* LCOUNT */
++   "addi    %as, %as, 1;"
++   "LABEL"},
++  {"loop %as,%label | %as!=1 | %as==2 ? IsaUseLoops ? IsaUseL32R ? IsaUseFDPIC ? IsaUseCall0ABI",
++   "loop %as,%LABEL;"
++   "addi        a1, a1, 4294967280;"	/* -16: borrow a3 (call0: below SP is free) */
++   "s32i        a3, a1, 0;"
++   "rsr.lend    %as;"		/* runtime address of LABEL */
++   "wsr.lbeg    %as;"		/* LBEG */
++   "LITERAL     LABELDIFF(%label);"	/* %label - LABEL: no absolute address */
++   "l32r        a3, %LITERAL;"
++   "nop;"
++   "add         %as, %as, a3;"
++   "wsr.lend    %as;"		/* LEND = runtime address of %label */
++   "isync;"
++   "l32i        a3, a1, 0;"
++   "addi        a1, a1, 16;"
++   "rsr.lcount    %as;"		/* LCOUNT */
++   "addi    %as, %as, 1;"
++   "LABEL"},
++  {"loopgtz %as,%label | %as!=1 | %as!=2 ? IsaUseLoops ? IsaUseL32R ? IsaUseFDPIC ? IsaUseCall0ABI",
++   "beqz    %as,%label;"
++   "bltz    %as,%label;"
++   "loopgtz %as,%LABEL;"
++   "addi        a1, a1, 4294967280;"	/* -16: borrow a2 (call0: below SP is free) */
++   "s32i        a2, a1, 0;"
++   "rsr.lend    %as;"		/* runtime address of LABEL */
++   "wsr.lbeg    %as;"		/* LBEG */
++   "LITERAL     LABELDIFF(%label);"	/* %label - LABEL: no absolute address */
++   "l32r        a2, %LITERAL;"
++   "nop;"
++   "add         %as, %as, a2;"
++   "wsr.lend    %as;"		/* LEND = runtime address of %label */
++   "isync;"
++   "l32i        a2, a1, 0;"
++   "addi        a1, a1, 16;"
++   "rsr.lcount    %as;"		/* LCOUNT */
++   "addi    %as, %as, 1;"
++   "LABEL"},
++  {"loopgtz %as,%label | %as!=1 | %as==2 ? IsaUseLoops ? IsaUseL32R ? IsaUseFDPIC ? IsaUseCall0ABI",
++   "beqz    %as,%label;"
++   "bltz    %as,%label;"
++   "loopgtz %as,%LABEL;"
++   "addi        a1, a1, 4294967280;"	/* -16: borrow a3 (call0: below SP is free) */
++   "s32i        a3, a1, 0;"
++   "rsr.lend    %as;"		/* runtime address of LABEL */
++   "wsr.lbeg    %as;"		/* LBEG */
++   "LITERAL     LABELDIFF(%label);"	/* %label - LABEL: no absolute address */
++   "l32r        a3, %LITERAL;"
++   "nop;"
++   "add         %as, %as, a3;"
++   "wsr.lend    %as;"		/* LEND = runtime address of %label */
++   "isync;"
++   "l32i        a3, a1, 0;"
++   "addi        a1, a1, 16;"
++   "rsr.lcount    %as;"		/* LCOUNT */
++   "addi    %as, %as, 1;"
++   "LABEL"},
++  {"loopnez %as,%label | %as!=1 | %as!=2 ? IsaUseLoops ? IsaUseL32R ? IsaUseFDPIC ? IsaUseCall0ABI",
++   "beqz     %as,%label;"
++   "loopnez %as,%LABEL;"
++   "addi        a1, a1, 4294967280;"	/* -16: borrow a2 (call0: below SP is free) */
++   "s32i        a2, a1, 0;"
++   "rsr.lend    %as;"		/* runtime address of LABEL */
++   "wsr.lbeg    %as;"		/* LBEG */
++   "LITERAL     LABELDIFF(%label);"	/* %label - LABEL: no absolute address */
++   "l32r        a2, %LITERAL;"
++   "nop;"
++   "add         %as, %as, a2;"
++   "wsr.lend    %as;"		/* LEND = runtime address of %label */
++   "isync;"
++   "l32i        a2, a1, 0;"
++   "addi        a1, a1, 16;"
++   "rsr.lcount    %as;"		/* LCOUNT */
++   "addi    %as, %as, 1;"
++   "LABEL"},
++  {"loopnez %as,%label | %as!=1 | %as==2 ? IsaUseLoops ? IsaUseL32R ? IsaUseFDPIC ? IsaUseCall0ABI",
++   "beqz     %as,%label;"
++   "loopnez %as,%LABEL;"
++   "addi        a1, a1, 4294967280;"	/* -16: borrow a3 (call0: below SP is free) */
++   "s32i        a3, a1, 0;"
++   "rsr.lend    %as;"		/* runtime address of LABEL */
++   "wsr.lbeg    %as;"		/* LBEG */
++   "LITERAL     LABELDIFF(%label);"	/* %label - LABEL: no absolute address */
++   "l32r        a3, %LITERAL;"
++   "nop;"
++   "add         %as, %as, a3;"
++   "wsr.lend    %as;"		/* LEND = runtime address of %label */
++   "isync;"
++   "l32i        a3, a1, 0;"
++   "addi        a1, a1, 16;"
++   "rsr.lcount    %as;"		/* LCOUNT */
++   "addi    %as, %as, 1;"
++   "LABEL"},
++
+   /* Widening loops with literals.  */
+-  {"loop %as,%label | %as!=1 ? IsaUseLoops ? IsaUseL32R",
++  {"loop %as,%label | %as!=1 ? IsaUseLoops ? IsaUseL32R ? no-IsaUseFDPIC",
+    "loop %as,%LABEL;"
+    "rsr.lend    %as;"		/* LEND */
+    "wsr.lbeg    %as;"		/* LBEG */
+@@ -309,7 +424,7 @@
+    "rsr.lcount    %as;"		/* LCOUNT */
+    "addi    %as, %as, 1;"
+    "LABEL"},
+-  {"loopgtz %as,%label | %as!=1 ? IsaUseLoops ? IsaUseL32R",
++  {"loopgtz %as,%label | %as!=1 ? IsaUseLoops ? IsaUseL32R ? no-IsaUseFDPIC",
+    "beqz    %as,%label;"
+    "bltz    %as,%label;"
+    "loopgtz %as,%LABEL;"
+@@ -323,7 +438,7 @@
+    "rsr.lcount    %as;"		/* LCOUNT */
+    "addi    %as, %as, 1;"
+    "LABEL"},
+-  {"loopnez %as,%label | %as!=1 ? IsaUseLoops ? IsaUseL32R",
++  {"loopnez %as,%label | %as!=1 ? IsaUseLoops ? IsaUseL32R ? no-IsaUseFDPIC",
+    "beqz     %as,%label;"
+    "loopnez %as,%LABEL;"
+    "rsr.lend    %as;"		/* LEND */
+@@ -338,7 +453,7 @@
+    "LABEL"},
+ 
+   /* Widening loops with const16.  */
+-  {"loop %as,%label | %as!=1 ? IsaUseLoops ? IsaUseConst16",
++  {"loop %as,%label | %as!=1 ? IsaUseLoops ? IsaUseConst16 ? no-IsaUseFDPIC",
+    "loop %as,%LABEL;"
+    "rsr.lend    %as;"		/* LEND */
+    "wsr.lbeg    %as;"		/* LBEG */
+@@ -349,7 +464,7 @@
+    "rsr.lcount    %as;"		/* LCOUNT */
+    "addi    %as, %as, 1;"
+    "LABEL"},
+-  {"loopgtz %as,%label | %as!=1 ? IsaUseLoops ? IsaUseConst16",
++  {"loopgtz %as,%label | %as!=1 ? IsaUseLoops ? IsaUseConst16 ? no-IsaUseFDPIC",
+    "beqz    %as,%label;"
+    "bltz    %as,%label;"
+    "loopgtz %as,%LABEL;"
+@@ -362,7 +477,7 @@
+    "rsr.lcount    %as;"		/* LCOUNT */
+    "addi    %as, %as, 1;"
+    "LABEL"},
+-  {"loopnez %as,%label | %as!=1 ? IsaUseLoops ? IsaUseConst16",
++  {"loopnez %as,%label | %as!=1 ? IsaUseLoops ? IsaUseConst16 ? no-IsaUseFDPIC",
+    "beqz     %as,%label;"
+    "loopnez %as,%LABEL;"
+    "rsr.lend    %as;"		/* LEND */
+@@ -1575,6 +1690,10 @@
+ 		 && produce_flix == FLIX_ALL);
+ 	  else if (!strcmp (option_name, "Booleans"))
+ 	    option_available = (XCHAL_HAVE_BOOLEANS == 1);
++	  else if (!strcmp (option_name, "FDPIC"))
++	    option_available = xg_fdpic_p ();
++	  else if (!strcmp (option_name, "Call0ABI"))
++	    option_available = xg_call0_abi_p ();
+ 	  else
+ 	    as_warn (_("invalid configuration option '%s' in transition rule '%s'"),
+ 		     req_or_option->option_name, from_string);
+@@ -1849,6 +1968,8 @@
+ 		typ = OP_OPERAND_LOW16U;
+ 	      else if (strcmp (fn_name, "HI16U") == 0)
+ 		typ = OP_OPERAND_HI16U;
++	      else if (strcmp (fn_name, "LABELDIFF") == 0)
++		typ = OP_OPERAND_LABELDIFF;
+ 	      else
+ 		as_fatal (_("unknown user-defined function %s"), fn_name);
+ 
+--- a/gas/config/tc-xtensa.c	2026-12-01 19:54:00.719233460 +0000
++++ b/gas/config/tc-xtensa.c	2026-12-01 19:56:50.843285303 +0000
+@@ -651,6 +651,10 @@
+ static bool opt_linkrelax = true;
+ static bool xtensa_fdpic = DEFAULT_FDPIC;
+ 
++/* For the relaxation tables (xtensa-relax.c).  */
++bool xg_fdpic_p (void) { return xtensa_fdpic; }
++bool xg_call0_abi_p (void) { return xtensa_abi_choice () == XTHAL_ABI_CALL0; }
++
+ /* When workaround_short_loops is TRUE, all loops with early exits must
+    have at least 3 instructions.  workaround_all_short_loops is a modifier
+    to the workaround_short_loop flag.  In addition to the
+@@ -3659,6 +3663,16 @@
+ 		return false;
+ 	      copy_expr (&targ->tok[op_num], &insn->tok[op_data]);
+ 	      break;
++	    case OP_OPERAND_LABELDIFF:
++	      /* operand - LABEL: the generated label is substituted when
++		 the expansion is placed (convert_frag_immed).  */
++	      gas_assert (op_data < insn->ntok);
++	      if (insn->tok[op_data].X_op != O_symbol)
++		return false;
++	      copy_expr (&targ->tok[op_num], &insn->tok[op_data]);
++	      targ->tok[op_num].X_op = O_subtract;
++	      targ->tok[op_num].X_op_symbol = get_special_label_symbol ();
++	      break;
+ 	    case OP_LITERAL:
+ 	    case OP_CONSTANT:
+ 	    case OP_LABEL:
+@@ -4829,7 +4843,10 @@
+    relaxed, there are 24 bytes between the loop instruction itself and
+    the first instruction in the loop.  */
+ 
+-#define RELAXED_LOOP_INSN_BYTES 24
++/* Bytes from the end of the LOOP instruction to the loop body in a
++   relaxed loop: 8 instructions, or 13 for the FDPIC expansion
++   (xtensa-relax.c).  */
++#define RELAXED_LOOP_INSN_BYTES (xtensa_fdpic && xg_call0_abi_p () ? 39 : 24)
+ 
+ static addressT
+ next_frag_pre_opcode_bytes (const fragS *fragp)
+@@ -7115,6 +7132,13 @@
+ 	{
+ 	case ITYPE_LITERAL:
+ 	  gas_assert (lit_sym == NULL);
++	  if (insn->tok[0].X_op == O_subtract
++	      && insn->tok[0].X_op_symbol == get_special_label_symbol ())
++	    {
++	      /* LABELDIFF literals are only placed by convert_frag_immed.  */
++	      as_bad (_("cannot expand this instruction here"));
++	      return true;
++	    }
+ 	  lit_sym = xg_assemble_literal (insn);
+ 	  break;
+ 	case ITYPE_LABEL:
+@@ -10948,6 +10972,13 @@
+ 	      gas_assert (lit_frag != NULL);
+ 	      gas_assert (lit_sym != NULL);
+ 	      gas_assert (tinsn->ntok == 1);
++	      /* A LABELDIFF literal refers to the generated label.  */
++	      if (tinsn->tok[0].X_op == O_subtract
++		  && tinsn->tok[0].X_op_symbol == get_special_label_symbol ())
++		{
++		  gas_assert (gen_label != NULL);
++		  tinsn->tok[0].X_op_symbol = gen_label;
++		}
+ 	      /* Add a fixup.  */
+ 	      target_seg = S_GET_SEGMENT (lit_sym);
+ 	      gas_assert (target_seg);
