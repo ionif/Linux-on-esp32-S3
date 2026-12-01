@@ -437,7 +437,7 @@ index 0000000..1dd3f92
 +
 +#endif
 diff --git a/esp_hosted_ng/esp/esp_driver/network_adapter/main/linux_ipc.c b/esp_hosted_ng/esp/esp_driver/network_adapter/main/linux_ipc.c
-index 13b2ba7..7a6bca0 100644
+index 13b2ba7..545a20e 100644
 --- a/esp_hosted_ng/esp/esp_driver/network_adapter/main/linux_ipc.c
 +++ b/esp_hosted_ng/esp/esp_driver/network_adapter/main/linux_ipc.c
 @@ -163,7 +163,12 @@ static void esp_shmem_tx_task(void *p)
@@ -454,6 +454,22 @@ index 13b2ba7..7a6bca0 100644
  	}
  }
  
+@@ -177,8 +182,14 @@ static void esp_shmem_rx_task(void *p)
+ 
+ static void esp_shmem_isr(void *p)
+ {
++	BaseType_t woken = pdFALSE;
++
+ 	esp_shmem_write_irq(ESP_SHMEM_IRQ_FROM_HOST_REG, 0);
+-	xSemaphoreGiveFromISR(hw_queue_rx_semaphore, NULL);
++	/* PaperS3: wake the rx task now, not at the next 10 ms tick (it was ~5 ms late on average
++	 * for every packet Linux sends to core 0). */
++	xSemaphoreGiveFromISR(hw_queue_rx_semaphore, &woken);
++	if (woken)
++		portYIELD_FROM_ISR();
+ }
+ 
+ esp_err_t esp_ipc_register_rx(uint32_t addr, void *p,
 diff --git a/esp_hosted_ng/esp/esp_driver/network_adapter/main/linux_ll_esp32s3.c b/esp_hosted_ng/esp/esp_driver/network_adapter/main/linux_ll_esp32s3.c
 index e19c62a..09905e8 100644
 --- a/esp_hosted_ng/esp/esp_driver/network_adapter/main/linux_ll_esp32s3.c
