@@ -943,44 +943,65 @@ static bool e_start(char* msg,size_t n,bool clean) {
 }
 
 #if CONFIG_HEAP_TASK_TRACKING
-// Diagnostic: core 0's internal heap low point and who held memory then. A high-priority watcher
-// samples free internal memory every tick; at each new low it records every task's internal heap
-// use (names copied at once - a task may be gone later). pbmem prints the record.
-#define HT_MAX 24
-static struct { char name[16]; uint32_t bytes, blocks; } ht_rec[HT_MAX];
-static int ht_n;
-static size_t ht_low=SIZE_MAX;
+// Diagnostic: core 0's internal heap low point and what was allocated then. Per-task totals came
+// back as one unnamed entry (Wi-Fi allocates outside task context), so this records the sizes of
+// all internal blocks at the low point, grouped by size, and the same at the first sample after
+// boot settles (30 s) as a baseline. A high-priority watcher samples every tick. pbmem prints both.
+#define HB_MAX 256
+#define HG_MAX 10
+typedef struct { uint32_t size, count; } hgrp_t;
+static hgrp_t hg_low[HG_MAX], hg_base[HG_MAX];
+static int hg_low_n, hg_base_n;
+static unsigned hb_low_blocks, hb_base_blocks;
+static size_t ht_low=SIZE_MAX, ht_base;
 static int64_t ht_at;
+static heap_task_block_t hb_blocks[HB_MAX];
+static unsigned heap_groups(hgrp_t* g,int* gn) {   // snapshot internal blocks, group by size (top HG_MAX)
+    static heap_task_totals_t totals[24];
+    size_t n=0;
+    heap_task_info_params_t p={0};
+    p.caps[0]=MALLOC_CAP_INTERNAL;p.mask[0]=MALLOC_CAP_INTERNAL;
+    p.totals=totals;p.num_totals=&n;p.max_totals=24;
+    p.blocks=hb_blocks;p.max_blocks=HB_MAX;
+    size_t nb=heap_caps_get_per_task_info(&p);
+    if(nb>HB_MAX)nb=HB_MAX;
+    static hgrp_t all[HB_MAX];
+    int m=0;
+    for(size_t i=0;i<nb;++i) {
+        uint32_t sz=hb_blocks[i].size;int j=0;
+        while(j<m && all[j].size!=sz)++j;
+        if(j==m){all[m].size=sz;all[m].count=0;++m;}
+        ++all[j].count;
+    }
+    for(int a=0;a<m;++a)for(int b=a+1;b<m;++b)
+        if(all[b].size*all[b].count>all[a].size*all[a].count){hgrp_t t=all[a];all[a]=all[b];all[b]=t;}
+    *gn=m<HG_MAX?m:HG_MAX;
+    memcpy(g,all,sizeof(hgrp_t)*(size_t)*gn);
+    return (unsigned)nb;
+}
 static void heap_watch_task(void* arg) {
     (void)arg;
-    static heap_task_totals_t totals[HT_MAX];
+    bool based=false;
     for(;;) {
         vTaskDelay(1);
         size_t f=heap_caps_get_free_size(MALLOC_CAP_INTERNAL);
+        if(!based && esp_timer_get_time()>30000000){based=true;ht_base=f;hb_base_blocks=heap_groups(hg_base,&hg_base_n);}
         if(f>=ht_low)continue;
         ht_low=f;ht_at=esp_timer_get_time();
-        size_t n=0;
-        heap_task_info_params_t p={0};
-        p.caps[0]=MALLOC_CAP_INTERNAL;p.mask[0]=MALLOC_CAP_INTERNAL;
-        p.totals=totals;p.num_totals=&n;p.max_totals=HT_MAX;
-        heap_caps_get_per_task_info(&p);
-        int m=0;
-        for(size_t i=0;i<n && m<HT_MAX;++i) {
-            if(!totals[i].size[0])continue;
-            const char* nm=totals[i].task?pcTaskGetName(totals[i].task):"(no task)";
-            snprintf(ht_rec[m].name,sizeof(ht_rec[m].name),"%s",nm?nm:"?");
-            ht_rec[m].bytes=totals[i].size[0];ht_rec[m].blocks=totals[i].count[0];++m;
-        }
-        for(int a=0;a<m;++a)for(int b=a+1;b<m;++b)if(ht_rec[b].bytes>ht_rec[a].bytes){
-            __typeof__(ht_rec[0]) t=ht_rec[a];ht_rec[a]=ht_rec[b];ht_rec[b]=t;}
-        ht_n=m;
+        hb_low_blocks=heap_groups(hg_low,&hg_low_n);
     }
 }
+static int heap_fmt(char* out,size_t n,const char* what,size_t free_b,unsigned blocks,const hgrp_t* g,int gn) {
+    int len=snprintf(out,n,"%s free %u, %u blocks, size x count:",what,(unsigned)free_b,blocks);
+    for(int i=0;i<gn && len>0 && (size_t)len<n;++i)len+=snprintf(out+len,n-len," %ux%u",(unsigned)g[i].size,(unsigned)g[i].count);
+    if(len>0 && (size_t)len<n)len+=snprintf(out+len,n-len,"\r\n");
+    return len;
+}
 static void pb_heap_line(char* out,size_t n) {
-    int len=snprintf(out,n,"[heap] low %u B at %u s:",(unsigned)ht_low,(unsigned)(ht_at/1000000));
-    for(int i=0;i<ht_n && i<10 && len>0 && (size_t)len<n;++i)
-        len+=snprintf(out+len,n-len," %s %u/%u",ht_rec[i].name,(unsigned)ht_rec[i].bytes,(unsigned)ht_rec[i].blocks);
-    if(len>0 && (size_t)len<n-2)snprintf(out+len,n-len,"\r\n");
+    char what[40];
+    snprintf(what,sizeof(what),"[heap] low at %us:",(unsigned)(ht_at/1000000));
+    int len=heap_fmt(out,n,what,ht_low,hb_low_blocks,hg_low,hg_low_n);
+    if(len>0 && (size_t)len<n)heap_fmt(out+len,n-len,"[heap] at 30s:",ht_base,hb_base_blocks,hg_base,hg_base_n);
 }
 #else
 static void pb_heap_line(char* out,size_t n){if(n)out[0]=0;}
