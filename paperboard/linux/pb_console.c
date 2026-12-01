@@ -58,6 +58,10 @@ void pb_console_write(const uint8_t* data,size_t len);
 //   ESC ] pbpad=N BEL   engine, pixel mode: 1 = game-pad buttons in the keyboard area (see pad_names)
 //   ESC ] pbkeepon=N BEL  engine: 1 = keep the panel powered while idle (test: does a static image
 //                         fade because of power-down?); 0 = power down after 1 s idle (default)
+//   ESC ] pbsettle=N BEL  engine: after drawing, scan N neutral frames before the panel may power
+//                         down (PaperBoy keeps scanning neutral frames while idle); default 0
+//   ESC ] pbscan=N BEL    engine: 1 = scan neutral frames all the time while idle (PaperBoy; costs power)
+//   ESC ] pbtidyframes=N BEL  engine: length of the tidy pass, 1..30 frames (default 3)
 static volatile int req_clk, req_clk_msg, req_rot=-1, req_win=-1, req_swap=-1, req_cols=-1;
 static volatile bool req_mem, req_clear, eng_wanted=true, req_poweroff, req_download;
 static volatile int64_t req_poweroff_at;
@@ -143,6 +147,10 @@ static uint32_t* eP;                   // pixel mode: staging plane (row mode) o
 // pixel toward its current color for e_tidy_frames frames (ESC]pbtidy=MS, 0 disables).
 static int e_tidy_ms=1500, e_tidy_frames=3;
 static volatile bool e_keep_on;       // ESC]pbkeepon=1: never power down while idle
+static volatile int e_settle_frames;  // ESC]pbsettle=N: neutral frames after drawing, before power-down
+static int e_settle_left;
+static volatile bool e_scan_idle;     // ESC]pbscan=1: neutral frames all the time while idle
+static unsigned e_neutral_frames;
 static uint8_t e_tidycnt[480];
 static bool e_untidy;
 static int64_t e_last_change;
@@ -296,6 +304,14 @@ static void e_frame_start(void) {
 static void e_frame_end(void) {
     for(int i=0;i<33;++i)e_send(e_zero);
     while(!e_dma_done){}
+}
+// A frame where every pixel gets "no change": each row's storage capacitors are refreshed at zero drive
+// (PaperBoy scans these whenever it has nothing to draw, so pixels are held instead of drifting).
+static void e_neutral_frame(void) {
+    e_frame_start();
+    for(int r=0;r<E_WROWS;++r)e_send(e_zero);
+    e_frame_end();
+    ++e_neutral_frames;
 }
 // ---- On-screen keyboard ------------------------------------------------------------------------
 // Below the terminal: portrait x 30..509 (the window's rows), y 432..959 (panel columns 432..959).
@@ -619,6 +635,13 @@ static void e_task_fn(void* arg) {
                 e_untidy=false;++e_tidies;memset(e_tidycnt,e_tidy_frames,sizeof(e_tidycnt));
                 continue;
             }
+            if(e_powered && (e_settle_left>0 || e_scan_idle)) {   // settle / hold with neutral frames
+                e_neutral_frame();
+                if(e_settle_left>0)--e_settle_left;
+                idle_since=esp_timer_get_time();
+                if(++burst%8==0)vTaskDelay(1);
+                continue;
+            }
             if(e_powered && !e_keep_on && !(e_untidy && e_tidy_ms>0) && now-idle_since>1000000)e_power(false);
             burst=0;
             ulTaskNotifyTake(pdTRUE,pdMS_TO_TICKS(50));
@@ -627,6 +650,7 @@ static void e_task_fn(void* arg) {
         if(e_crumb_magic==E_CRUMB_MAGIC && e_crumb_step<7)e_crumb(7);
         e_power(true);
         if(e_frame()){e_untidy=true;e_last_change=esp_timer_get_time();}
+        e_settle_left=e_settle_frames;   // drawing (or tidy) happened: settle again afterwards
         if(e_crumb_magic==E_CRUMB_MAGIC && esp_timer_get_time()-e_started_us>5000000)e_crumb_magic=0;
         idle_since=esp_timer_get_time();
         if(++burst%8==0)vTaskDelay(1);   // let lower-priority core-0 tasks and IDLE run
@@ -1066,6 +1090,9 @@ static bool pb_control(const uint8_t* d,size_t n) {
     else if(m>7 && !memcmp(p,"frames=",7)){int v=pb_num(d,11,n-1);if(v>=1&&v<=15)e_push_frames=v;}
     else if(m>10 && !memcmp(p,"gfxframes=",10)){int v=pb_num(d,14,n-1);if(v>=1&&v<=15)e_gfx_push_frames=v;}
     else if(m>5 && !memcmp(p,"tidy=",5)){int v=pb_num(d,9,n-1);e_tidy_ms=v>60000?60000:v;}
+    else if(m>7 && !memcmp(p,"settle=",7)){int v=pb_num(d,11,n-1);e_settle_frames=v<0?0:v>1000?1000:v;}
+    else if(m>5 && !memcmp(p,"scan=",5)){e_scan_idle=pb_num(d,9,n-1)!=0;if(e_task)xTaskNotifyGive(e_task);}
+    else if(m>11 && !memcmp(p,"tidyframes=",11)){int v=pb_num(d,15,n-1);if(v>=1&&v<=30)e_tidy_frames=v;}
     else if(m>7 && !memcmp(p,"keepon=",7)){e_keep_on=pb_num(d,11,n-1)!=0;if(!e_keep_on && e_task)xTaskNotifyGive(e_task);}
     else if(m>4 && !memcmp(p,"gfx=",4))pb_gfx(pb_num(d,8,n-1)!=0);
     else if(m==4 && !memcmp(p,"sync",4))pb_gfx_sync();
