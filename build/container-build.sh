@@ -72,8 +72,12 @@ toolchain() {
     grep -qx 'CT_PATCH_ORDER="bundled,local"' .config
     CT_PREFIX="$PWD/builds" ./ct-ng build
     test -x builds/xtensa-esp32s3-linux-uclibcfdpic/bin/xtensa-esp32s3-linux-uclibcfdpic-gcc
-    # The patched gas must be in place: it knows the FDPIC loop rules (LABELDIFF literal).
-    grep -q 'LABELDIFF' .build/src/binutils-*/gas/config/xtensa-relax.c
+    # The patched gas must be in place: a too-long loop must get the FDPIC expansion (an `add` of the
+    # distance literal before `wsr.lend`). crosstool-NG deletes its extracted sources, so test it.
+    printf '\t.text\n\tloop a2, 1f\n\t.rept 150\n\t_addi a4, a4, 0\n\t.endr\n1:\tret\n' > /tmp/longloop-check.S
+    XTENSA_GNU_CONFIG="$base/xtensa-dynconfig/esp32s3.so" builds/xtensa-esp32s3-linux-uclibcfdpic/bin/xtensa-esp32s3-linux-uclibcfdpic-as /tmp/longloop-check.S -o /tmp/longloop-check.o
+    XTENSA_GNU_CONFIG="$base/xtensa-dynconfig/esp32s3.so" builds/xtensa-esp32s3-linux-uclibcfdpic/bin/xtensa-esp32s3-linux-uclibcfdpic-objdump -d /tmp/longloop-check.o \
+        | grep -B3 'wsr.lend' | grep -qE '\sadd\s'
 }
 
 rootfs_base() {
