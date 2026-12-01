@@ -3,7 +3,8 @@
 // 1. patterns: map 1..N pages, fill every word with an address-derived pattern, verify, unmap.
 // 2. churn: random map/unmap with several live blocks; after every operation all live blocks are
 //    verified in full (catches stale cache lines, wrong slots, pages handed out twice).
-// 3. fill: map single pages until the pool is exhausted (expect ENOMEM), then free them all.
+// 3. fill: map MAXPAGES single pages (the pool's blocks come out of Linux's own memory, so the tests
+//    never hold more than MAXPAGES x 64 KB), check them all, free them.
 // Each mapping uses its own file-offset range (NOMMU merges overlapping shared mappings of one file).
 #define _GNU_SOURCE
 #include <errno.h>
@@ -18,6 +19,7 @@
 
 #define PAGE 0x10000u
 #define MAXLIVE 64
+#define MAXPAGES 8            // never hold more than this many 64 KB blocks (512 KB) at once
 #define OFFSLOTS 400
 #define OFFSTRIDE (4u << 20)   // > largest mapping, so offset ranges never overlap
 
@@ -90,34 +92,36 @@ int main(int argc, char** argv) {
     }
 
     printf("2. churn, %d operations\n", churn_ops);
-    struct blk live[MAXLIVE]; int nlive = 0;
+    struct blk live[MAXLIVE]; int nlive = 0, live_pages = 0;
     unsigned seed = 1000, fails = 0;
     srand(12345);
     for (int op = 0; op < churn_ops && !bad; ++op) {
-        if (nlive && (rand() % 2 || nlive == MAXLIVE)) {
+        unsigned want = 1 + rand() % 3;
+        if (nlive && (rand() % 2 || nlive == MAXLIVE || live_pages + want > MAXPAGES)) {
             int k = rand() % nlive;
+            live_pages -= live[k].pages;
             blk_unmap(&live[k]);
             live[k] = live[--nlive];
         } else {
             struct blk b;
-            if (blk_map(&b, 1 + rand() % 3, ++seed) == 0) {
+            if (blk_map(&b, want, ++seed) == 0) {
                 bad |= check(&b, 1);
                 fill(&b);
                 live[nlive++] = b;
-            } else ++fails;   // pool full: expected sometimes
+                live_pages += want;
+            } else ++fails;   // no free 64 KB block or slot: possible, counted
         }
         for (int k = 0; k < nlive && !bad; ++k) bad |= check(&live[k], 0);
     }
-    printf("  %s; %u maps refused (pool full)\n", bad ? "FAIL" : "ok", fails);
+    printf("  %s; %u maps refused (no 64 KB block)\n", bad ? "FAIL" : "ok", fails);
     while (nlive) blk_unmap(&live[--nlive]);
     status("after churn");
 
     printf("3. fill\n");
     struct blk all[64]; int n = 0;
-    while (n < 64 && blk_map(&all[n], 1, 5000 + n) == 0) { fill(&all[n]); ++n; }
-    int e = errno;
+    while (n < MAXPAGES && blk_map(&all[n], 1, 5000 + n) == 0) { fill(&all[n]); ++n; }
     for (int k = 0; k < n && !bad; ++k) bad |= check(&all[k], 0);
-    printf("  %d single pages mapped, then: %s; contents %s\n", n, strerror(e), bad ? "FAIL" : "ok");
+    printf("  %d of %d single pages mapped; contents %s\n", n, MAXPAGES, bad ? "FAIL" : "ok");
     status("full");
     while (n) blk_unmap(&all[--n]);
     status("end");

@@ -10,7 +10,11 @@
 //     0x140-0x17f (4 MB at 0x3d400000; data bus), clear of mmu-run's 0x100-0x10b, and refuses to
 //     map over an entry that isn't invalid;
 //   - on request it maps PSRAM pages (given by their Linux address) at chosen 64 KB slots of the
-//     window, or unmaps slots.
+//     window, or unmaps slots. The pages come from Linux's own allocator (64 KB blocks taken on
+//     demand), so each also has its normal address in Linux's PSRAM view: before a map that range is
+//     written back + invalidated (nothing dirty there can later overwrite data written through the
+//     window), and after an unmap it is invalidated again (no line prefetched meanwhile survives into
+//     Linux's reuse of the page). Linux doesn't touch a page while the pool owns it.
 // The same sequence as esp_mm's own mapping: MMU table edits happen with caches disabled and the
 // other CPU parked (Linux spins in IRAM with IRQs off during the request, like the flash service:
 // g_spi_flash_skip_ipc), and the window range is written back + invalidated before an unmap (no
@@ -54,7 +58,7 @@ struct esp32_ipc_mmu_cmd {
     uint32_t result;        // 0 = OK
     uint32_t window;        // INFO: window virtual base
     uint32_t window_size;   // INFO: window size in bytes
-    uint32_t pages[16];     // MAP: Linux address of each PSRAM page (64 KB aligned)
+    uint32_t pages[16];     // MAP/UNMAP: Linux address of each PSRAM page (64 KB aligned)
 };
 
 static uint32_t s_window, s_window_size;
@@ -105,6 +109,10 @@ static uint32_t mmu_do(volatile struct esp32_ipc_mmu_cmd* cmd)
                 return 3;
             paddr[i] = p;
         }
+        for (uint32_t i = 0; i < n; ++i) {   // Linux's own view of the page: flush it to PSRAM
+            Cache_WriteBack_Addr(cmd->pages[i], MMU_POOL_PAGE);
+            Cache_Invalidate_Addr(cmd->pages[i], MMU_POOL_PAGE);
+        }
         mmu_map_pages(vaddr, paddr, n);
         cache_hal_invalidate_addr(vaddr, n * MMU_POOL_PAGE);
         return 0;
@@ -113,6 +121,9 @@ static uint32_t mmu_do(volatile struct esp32_ipc_mmu_cmd* cmd)
         Cache_WriteBack_Addr(vaddr, n * MMU_POOL_PAGE);   // ROM; cache_hal's writeback is compiled out here
         Cache_Invalidate_Addr(vaddr, n * MMU_POOL_PAGE);
         mmu_unmap_pages(vaddr, n);
+        for (uint32_t i = 0; i < n; ++i)    // drop anything prefetched into Linux's view meanwhile
+            if (!(cmd->pages[i] & (MMU_POOL_PAGE - 1)))
+                Cache_Invalidate_Addr(cmd->pages[i], MMU_POOL_PAGE);
         return 0;
     }
     return 4;
