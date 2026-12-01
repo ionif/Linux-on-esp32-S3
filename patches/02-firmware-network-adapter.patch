@@ -461,3 +461,20 @@ new file mode 100644
 +void ble_prov_from_linux(const uint8_t *payload, uint16_t len);
 +
 +#endif
+diff --git a/esp_hosted_ng/esp/esp_driver/network_adapter/main/linux_ipc.c b/esp_hosted_ng/esp/esp_driver/network_adapter/main/linux_ipc.c
+--- a/esp_hosted_ng/esp/esp_driver/network_adapter/main/linux_ipc.c
++++ b/esp_hosted_ng/esp/esp_driver/network_adapter/main/linux_ipc.c
+@@ -163,7 +163,12 @@
+ {
+ 	for (;;) {
+ 		esp_shmem_hw_queue_write();
+-		xSemaphoreTake(hw_queue_tx_semaphore, portMAX_DELAY);
++		/* PaperS3: packets sent to Linux are freed (tx_done) only in
++		 * esp_shmem_hw_queue_write(), and Linux reading them wakes nobody,
++		 * so up to a ring's worth of full-size copies stayed allocated until
++		 * the next send (core 0's heap fell to ~1 KB during fast downloads).
++		 * Also wake every 10 ms to reclaim what Linux has read. */
++		xSemaphoreTake(hw_queue_tx_semaphore, pdMS_TO_TICKS(10));
+ 	}
+ }
+ 
