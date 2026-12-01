@@ -62,6 +62,9 @@ void pb_console_write(const uint8_t* data,size_t len);
 //                         down (PaperBoy keeps scanning neutral frames while idle); default 0
 //   ESC ] pbscan=N BEL    engine: 1 = scan neutral frames all the time while idle (PaperBoy; costs power)
 //   ESC ] pbtidyframes=N BEL  engine: length of the tidy pass, 1..30 frames (default 3)
+//   ESC ] pbbalance=N BEL  engine, per-pixel drive: a pixel starting a change is first pushed the
+//                         opposite way for N frames (0..2), then toward its target (M5GFX does this:
+//                         one-way drive leaves charge that drifts the image grey within minutes)
 static volatile int req_clk, req_clk_msg, req_rot=-1, req_win=-1, req_swap=-1, req_cols=-1;
 static volatile bool req_mem, req_clear, eng_wanted=true, req_poweroff, req_download;
 static volatile int64_t req_poweroff_at;
@@ -151,6 +154,7 @@ static volatile int e_settle_frames;  // ESC]pbsettle=N: neutral frames after dr
 static int e_settle_left;
 static volatile bool e_scan_idle;     // ESC]pbscan=1: neutral frames all the time while idle
 static unsigned e_neutral_frames;
+static volatile int e_balance;        // ESC]pbbalance=N: opposite frames at the start of a change
 static uint8_t e_tidycnt[480];
 static bool e_untidy;
 static int64_t e_last_change;
@@ -282,7 +286,13 @@ static bool e_row_pix(int r,uint8_t* out,bool even) {
             if(k&1)a0|=st;
             if(k&2)a1|=st;
         }
+        // Balance (pbbalance): just-started pixels are kicked the opposite way first - on the start
+        // (even) frame, and with 2 also on the odd frame after it, where the counter still holds k.
+        uint32_t kick=0;
+        if(e_balance>=1 && even)kick=st;
+        else if(e_balance>=2 && !even && k>=2)kick=act&((k&1)?a0:~a0)&((k&2)?a1:~a1);
         uint32_t drv=act|st, blk=drv&c[w], wht=drv&~c[w];
+        if(kick){blk=(blk&~kick)|(kick&~c[w]);wht=(wht&~kick)|(kick&c[w]);}
         if(!even){uint32_t b1=act&~a0;a0^=act;a1^=b1;}   // after an odd push: count - 1
         q0[w]=a0;q1[w]=a1;
         left|=a0|a1|(t[w]^c[w]);
@@ -1090,6 +1100,7 @@ static bool pb_control(const uint8_t* d,size_t n) {
     else if(m>7 && !memcmp(p,"frames=",7)){int v=pb_num(d,11,n-1);if(v>=1&&v<=15)e_push_frames=v;}
     else if(m>10 && !memcmp(p,"gfxframes=",10)){int v=pb_num(d,14,n-1);if(v>=1&&v<=15)e_gfx_push_frames=v;}
     else if(m>5 && !memcmp(p,"tidy=",5)){int v=pb_num(d,9,n-1);e_tidy_ms=v>60000?60000:v;}
+    else if(m>8 && !memcmp(p,"balance=",8)){int v=pb_num(d,12,n-1);e_balance=v<0?0:v>2?2:v;}
     else if(m>7 && !memcmp(p,"settle=",7)){int v=pb_num(d,11,n-1);e_settle_frames=v<0?0:v>1000?1000:v;}
     else if(m>5 && !memcmp(p,"scan=",5)){e_scan_idle=pb_num(d,9,n-1)!=0;if(e_task)xTaskNotifyGive(e_task);}
     else if(m>11 && !memcmp(p,"tidyframes=",11)){int v=pb_num(d,15,n-1);if(v>=1&&v<=30)e_tidy_frames=v;}
