@@ -89,7 +89,7 @@ static const char *const t_names[T_N] = { "alloc", "map ipc", "zero", "unmap ipc
 struct pp_alloc {
 	struct list_head node;
 	unsigned long start, end;
-	unsigned long live_start, live_end;	/* not yet freed (kernel allocations; NOMMU may trim) */
+	unsigned long *freed;			/* kernel allocations: PAGE_SIZE pages already freed */
 	unsigned int slot, n;
 	bool kernel;				/* program memory via esp32_pagepool_alloc() */
 	struct page *page[];
@@ -203,6 +203,7 @@ static void pp_release(struct pagepool *pp, struct pp_alloc *a)
 		pp->unmaps++;
 	}
 	list_del(&a->node);
+	bitmap_free(a->freed);
 	kfree(a);
 }
 
@@ -220,10 +221,18 @@ static struct pp_alloc *pp_alloc_map(struct pagepool *pp, unsigned long len, boo
 	a = kzalloc(struct_size(a, page, n), GFP_KERNEL);
 	if (!a)
 		return ERR_PTR(-ENOMEM);
+	if (kernel) {	/* NOMMU frees head, tail or middle pieces in any order */
+		a->freed = bitmap_zalloc(n * (PP_PAGE >> PAGE_SHIFT), GFP_KERNEL);
+		if (!a->freed) {
+			kfree(a);
+			return ERR_PTR(-ENOMEM);
+		}
+	}
 	for (i = 0; i < n; ++i) {	/* 64 KB blocks wherever they are: they need not be adjacent */
 		a->page[i] = alloc_pages(GFP_KERNEL | __GFP_NOWARN | __GFP_NORETRY, PP_ORDER);
 		if (!a->page[i]) {
 			pp_free_blocks(a, i);
+			bitmap_free(a->freed);
 			kfree(a);
 			return ERR_PTR(-ENOMEM);
 		}
@@ -234,6 +243,7 @@ static struct pp_alloc *pp_alloc_map(struct pagepool *pp, unsigned long len, boo
 	if (slot >= pp->slots) {
 		mutex_unlock(&pp->lock);
 		pp_free_blocks(a, n);
+		bitmap_free(a->freed);
 		kfree(a);
 		return ERR_PTR(-ENOMEM);
 	}
@@ -249,6 +259,7 @@ static struct pp_alloc *pp_alloc_map(struct pagepool *pp, unsigned long len, boo
 		}
 		pp->failures++;
 		mutex_unlock(&pp->lock);
+		bitmap_free(a->freed);
 		kfree(a);
 		return ERR_PTR(-EIO);
 	}
@@ -256,8 +267,8 @@ static struct pp_alloc *pp_alloc_map(struct pagepool *pp, unsigned long len, boo
 	a->slot = slot;
 	a->n = n;
 	a->kernel = kernel;
-	a->start = a->live_start = pp->window + slot * PP_PAGE;
-	a->end = a->live_end = a->start + n * PP_PAGE;
+	a->start = pp->window + slot * PP_PAGE;
+	a->end = a->start + n * PP_PAGE;
 	list_add(&a->node, &pp->allocs);
 	pp->maps++;
 	if (kernel) {
@@ -328,9 +339,10 @@ void *esp32_pagepool_alloc(unsigned long len, unsigned long *top)
 }
 
 /*
- * Free [from, to) of a kernel allocation. NOMMU may trim a region's head or tail first; the
- * allocation is released (unmapped, blocks freed) once nothing of it is live. Returns the number
- * of PAGE_SIZE pages released (for mmap_pages_allocated), 0 while some of it is still live.
+ * Free [from, to) of a kernel allocation. NOMMU may free a region's head, tail or a middle piece
+ * first (munmap of part of a mapping); a bitmap records the freed PAGE_SIZE pages and the
+ * allocation is released (unmapped, blocks freed) once every page is. Returns the number of
+ * PAGE_SIZE pages released (for mmap_pages_allocated), 0 while some of it is still live.
  */
 long esp32_pagepool_free(unsigned long from, unsigned long to)
 {
@@ -342,14 +354,14 @@ long esp32_pagepool_free(unsigned long from, unsigned long to)
 		return 0;
 	mutex_lock(&pp->lock);
 	list_for_each_entry(a, &pp->allocs, node) {
+		unsigned int pages = a->n * (PP_PAGE >> PAGE_SHIFT);
+
 		if (!a->kernel || from < a->start || from >= a->end)
 			continue;
-		if (from <= a->live_start)
-			a->live_start = max(a->live_start, to);
-		else if (to >= a->live_end)
-			a->live_end = min(a->live_end, from);
-		/* a hole in the middle stays mapped until the rest goes */
-		if (a->live_start >= a->live_end) {
+		to = min(to, a->end);
+		bitmap_set(a->freed, (from - a->start) >> PAGE_SHIFT,
+			   (PAGE_ALIGN(to) - from) >> PAGE_SHIFT);
+		if (bitmap_full(a->freed, pages)) {
 			released = (long)a->n * (PP_PAGE >> PAGE_SHIFT);
 			pp->k_allocs--;
 			pp->k_pages -= a->n;
