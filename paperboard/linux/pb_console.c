@@ -18,6 +18,9 @@
 #include "esp_lcd_panel_io.h"
 #include "soc/soc.h"
 #include "soc/rtc_cntl_reg.h"
+#if CONFIG_HEAP_TASK_TRACKING
+#include "esp_heap_task_info.h"
+#endif
 #include "epd_procedural.h"
 #include "terminal.h"
 #include "driver/gpio.h"
@@ -939,6 +942,49 @@ static bool e_start(char* msg,size_t n,bool clean) {
     return true;
 }
 
+#if CONFIG_HEAP_TASK_TRACKING
+// Diagnostic: core 0's internal heap low point and who held memory then. A high-priority watcher
+// samples free internal memory every tick; at each new low it records every task's internal heap
+// use (names copied at once - a task may be gone later). pbmem prints the record.
+#define HT_MAX 24
+static struct { char name[16]; uint32_t bytes, blocks; } ht_rec[HT_MAX];
+static int ht_n;
+static size_t ht_low=SIZE_MAX;
+static int64_t ht_at;
+static void heap_watch_task(void* arg) {
+    (void)arg;
+    static heap_task_totals_t totals[HT_MAX];
+    for(;;) {
+        vTaskDelay(1);
+        size_t f=heap_caps_get_free_size(MALLOC_CAP_INTERNAL);
+        if(f>=ht_low)continue;
+        ht_low=f;ht_at=esp_timer_get_time();
+        size_t n=0;
+        heap_task_info_params_t p={0};
+        p.caps[0]=MALLOC_CAP_INTERNAL;p.mask[0]=MALLOC_CAP_INTERNAL;
+        p.totals=totals;p.num_totals=&n;p.max_totals=HT_MAX;
+        heap_caps_get_per_task_info(&p);
+        int m=0;
+        for(size_t i=0;i<n && m<HT_MAX;++i) {
+            if(!totals[i].size[0])continue;
+            const char* nm=totals[i].task?pcTaskGetName(totals[i].task):"(no task)";
+            snprintf(ht_rec[m].name,sizeof(ht_rec[m].name),"%s",nm?nm:"?");
+            ht_rec[m].bytes=totals[i].size[0];ht_rec[m].blocks=totals[i].count[0];++m;
+        }
+        for(int a=0;a<m;++a)for(int b=a+1;b<m;++b)if(ht_rec[b].bytes>ht_rec[a].bytes){
+            __typeof__(ht_rec[0]) t=ht_rec[a];ht_rec[a]=ht_rec[b];ht_rec[b]=t;}
+        ht_n=m;
+    }
+}
+static void pb_heap_line(char* out,size_t n) {
+    int len=snprintf(out,n,"[heap] low %u B at %u s:",(unsigned)ht_low,(unsigned)(ht_at/1000000));
+    for(int i=0;i<ht_n && i<10 && len>0 && (size_t)len<n;++i)
+        len+=snprintf(out+len,n-len," %s %u/%u",ht_rec[i].name,(unsigned)ht_rec[i].bytes,(unsigned)ht_rec[i].blocks);
+    if(len>0 && (size_t)len<n-2)snprintf(out+len,n-len,"\r\n");
+}
+#else
+static void pb_heap_line(char* out,size_t n){if(n)out[0]=0;}
+#endif
 static void pb_mem_line(char* out,size_t n) {
     const uint32_t in=MALLOC_CAP_INTERNAL|MALLOC_CAP_8BIT;
     int len=snprintf(out,n,"[mem] internal free=%u min=%u largest=%u dma free=%u largest=%u\r\n",
@@ -1005,7 +1051,7 @@ static void console_task(void* arg) {
             if(req_rot>=0){e_rot=req_rot;req_rot=-1;memset(eT,0,E_PLANE*4);e_shown_valid=false;pending=true;}
             if(req_cols>0){pb_set_cols(&current,(unsigned)req_cols);req_cols=-1;memset(eT,0,E_PLANE*4);e_shown_valid=false;pending=true;}
             if(req_swap>=0){e_swap=req_swap;req_swap=-1;e_build_luts();}
-            if(req_mem){req_mem=false;pb_mem_line(msg,sizeof(msg));pb_feed(&current,(const uint8_t*)msg,strlen(msg));pending=true;}
+            if(req_mem){req_mem=false;pb_mem_line(msg,sizeof(msg));pb_feed(&current,(const uint8_t*)msg,strlen(msg));pb_heap_line(msg,sizeof(msg));pb_feed(&current,(const uint8_t*)msg,strlen(msg));pending=true;}
             if(req_term_redraw){req_term_redraw=false;memset(eT,0,E_PLANE*4);e_shown_valid=false;pending=true;}
             if(pending && !e_gfx && uxQueueMessagesWaiting(queue)==0){e_render(&current);pending=false;}
             continue;
@@ -1026,7 +1072,7 @@ static void console_task(void* arg) {
             req_poweroff=false;pb_power_off_pulse();
             pb_feed(&current,(const uint8_t*)pb_still_on,sizeof(pb_still_on)-1);pending=true;
         }
-        if(req_mem) {req_mem=false;pb_mem_line(msg,sizeof(msg));pb_feed(&current,(const uint8_t*)msg,strlen(msg));pending=true;}
+        if(req_mem) {req_mem=false;pb_mem_line(msg,sizeof(msg));pb_feed(&current,(const uint8_t*)msg,strlen(msg));pb_heap_line(msg,sizeof(msg));pb_feed(&current,(const uint8_t*)msg,strlen(msg));pending=true;}
         if(!pending || failed || xTaskGetTickCount()-last<pdMS_TO_TICKS(500))continue;
         int64_t t0=esp_timer_get_time();
         epd_poweron();
@@ -1142,6 +1188,9 @@ static void touch_test_init(void) {
     for(int i=0;i<4;++i)if(id[i]<32||id[i]>126)id[i]=0;
     snprintf(line,sizeof(line),"touch: GT911 @0x%02X id %s\r\n",tp_addr,(char*)id);tp_say(line);
     configASSERT(xTaskCreatePinnedToCore(touch_task,"touch",3072,NULL,1,NULL,0)==pdPASS);
+#if CONFIG_HEAP_TASK_TRACKING
+    xTaskCreatePinnedToCore(heap_watch_task,"heapwatch",3072,NULL,23,NULL,0);   // diagnostic
+#endif
 }
 void pb_console_init(void) {
     // Must run on core 0 BEFORE linux_boot takes over core 1. No external-RAM malloc.
