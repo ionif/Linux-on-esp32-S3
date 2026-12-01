@@ -522,6 +522,7 @@ static void kb_press(int i) {
     }
     if(n)kb_emit(out,n);
     if(redraw){kb_hl=-1;kb_draw_all();return;}
+    if(kb_hl==i){kb_hl_until=esp_timer_get_time()+150000;return;}   // repeat / same key again: no redraw
     if(kb_hl>=0 && kb_hl!=i){const KbKey* o=&kb_keys[kb_hl];kb_draw_key(kb_hl,false);kb_push_rect(o->x,o->y,o->x+o->w,o->y+o->h);}
     kb_hl=i;kb_draw_key(i,true);kb_push_rect(k->x,k->y,k->x+k->w,k->y+k->h);
     kb_hl_until=esp_timer_get_time()+150000;
@@ -1234,9 +1235,18 @@ static esp_err_t tp_write(uint16_t reg,uint8_t v) {
     return i2c_master_write_to_device(TP_PORT,tp_addr,b,3,pdMS_TO_TICKS(100));
 }
 static void tp_say(const char* s){pb_console_write((const uint8_t*)s,strlen(s));}
+// Auto-repeat: a held key repeats after KB_REPEAT_DELAY_US, every KB_REPEAT_US, while the finger stays
+// on it. Only keys where repeating makes sense (not Shift/Ctrl/symbols, Enter, Tab, Esc).
+#define KB_REPEAT_DELAY_US 500000
+#define KB_REPEAT_US 70000
+static bool kb_repeats(int key) {
+    int kind=kb_keys[key].kind;
+    return kind==K_CHAR||kind==K_BKSP||kind==K_SPACE||(kind>=K_LEFT&&kind<=K_RIGHT);
+}
 static void touch_task(void* arg) {
     (void)arg;
     bool down=false;
+    int held=-1;int64_t next_repeat=0;
     for(;;) {
         vTaskDelay(pdMS_TO_TICKS(10));   // the GT911 reports at about 100 Hz
         if(gpio_get_level(TP_INT)!=0 && !down)continue;   // INT low = new sample pending
@@ -1259,13 +1269,19 @@ static void touch_task(void* arg) {
             continue;
         }
         if(n) {
-            if(!down) {   // a new touch: one key press (no auto-repeat yet)
-                int x=p[1]|((p[2]&0x0F)<<8), y=p[3]|((p[4]&0x0F)<<8);
-                int key=kb_hit(x,y);
+            int x=p[1]|((p[2]&0x0F)<<8), y=p[3]|((p[4]&0x0F)<<8);
+            int key=kb_hit(x,y);
+            int64_t now=esp_timer_get_time();
+            if(!down) {   // a new touch: one key press, and maybe the start of a repeat
                 if(key>=0 && e_task){kb_req_key=key;xTaskNotifyGive(e_task);}
+                held=(key>=0 && kb_repeats(key))?key:-1;
+                next_repeat=now+KB_REPEAT_DELAY_US;
+            } else if(held>=0) {
+                if(key!=held)held=-1;   // slid off the key: stop repeating
+                else if(now>=next_repeat && e_task){kb_req_key=key;xTaskNotifyGive(e_task);next_repeat=now+KB_REPEAT_US;}
             }
             down=true;
-        } else down=false;
+        } else {down=false;held=-1;}
     }
 }
 static void touch_test_init(void) {
