@@ -21,6 +21,9 @@
  */
 
 #include <linux/bitmap.h>
+#include <linux/ktime.h>
+#include <linux/math64.h>
+#include <linux/moduleparam.h>
 #include <linux/completion.h>
 #include <linux/esp32-ipc-api.h>
 #include <linux/fs.h>
@@ -52,7 +55,20 @@ struct esp32_ipc_mmu_cmd {
 	u32 window;
 	u32 window_size;
 	u32 pages[PP_BATCH];
+	u32 flags;		/* PP_FLAG_NOWB: skip cache write-backs */
+	u32 cycles[3];		/* core-0 cycles per phase, see linux_mmu.c */
 };
+#define PP_FLAG_NOWB	1u
+
+/* Skip core 0's cache write-backs: a mapped page was free and is zeroed next, an unmapped one is
+ * being freed, so their contents are garbage either way (invalidates still drop every line). */
+static bool nowb = true;
+module_param(nowb, bool, 0644);
+MODULE_PARM_DESC(nowb, "skip cache write-backs on map/unmap (contents are garbage either way)");
+
+/* Timing (cat /dev/pagepool; echo reset > /dev/pagepool). */
+enum { T_ALLOC, T_MAPIPC, T_ZERO, T_UNMAPIPC, T_FREE, T_N };
+static const char *const t_names[T_N] = { "alloc", "map ipc", "zero", "unmap ipc", "free" };
 
 #define PP_ORDER	(16 - PAGE_SHIFT)	/* 64 KB blocks */
 
@@ -73,6 +89,9 @@ struct pagepool {
 	DECLARE_BITMAP(slot_used, PP_MAX_PAGES);
 	struct list_head allocs;
 	unsigned long maps, unmaps, failures;
+	u64 t_ns[T_N];
+	u64 c_map[3], c_unmap[3];	/* core-0 cycles, summed */
+	unsigned long n_mapcmd, n_unmapcmd, pages_mapped;
 };
 
 static struct pagepool *pp_global;
@@ -119,9 +138,20 @@ static int pp_cmd(struct pagepool *pp, u32 code, unsigned int slot, struct page 
 		pp->cmd->code = code;
 		pp->cmd->slot = slot + done;
 		pp->cmd->count = k;
+		pp->cmd->flags = nowb ? PP_FLAG_NOWB : 0;
 		for (i = 0; i < k; ++i)
 			pp->cmd->pages[i] = (u32)page_address(page[done + i]);
 		ret = pp_io(pp);
+		if (!ret) {
+			u64 *c = code == PP_CMD_MAP ? pp->c_map : pp->c_unmap;
+
+			for (i = 0; i < 3; ++i)
+				c[i] += pp->cmd->cycles[i];
+			if (code == PP_CMD_MAP)
+				pp->n_mapcmd++, pp->pages_mapped += k;
+			else
+				pp->n_unmapcmd++;
+		}
 		done += k;
 	}
 	return ret;
@@ -135,13 +165,19 @@ static void pp_free_blocks(struct pp_alloc *a, unsigned int n)
 
 static void pp_release(struct pagepool *pp, struct pp_alloc *a)
 {
-	if (pp_cmd(pp, PP_CMD_UNMAP, a->slot, a->page, a->n)) {
+	u64 t0 = ktime_get_ns(), t1;
+	int ret = pp_cmd(pp, PP_CMD_UNMAP, a->slot, a->page, a->n);
+
+	t1 = ktime_get_ns();
+	pp->t_ns[T_UNMAPIPC] += t1 - t0;
+	if (ret) {
 		/* Leave slots used and blocks unfreed: never reuse memory core 0 may still map. */
 		pp->failures++;
 		pr_err("pagepool: unmap of slots %u+%u failed; leaking them\n", a->slot, a->n);
 	} else {
 		bitmap_clear(pp->slot_used, a->slot, a->n);
 		pp_free_blocks(a, a->n);
+		pp->t_ns[T_FREE] += ktime_get_ns() - t1;
 		pp->unmaps++;
 	}
 	list_del(&a->node);
@@ -156,6 +192,7 @@ static unsigned long pp_get_unmapped_area(struct file *file, unsigned long addr,
 	struct pp_alloc *a;
 	unsigned int n = DIV_ROUND_UP(len, PP_PAGE), i;
 	unsigned long slot;
+	u64 t0 = ktime_get_ns(), t1, t2;
 	int ret;
 
 	if (!pp || !len || n > pp->slots)
@@ -171,6 +208,7 @@ static unsigned long pp_get_unmapped_area(struct file *file, unsigned long addr,
 			return -ENOMEM;
 		}
 	}
+	t1 = ktime_get_ns();
 	mutex_lock(&pp->lock);
 	slot = bitmap_find_next_zero_area(pp->slot_used, pp->slots, 0, n, 0);
 	if (slot >= pp->slots) {
@@ -180,6 +218,7 @@ static unsigned long pp_get_unmapped_area(struct file *file, unsigned long addr,
 		return -ENOMEM;
 	}
 	ret = pp_cmd(pp, PP_CMD_MAP, slot, a->page, n);
+	t2 = ktime_get_ns();
 	if (ret) {
 		/* A partial map leaves some slots mapped: unmap all, and keep the blocks if that fails. */
 		if (pp_cmd(pp, PP_CMD_UNMAP, slot, a->page, n)) {
@@ -199,8 +238,11 @@ static unsigned long pp_get_unmapped_area(struct file *file, unsigned long addr,
 	a->start = pp->window + slot * PP_PAGE;
 	list_add(&a->node, &pp->allocs);
 	pp->maps++;
+	pp->t_ns[T_ALLOC] += t1 - t0;
+	pp->t_ns[T_MAPIPC] += t2 - t1;
 	mutex_unlock(&pp->lock);
 	memset((void *)a->start, 0, n * PP_PAGE);
+	pp->t_ns[T_ZERO] += ktime_get_ns() - t2;
 	return a->start;
 }
 
@@ -236,21 +278,53 @@ static unsigned int pp_mmap_capabilities(struct file *file)
 static ssize_t pp_read(struct file *file, char __user *buf, size_t count, loff_t *ppos)
 {
 	struct pagepool *pp = pp_global;
-	char s[192];
-	int n;
+	char s[640];
+	int n, i;
 
 	mutex_lock(&pp->lock);
 	n = scnprintf(s, sizeof(s),
-		      "window 0x%08x %u slots; used slots %u; maps %lu unmaps %lu failures %lu\n",
+		      "window 0x%08x %u slots; used slots %u; maps %lu unmaps %lu failures %lu; nowb %d\n",
 		      pp->window, pp->slots, bitmap_weight(pp->slot_used, pp->slots),
-		      pp->maps, pp->unmaps, pp->failures);
+		      pp->maps, pp->unmaps, pp->failures, nowb);
+	n += scnprintf(s + n, sizeof(s) - n, "per mapping (us):");
+	for (i = 0; i < T_N; ++i)
+		n += scnprintf(s + n, sizeof(s) - n, " %s %llu", t_names[i],
+			       div_u64(pp->t_ns[i], 1000 * (i < T_UNMAPIPC ? max(pp->maps, 1ul) : max(pp->unmaps, 1ul))));
+	n += scnprintf(s + n, sizeof(s) - n,
+		       "\ncore 0 per page (us): map: flush %llu mmu %llu inval %llu; unmap: window %llu mmu %llu inval %llu\n",
+		       div_u64(pp->c_map[0], 240 * max(pp->pages_mapped, 1ul)),
+		       div_u64(pp->c_map[1], 240 * max(pp->pages_mapped, 1ul)),
+		       div_u64(pp->c_map[2], 240 * max(pp->pages_mapped, 1ul)),
+		       div_u64(pp->c_unmap[0], 240 * max(pp->pages_mapped, 1ul)),
+		       div_u64(pp->c_unmap[1], 240 * max(pp->pages_mapped, 1ul)),
+		       div_u64(pp->c_unmap[2], 240 * max(pp->pages_mapped, 1ul)));
 	mutex_unlock(&pp->lock);
 	return simple_read_from_buffer(buf, count, ppos, s, n);
+}
+
+static ssize_t pp_write(struct file *file, const char __user *buf, size_t count, loff_t *ppos)
+{
+	struct pagepool *pp = pp_global;
+	char s[8] = "";
+
+	if (copy_from_user(s, buf, min(count, sizeof(s) - 1)))
+		return -EFAULT;
+	if (strncmp(s, "reset", 5))
+		return -EINVAL;
+	mutex_lock(&pp->lock);
+	memset(pp->t_ns, 0, sizeof(pp->t_ns));
+	memset(pp->c_map, 0, sizeof(pp->c_map));
+	memset(pp->c_unmap, 0, sizeof(pp->c_unmap));
+	pp->maps = pp->unmaps = pp->failures = 0;
+	pp->n_mapcmd = pp->n_unmapcmd = pp->pages_mapped = 0;
+	mutex_unlock(&pp->lock);
+	return count;
 }
 
 static const struct file_operations pp_fops = {
 	.owner = THIS_MODULE,
 	.read = pp_read,
+	.write = pp_write,
 	.mmap = pp_mmap,
 	.get_unmapped_area = pp_get_unmapped_area,
 	.mmap_capabilities = pp_mmap_capabilities,

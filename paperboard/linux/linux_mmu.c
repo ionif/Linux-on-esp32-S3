@@ -29,6 +29,7 @@
 #include <string.h>
 #include "esp_log.h"
 #include "esp_attr.h"
+#include "esp_cpu.h"
 #include "esp_mmu_map.h"
 #include "esp_private/cache_utils.h"
 #include "soc/ext_mem_defs.h"   // DR_REG_MMU_TABLE, MMU_INVALID (0x4000: what init_linux_mmap leaves in the hole)
@@ -59,7 +60,11 @@ struct esp32_ipc_mmu_cmd {
     uint32_t window;        // INFO: window virtual base
     uint32_t window_size;   // INFO: window size in bytes
     uint32_t pages[16];     // MAP/UNMAP: Linux address of each PSRAM page (64 KB aligned)
+    uint32_t flags;         // MMU_FLAG_NOWB: skip cache write-backs (contents are garbage either way)
+    uint32_t cycles[3];     // core-0 cycles per phase (map: flush normal view, MMU, window inval;
+                            // unmap: window, MMU, normal-view inval)
 };
+#define MMU_FLAG_NOWB 1u   // map: the page was free and is zeroed next; unmap: it is being freed
 
 static uint32_t s_window, s_window_size;
 
@@ -109,21 +114,34 @@ static uint32_t mmu_do(volatile struct esp32_ipc_mmu_cmd* cmd)
                 return 3;
             paddr[i] = p;
         }
-        for (uint32_t i = 0; i < n; ++i) {   // Linux's own view of the page: flush it to PSRAM
-            Cache_WriteBack_Addr(cmd->pages[i], MMU_POOL_PAGE);
+        uint32_t nowb = cmd->flags & MMU_FLAG_NOWB, c0 = esp_cpu_get_cycle_count(), c1, c2;
+        for (uint32_t i = 0; i < n; ++i) {   // Linux's own view of the page: nothing of it may linger
+            if (!nowb) Cache_WriteBack_Addr(cmd->pages[i], MMU_POOL_PAGE);
             Cache_Invalidate_Addr(cmd->pages[i], MMU_POOL_PAGE);
         }
+        c1 = esp_cpu_get_cycle_count();
         mmu_map_pages(vaddr, paddr, n);
+        c2 = esp_cpu_get_cycle_count();
         cache_hal_invalidate_addr(vaddr, n * MMU_POOL_PAGE);
+        cmd->cycles[0] = c1 - c0;
+        cmd->cycles[1] = c2 - c1;
+        cmd->cycles[2] = esp_cpu_get_cycle_count() - c2;
         return 0;
     }
     if (code == MMU_CMD_UNMAP) {
-        Cache_WriteBack_Addr(vaddr, n * MMU_POOL_PAGE);   // ROM; cache_hal's writeback is compiled out here
-        Cache_Invalidate_Addr(vaddr, n * MMU_POOL_PAGE);
+        uint32_t nowb = cmd->flags & MMU_FLAG_NOWB, c0 = esp_cpu_get_cycle_count(), c1, c2;
+        if (!nowb)   // ROM; cache_hal's writeback is compiled out here
+            Cache_WriteBack_Addr(vaddr, n * MMU_POOL_PAGE);
+        Cache_Invalidate_Addr(vaddr, n * MMU_POOL_PAGE);   // no dirty line of these pages survives
+        c1 = esp_cpu_get_cycle_count();
         mmu_unmap_pages(vaddr, n);
+        c2 = esp_cpu_get_cycle_count();
         for (uint32_t i = 0; i < n; ++i)    // drop anything prefetched into Linux's view meanwhile
             if (!(cmd->pages[i] & (MMU_POOL_PAGE - 1)))
                 Cache_Invalidate_Addr(cmd->pages[i], MMU_POOL_PAGE);
+        cmd->cycles[0] = c1 - c0;
+        cmd->cycles[1] = c2 - c1;
+        cmd->cycles[2] = esp_cpu_get_cycle_count() - c2;
         return 0;
     }
     return 4;
