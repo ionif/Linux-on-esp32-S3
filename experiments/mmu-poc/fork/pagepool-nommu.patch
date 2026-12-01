@@ -1,0 +1,97 @@
+diff --git a/mm/gup.c b/mm/gup.c
+index b14722e..58b6648 100644
+--- a/mm/gup.c
++++ b/mm/gup.c
+@@ -5,6 +5,7 @@
+ #include <linux/spinlock.h>
+ 
+ #include <linux/mm.h>
++#include <linux/esp32-pagepool.h>
+ #include <linux/memfd.h>
+ #include <linux/memremap.h>
+ #include <linux/pagemap.h>
+@@ -2094,6 +2095,10 @@ static long __get_user_pages_locked(struct mm_struct *mm, unsigned long start,
+ 		    !(vm_flags & vma->vm_flags))
+ 			break;
+ 
++		/* ESP32-S3 page pool memory has no struct pages. */
++		if (pages && esp32_pagepool_owns(start))
++			break;
++
+ 		if (pages) {
+ 			pages[i] = virt_to_page((void *)start);
+ 			if (pages[i])
+diff --git a/mm/nommu-bank.inc b/mm/nommu-bank.inc
+index 6e55dd2..59a2a46 100644
+--- a/mm/nommu-bank.inc
++++ b/mm/nommu-bank.inc
+@@ -227,7 +227,8 @@ checked_users:
+ 			return -ENOMEM;
+ 		for (addr = src->vm_region->vm_start;
+ 		     addr < src->vm_region->vm_top; addr += PAGE_SIZE)
+-			if (page_count(virt_to_page((void *)addr)) != 1)
++			if (!esp32_pagepool_owns(addr) &&	/* no struct page there */
++			    page_count(virt_to_page((void *)addr)) != 1)
+ 				return -EBUSY;
+ 	}
+ 	vma_iter_set(&src_iter, 0);
+diff --git a/mm/nommu.c b/mm/nommu.c
+index 275d837..79b68d0 100644
+--- a/mm/nommu.c
++++ b/mm/nommu.c
+@@ -20,6 +20,8 @@
+ #include <linux/mm.h>
+ #include <linux/sched/mm.h>
+ #include <linux/mman.h>
++#include <linux/sizes.h>
++#include <linux/esp32-pagepool.h>
+ #include <linux/swap.h>
+ #include <linux/file.h>
+ #include <linux/highmem.h>
+@@ -482,6 +484,11 @@ static void delete_nommu_region(struct vm_region *region)
+  */
+ static void free_page_series(unsigned long from, unsigned long to)
+ {
++	/* Memory stitched from 64 KB blocks by the ESP32-S3 MMU has no struct pages. */
++	if (esp32_pagepool_owns(from)) {
++		atomic_long_sub(esp32_pagepool_free(from, to), &mmap_pages_allocated);
++		return;
++	}
+ 	for (; from < to; from += PAGE_SIZE) {
+ 		struct page *page = virt_to_page((void *)from);
+ 
+@@ -910,7 +917,7 @@ static int do_mmap_private(struct vm_area_struct *vma,
+ 			   unsigned long len,
+ 			   unsigned long capabilities)
+ {
+-	unsigned long total, point;
++	unsigned long total, point, pool_top = 0;
+ 	void *base;
+ 	int ret, order;
+ 
+@@ -950,9 +957,24 @@ static int do_mmap_private(struct vm_area_struct *vma,
+ 	if (sysctl_nr_trim_pages && total - point >= sysctl_nr_trim_pages)
+ 		total = point;
+ 
+-	base = alloc_pages_exact(total << PAGE_SHIFT, GFP_KERNEL);
++	/*
++	 * ESP32-S3 page pool: big mappings (64 KB and up) are stitched from 64 KB blocks wherever they
++	 * are, so they never need a large physically contiguous block (NOMMU fragmentation). Medium
++	 * ones try a contiguous block without retrying or OOM-killing first and fall back to the pool.
++	 * Never executable mappings: the pool window is on the data bus.
++	 */
++	base = NULL;
++	if (len >= SZ_64K && !(vma->vm_flags & VM_EXEC))
++		base = esp32_pagepool_alloc(len, &pool_top);
++	if (!base)
++		base = alloc_pages_exact(total << PAGE_SHIFT, GFP_KERNEL |
++					 (len > SZ_16K ? __GFP_NOWARN | __GFP_NORETRY : 0));
++	if (!base && len > SZ_16K && !(vma->vm_flags & VM_EXEC))
++		base = esp32_pagepool_alloc(len, &pool_top);
+ 	if (!base)
+ 		goto enomem;
++	if (pool_top)
++		total = (pool_top - (unsigned long)base) >> PAGE_SHIFT;
+ 
+ 	atomic_long_add(total, &mmap_pages_allocated);
+ 

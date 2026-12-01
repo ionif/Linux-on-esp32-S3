@@ -47,7 +47,7 @@ new file mode 100644
 index 0000000..1111111
 --- /dev/null
 +++ b/drivers/misc/esp32-pagepool.c
-@@ -0,0 +1,407 @@
+@@ -0,0 +1,497 @@
 +// SPDX-License-Identifier: GPL-2.0
 +/*
 + * esp32-pagepool - contiguous memory for NOMMU Linux on the ESP32-S3, stitched from 64 KB PSRAM pages
@@ -71,6 +71,8 @@ index 0000000..1111111
 + */
 +
 +#include <linux/bitmap.h>
++#include <linux/esp32-pagepool.h>
++#include <linux/overflow.h>
 +#include <linux/ktime.h>
 +#include <linux/math64.h>
 +#include <linux/moduleparam.h>
@@ -88,7 +90,7 @@ index 0000000..1111111
 +#include <linux/string.h>
 +
 +#define PP_PAGE		0x10000u
-+#define PP_MAX_PAGES	64
++#define PP_MAX_PAGES	112	/* window slots: core 0's linux_mmu.c, entries 0x110-0x17f */
 +#define PP_BATCH	16
 +
 +enum { PP_STATE_IDLE, PP_STATE_READY, PP_STATE_DONE };
@@ -124,9 +126,11 @@ index 0000000..1111111
 +
 +struct pp_alloc {
 +	struct list_head node;
-+	unsigned long start;
++	unsigned long start, end;
++	unsigned long live_start, live_end;	/* not yet freed (kernel allocations; NOMMU may trim) */
 +	unsigned int slot, n;
-+	struct page *page[PP_MAX_PAGES];
++	bool kernel;				/* program memory via esp32_pagepool_alloc() */
++	struct page *page[];
 +};
 +
 +struct pagepool {
@@ -139,6 +143,7 @@ index 0000000..1111111
 +	DECLARE_BITMAP(slot_used, PP_MAX_PAGES);
 +	struct list_head allocs;
 +	unsigned long maps, unmaps, failures;
++	unsigned long k_allocs, k_pages, k_fallbacks;	/* kernel API: live allocations, live 64 KB pages */
 +	u64 t_ns[T_N];
 +	u64 c_map[3], c_unmap[3];	/* core-0 cycles, summed */
 +	unsigned long n_mapcmd, n_unmapcmd, pages_mapped;
@@ -234,28 +239,26 @@ index 0000000..1111111
 +	kfree(a);
 +}
 +
-+static unsigned long pp_get_unmapped_area(struct file *file, unsigned long addr,
-+					  unsigned long len, unsigned long pgoff,
-+					  unsigned long flags)
++/* Take n 64 KB blocks wherever they are and map them at consecutive window slots. */
++static struct pp_alloc *pp_alloc_map(struct pagepool *pp, unsigned long len, bool kernel)
 +{
-+	struct pagepool *pp = pp_global;
 +	struct pp_alloc *a;
 +	unsigned int n = DIV_ROUND_UP(len, PP_PAGE), i;
 +	unsigned long slot;
 +	u64 t0 = ktime_get_ns(), t1, t2;
 +	int ret;
 +
-+	if (!pp || !len || n > pp->slots)
-+		return -ENOMEM;
-+	a = kzalloc(sizeof(*a), GFP_KERNEL);
++	if (!len || n > pp->slots)
++		return ERR_PTR(-ENOMEM);
++	a = kzalloc(struct_size(a, page, n), GFP_KERNEL);
 +	if (!a)
-+		return -ENOMEM;
++		return ERR_PTR(-ENOMEM);
 +	for (i = 0; i < n; ++i) {	/* 64 KB blocks wherever they are: they need not be adjacent */
-+		a->page[i] = alloc_pages(GFP_KERNEL | __GFP_NOWARN, PP_ORDER);
++		a->page[i] = alloc_pages(GFP_KERNEL | __GFP_NOWARN | __GFP_NORETRY, PP_ORDER);
 +		if (!a->page[i]) {
 +			pp_free_blocks(a, i);
 +			kfree(a);
-+			return -ENOMEM;
++			return ERR_PTR(-ENOMEM);
 +		}
 +	}
 +	t1 = ktime_get_ns();
@@ -265,7 +268,7 @@ index 0000000..1111111
 +		mutex_unlock(&pp->lock);
 +		pp_free_blocks(a, n);
 +		kfree(a);
-+		return -ENOMEM;
++		return ERR_PTR(-ENOMEM);
 +	}
 +	ret = pp_cmd(pp, PP_CMD_MAP, slot, a->page, n);
 +	t2 = ktime_get_ns();
@@ -280,20 +283,105 @@ index 0000000..1111111
 +		pp->failures++;
 +		mutex_unlock(&pp->lock);
 +		kfree(a);
-+		return -EIO;
++		return ERR_PTR(-EIO);
 +	}
 +	bitmap_set(pp->slot_used, slot, n);
 +	a->slot = slot;
 +	a->n = n;
-+	a->start = pp->window + slot * PP_PAGE;
++	a->kernel = kernel;
++	a->start = a->live_start = pp->window + slot * PP_PAGE;
++	a->end = a->live_end = a->start + n * PP_PAGE;
 +	list_add(&a->node, &pp->allocs);
 +	pp->maps++;
++	if (kernel) {
++		pp->k_allocs++;
++		pp->k_pages += n;
++	}
 +	pp->t_ns[T_ALLOC] += t1 - t0;
 +	pp->t_ns[T_MAPIPC] += t2 - t1;
 +	mutex_unlock(&pp->lock);
-+	memset((void *)a->start, 0, n * PP_PAGE);
-+	pp->t_ns[T_ZERO] += ktime_get_ns() - t2;
++	return a;
++}
++
++static unsigned long pp_get_unmapped_area(struct file *file, unsigned long addr,
++					  unsigned long len, unsigned long pgoff,
++					  unsigned long flags)
++{
++	struct pagepool *pp = pp_global;
++	struct pp_alloc *a;
++	u64 t;
++
++	if (!pp)
++		return -ENOMEM;
++	a = pp_alloc_map(pp, len, false);
++	if (IS_ERR(a))
++		return PTR_ERR(a);
++	t = ktime_get_ns();
++	memset((void *)a->start, 0, a->n * PP_PAGE);
++	pp->t_ns[T_ZERO] += ktime_get_ns() - t;
 +	return a->start;
++}
++
++/*
++ * Kernel API for NOMMU program memory (mm/nommu.c, do_mmap_private / free_page_series). Memory is
++ * not zeroed here: do_mmap() clears anonymous mappings and file mappings are read over it. The
++ * window is on the data bus: never for executable mappings.
++ */
++bool esp32_pagepool_owns(unsigned long addr)
++{
++	struct pagepool *pp = READ_ONCE(pp_global);
++
++	return pp && addr >= pp->window && addr < pp->window + pp->slots * PP_PAGE;
++}
++
++void *esp32_pagepool_alloc(unsigned long len, unsigned long *top)
++{
++	struct pagepool *pp = READ_ONCE(pp_global);
++	struct pp_alloc *a;
++
++	if (!pp)
++		return NULL;
++	a = pp_alloc_map(pp, len, true);
++	if (IS_ERR(a)) {
++		pp->k_fallbacks++;
++		return NULL;
++	}
++	*top = a->end;
++	return (void *)a->start;
++}
++
++/*
++ * Free [from, to) of a kernel allocation. NOMMU may trim a region's head or tail first; the
++ * allocation is released (unmapped, blocks freed) once nothing of it is live. Returns the number
++ * of PAGE_SIZE pages released (for mmap_pages_allocated), 0 while some of it is still live.
++ */
++long esp32_pagepool_free(unsigned long from, unsigned long to)
++{
++	struct pagepool *pp = READ_ONCE(pp_global);
++	struct pp_alloc *a;
++	long released = 0;
++
++	if (!pp)
++		return 0;
++	mutex_lock(&pp->lock);
++	list_for_each_entry(a, &pp->allocs, node) {
++		if (!a->kernel || from < a->start || from >= a->end)
++			continue;
++		if (from <= a->live_start)
++			a->live_start = max(a->live_start, to);
++		else if (to >= a->live_end)
++			a->live_end = min(a->live_end, from);
++		/* a hole in the middle stays mapped until the rest goes */
++		if (a->live_start >= a->live_end) {
++			released = (long)a->n * (PP_PAGE >> PAGE_SHIFT);
++			pp->k_allocs--;
++			pp->k_pages -= a->n;
++			pp_release(pp, a);
++		}
++		break;
++	}
++	mutex_unlock(&pp->lock);
++	return released;
 +}
 +
 +static void pp_vm_close(struct vm_area_struct *vma)
@@ -303,7 +391,7 @@ index 0000000..1111111
 +
 +	mutex_lock(&pp->lock);
 +	list_for_each_entry_safe(a, t, &pp->allocs, node)
-+		if (a->start == vma->vm_start) {
++		if (!a->kernel && a->start == vma->vm_start) {
 +			pp_release(pp, a);
 +			break;
 +		}
@@ -328,14 +416,16 @@ index 0000000..1111111
 +static ssize_t pp_read(struct file *file, char __user *buf, size_t count, loff_t *ppos)
 +{
 +	struct pagepool *pp = pp_global;
-+	char s[640];
++	char s[768];
 +	int n, i;
 +
 +	mutex_lock(&pp->lock);
 +	n = scnprintf(s, sizeof(s),
-+		      "window 0x%08x %u slots; used slots %u; maps %lu unmaps %lu failures %lu; nowb %d\n",
++		      "window 0x%08x %u slots; used slots %u; maps %lu unmaps %lu failures %lu; nowb %d\n"
++		      "program memory: %lu allocations, %lu KB live, %lu fell back to normal memory\n",
 +		      pp->window, pp->slots, bitmap_weight(pp->slot_used, pp->slots),
-+		      pp->maps, pp->unmaps, pp->failures, nowb);
++		      pp->maps, pp->unmaps, pp->failures, nowb,
++		      pp->k_allocs, pp->k_pages * 64, pp->k_fallbacks);
 +	n += scnprintf(s + n, sizeof(s) - n, "per mapping (us):");
 +	for (i = 0; i < T_N; ++i)
 +		n += scnprintf(s + n, sizeof(s) - n, " %s %llu", t_names[i],
@@ -455,3 +545,33 @@ index 0000000..1111111
 +
 +MODULE_LICENSE("GPL");
 +MODULE_DESCRIPTION("ESP32-S3 PSRAM page pool stitched by the external-memory MMU");
+diff --git a/include/linux/esp32-pagepool.h b/include/linux/esp32-pagepool.h
+new file mode 100644
+index 0000000..1111111
+--- /dev/null
++++ b/include/linux/esp32-pagepool.h
+@@ -0,0 +1,24 @@
++/* SPDX-License-Identifier: GPL-2.0 */
++/*
++ * esp32-pagepool: NOMMU program memory stitched from 64 KB blocks by the ESP32-S3's external-memory
++ * MMU (drivers/misc/esp32-pagepool.c). Used by mm/nommu.c for private/anonymous mappings.
++ */
++#ifndef _LINUX_ESP32_PAGEPOOL_H
++#define _LINUX_ESP32_PAGEPOOL_H
++
++#include <linux/types.h>
++
++#ifdef CONFIG_ESP32_PAGEPOOL
++/* Contiguous memory of at least len bytes (64 KB granularity), not zeroed; *top = its end. */
++void *esp32_pagepool_alloc(unsigned long len, unsigned long *top);
++/* Free [from, to); returns PAGE_SIZE pages released (0 while part of the allocation is live). */
++long esp32_pagepool_free(unsigned long from, unsigned long to);
++/* Is addr in the pool's window (memory without struct pages)? */
++bool esp32_pagepool_owns(unsigned long addr);
++#else
++static inline void *esp32_pagepool_alloc(unsigned long len, unsigned long *top) { return NULL; }
++static inline long esp32_pagepool_free(unsigned long from, unsigned long to) { return 0; }
++static inline bool esp32_pagepool_owns(unsigned long addr) { return false; }
++#endif
++
++#endif

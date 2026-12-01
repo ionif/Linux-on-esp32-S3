@@ -7,7 +7,7 @@
 //     writes the MMU table directly - entries 0x00-0xff become flash (ESP-IDF's own, then Linux's
 //     XIP kernel/rootfs), 0x100-0x17f stay invalid, 0x180-0x1ff are Linux's 8 MB PSRAM. esp_mm
 //     doesn't know about those writes, so it can't be asked for a window. The pool uses entries
-//     0x140-0x17f (4 MB at 0x3d400000; data bus), clear of mmu-run's 0x100-0x10b, and refuses to
+//     0x110-0x17f (7 MB at 0x3d100000; data bus), clear of mmu-run's 0x100-0x10b, and refuses to
 //     map over an entry that isn't invalid;
 //   - on request it maps PSRAM pages (given by their Linux address) at chosen 64 KB slots of the
 //     window, or unmaps slots. The pages come from Linux's own allocator (64 KB blocks taken on
@@ -41,8 +41,8 @@
 
 #define ESP_IPC_MMU_ADDR 3
 #define MMU_POOL_PAGE    0x10000u
-#define MMU_FIRST_ENTRY  0x140u
-#define MMU_ENTRIES      0x40u                  // 64 slots of 64 KB = 4 MB
+#define MMU_FIRST_ENTRY  0x110u
+#define MMU_ENTRIES      0x70u                  // 112 slots of 64 KB = 7 MB
 #define MMU_WINDOW       (0x3c000000u + MMU_FIRST_ENTRY * MMU_POOL_PAGE)
 #define MMU_WINDOW_SIZE  (MMU_ENTRIES * MMU_POOL_PAGE)
 

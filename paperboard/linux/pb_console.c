@@ -1018,7 +1018,7 @@ static void pb_mem_line(char* out,size_t n) {
         void esp_linux_mmu_stats(unsigned* pool_free,unsigned* hole_free);
         unsigned pf=0,hf=0;
         esp_linux_mmu_stats(&pf,&hf);
-        int l2=snprintf(out+len,n-len,"[mmu] hole 0x100-0x17f: %u/128 entries free, pool window: %u/64 free\r\n",hf,pf);
+        int l2=snprintf(out+len,n-len,"[mmu] hole 0x100-0x17f: %u/128 entries free, pool window 0x110-0x17f: %u/112 free\r\n",hf,pf);
         if(l2<0||(size_t)(len+l2)>=n)return;
         len+=l2;
     }
