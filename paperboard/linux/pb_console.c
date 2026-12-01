@@ -154,7 +154,9 @@ static volatile int e_settle_frames;  // ESC]pbsettle=N: neutral frames after dr
 static int e_settle_left;
 static volatile bool e_scan_idle;     // ESC]pbscan=1: neutral frames all the time while idle
 static unsigned e_neutral_frames;
-static volatile int e_balance;        // ESC]pbbalance=N: opposite frames at the start of a change
+static volatile int e_balance=2;      // ESC]pbbalance=N: opposite frames at the start of a change
+// Opposite frames for an n-frame push: e_balance, but always fewer than half of n.
+static int e_kick_frames(int n){int b=e_balance;while(b>0&&n<2*b+1)--b;return b;}
 static uint8_t e_tidycnt[480];
 static bool e_untidy;
 static int64_t e_last_change;
@@ -256,13 +258,14 @@ static esp_err_t e_bus_init(void) {
 // full: tidy pass, push every pixel toward its current color (black stays black, white stays white).
 // eM keeps a pixel moving for the rest of its row's push even if its target flips back to what the
 // panel held (type-then-delete): without it such pixels stopped half-way and left gray marks.
-static void e_row(int r,uint8_t* out,bool last,bool full) {
+static void e_row(int r,uint8_t* out,bool last,bool full,bool kick) {
     uint32_t *t=eT+r*E_SW,*c=eC+r*E_SW,*m=eM+r*E_SW;
     for(int w=0;w<E_SW;++w) {
         uint32_t tv=t[w], drv;
         if(full) drv=(w==E_SW-1)?0x0000ffffu:0xffffffffu;
         else {drv=m[w]|(tv^c[w]);m[w]=last?0:drv;}
         uint32_t blk=drv&tv, wht=drv&~tv;
+        if(kick && !full){uint32_t x=blk;blk=wht;wht=x;}   // balance: opposite first
         if(last)c[w]=tv;
         int nbytes=(w==E_SW-1)?2:4;
         for(int j=0;j<nbytes;++j) {
@@ -465,6 +468,9 @@ static void kb_row(int px,uint8_t* out) {
     }
     const uint8_t* row=kb_bmp[px/2];
     bool full=kb_full_frames>0;
+    // Balance: the first frames of a redraw (or key-tap redraw) push the opposite colour.
+    bool kick=full?kb_full_frames>KB_DRAW_FRAMES-e_kick_frames(KB_DRAW_FRAMES)
+                  :kb_rect_frames>KB_KEY_FRAMES-e_kick_frames(KB_KEY_FRAMES);
     for(int j=0;j<KB_H/8;++j) {               // 8 panel columns per step = 4 half-res bits
         uint8_t half=(uint8_t)((row[j>>1]>>((j&1)*4))&0x0f);
         uint8_t bits=kb_dbl[half];
@@ -474,6 +480,7 @@ static void kb_row(int px,uint8_t* out) {
             for(int b=0;b<8;++b){int c=c0+b;if(c>=kb_ry0&&c<kb_ry1)mask|=(uint8_t)(1u<<b);}
         }
         uint8_t blk=bits&mask, wht=(uint8_t)~bits&mask;
+        if(kick){uint8_t x=blk;blk=wht;wht=x;}   // balance: opposite first
         uint16_t v=e_lutb[blk]|e_lutw[wht];
         *out++=(uint8_t)v;*out++=(uint8_t)(v>>8);
     }
@@ -569,8 +576,11 @@ static bool e_frame(void) {   // returns whether any row carried a real change
         if(!e_rowcnt[r] && !e_tidycnt[r] && !kb){e_send(e_zero);continue;}
         uint8_t* b=e_buf[k];
         if(e_rowcnt[r] && e_pix) {e_rowcnt[r]=e_row_pix(r,b+e_col0/4,e_pix_even)?1:0;changed=true;}
-        else if(e_rowcnt[r]) {e_row(r,b+e_col0/4,--e_rowcnt[r]==0,false);changed=true;}
-        else if(e_tidycnt[r]) {--e_tidycnt[r];e_row(r,b+e_col0/4,false,true);}
+        else if(e_rowcnt[r]) {
+            int n=e_gfx?e_gfx_push_frames:e_push_frames, rem=--e_rowcnt[r];
+            e_row(r,b+e_col0/4,rem==0,false,rem>=n-e_kick_frames(n));changed=true;
+        }
+        else if(e_tidycnt[r]) {--e_tidycnt[r];e_row(r,b+e_col0/4,false,true,false);}
         else memset(b+e_col0/4,0,E_WCOLS/4);
         if(kb_enabled) {if(kb)kb_row(px,b+E_WCOLS/4);else memset(b+E_WCOLS/4,0,KB_H/4);}
         e_send(b);k^=1;++rows;
