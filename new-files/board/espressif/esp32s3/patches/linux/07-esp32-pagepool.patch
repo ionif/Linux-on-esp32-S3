@@ -60,7 +60,7 @@ new file mode 100644
 index 0000000..1111111
 --- /dev/null
 +++ b/drivers/misc/esp32-pagepool.c
-@@ -0,0 +1,592 @@
+@@ -0,0 +1,593 @@
 +// SPDX-License-Identifier: GPL-2.0
 +/*
 + * esp32-pagepool - contiguous memory for NOMMU Linux on the ESP32-S3, stitched from 64 KB PSRAM pages
@@ -95,6 +95,7 @@ index 0000000..1111111
 +#include <linux/completion.h>
 +#include <linux/esp32-ipc-api.h>
 +#include <linux/fs.h>
++#include <linux/io.h>
 +#include <linux/miscdevice.h>
 +#include <linux/mm.h>
 +#include <linux/module.h>
