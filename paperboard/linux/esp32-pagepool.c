@@ -10,7 +10,10 @@
  * and returns the window address: contiguous memory without a contiguous block. Closing the mapping
  * unmaps the slots and gives the blocks back. Core 0 keeps the cache coherent across the two views
  * of each page (window, Linux's normal address); Linux doesn't touch a page while the pool owns it.
- * (A pool carved out at boot instead - 512 KB less for Linux - made the boot run out of 32 KB blocks.)
+ * Those 64 KB blocks come from the same allocator as every small allocation, and enough small ones
+ * split them all (2 MB free, nothing above 32 KB: the pool starved). So a reserved region (DT
+ * "memory-region", kept out of Linux's allocator but in its address space: core 0 finds each page by
+ * its Linux address) is used first, and blocks from Linux's allocator only when it is used up.
  *
  * Proof of concept: a misc device, /dev/pagepool, with NOMMU direct mapping (MAP_SHARED). NOMMU
  * merges shared mappings of one inode whose offset ranges overlap, so every live allocation needs its
@@ -35,6 +38,8 @@
 #include <linux/mtd/xip.h>
 #include <linux/mutex.h>
 #include <linux/of.h>
+#include <linux/of_reserved_mem.h>
+#include <linux/spinlock.h>
 #include <linux/platform_device.h>
 #include <linux/slab.h>
 #include <linux/string.h>
@@ -110,6 +115,11 @@ struct pagepool {
 	u64 t_ns[T_N];
 	u64 c_map[3], c_unmap[3];	/* core-0 cycles, summed */
 	unsigned long n_mapcmd, n_unmapcmd, pages_mapped;
+	unsigned long res_base;			/* reserved region (memory-region), 64 KB pages */
+	unsigned int res_n;
+	DECLARE_BITMAP(res_used, PP_MAX_PAGES);
+	spinlock_t res_lock;
+	unsigned long res_takes, buddy_takes;	/* pages taken from each */
 };
 
 static struct pagepool *pp_global;
@@ -179,10 +189,41 @@ static int pp_cmd(struct pagepool *pp, u32 code, unsigned int slot, struct page 
 	return ret;
 }
 
-static void pp_free_blocks(struct pp_alloc *a, unsigned int n)
+/* A 64 KB page: the reserved region first, then a block from Linux's allocator. */
+static struct page *pp_take(struct pagepool *pp)
+{
+	unsigned long i;
+
+	spin_lock(&pp->res_lock);
+	i = find_first_zero_bit(pp->res_used, pp->res_n);
+	if (i < pp->res_n) {
+		__set_bit(i, pp->res_used);
+		pp->res_takes++;
+		spin_unlock(&pp->res_lock);
+		return virt_to_page((void *)(pp->res_base + i * PP_PAGE));
+	}
+	pp->buddy_takes++;
+	spin_unlock(&pp->res_lock);
+	return alloc_pages(GFP_KERNEL | __GFP_NOWARN | __GFP_NORETRY, PP_ORDER);
+}
+
+static void pp_give(struct pagepool *pp, struct page *page)
+{
+	unsigned long a = (unsigned long)page_address(page);
+
+	if (pp->res_n && a >= pp->res_base && a < pp->res_base + pp->res_n * PP_PAGE) {
+		spin_lock(&pp->res_lock);
+		__clear_bit((a - pp->res_base) / PP_PAGE, pp->res_used);
+		spin_unlock(&pp->res_lock);
+	} else {
+		__free_pages(page, PP_ORDER);
+	}
+}
+
+static void pp_free_blocks(struct pagepool *pp, struct pp_alloc *a, unsigned int n)
 {
 	while (n)
-		__free_pages(a->page[--n], PP_ORDER);
+		pp_give(pp, a->page[--n]);
 }
 
 static void pp_release(struct pagepool *pp, struct pp_alloc *a)
@@ -198,7 +239,7 @@ static void pp_release(struct pagepool *pp, struct pp_alloc *a)
 		pr_err("pagepool: unmap of slots %u+%u failed; leaking them\n", a->slot, a->n);
 	} else {
 		bitmap_clear(pp->slot_used, a->slot, a->n);
-		pp_free_blocks(a, a->n);
+		pp_free_blocks(pp, a, a->n);
 		pp->t_ns[T_FREE] += ktime_get_ns() - t1;
 		pp->unmaps++;
 	}
@@ -229,9 +270,9 @@ static struct pp_alloc *pp_alloc_map(struct pagepool *pp, unsigned long len, boo
 		}
 	}
 	for (i = 0; i < n; ++i) {	/* 64 KB blocks wherever they are: they need not be adjacent */
-		a->page[i] = alloc_pages(GFP_KERNEL | __GFP_NOWARN | __GFP_NORETRY, PP_ORDER);
+		a->page[i] = pp_take(pp);
 		if (!a->page[i]) {
-			pp_free_blocks(a, i);
+			pp_free_blocks(pp, a, i);
 			bitmap_free(a->freed);
 			kfree(a);
 			return ERR_PTR(-ENOMEM);
@@ -242,7 +283,7 @@ static struct pp_alloc *pp_alloc_map(struct pagepool *pp, unsigned long len, boo
 	slot = bitmap_find_next_zero_area(pp->slot_used, pp->slots, 0, n, 0);
 	if (slot >= pp->slots) {
 		mutex_unlock(&pp->lock);
-		pp_free_blocks(a, n);
+		pp_free_blocks(pp, a, n);
 		bitmap_free(a->freed);
 		kfree(a);
 		return ERR_PTR(-ENOMEM);
@@ -255,7 +296,7 @@ static struct pp_alloc *pp_alloc_map(struct pagepool *pp, unsigned long len, boo
 			bitmap_set(pp->slot_used, slot, n);
 			pr_err("pagepool: cleanup unmap failed; leaking slots %lu+%u\n", slot, n);
 		} else {
-			pp_free_blocks(a, n);
+			pp_free_blocks(pp, a, n);
 		}
 		pp->failures++;
 		mutex_unlock(&pp->lock);
@@ -415,6 +456,9 @@ static ssize_t pp_read(struct file *file, char __user *buf, size_t count, loff_t
 		      pp->window, pp->slots, bitmap_weight(pp->slot_used, pp->slots),
 		      pp->maps, pp->unmaps, pp->failures, nowb,
 		      pp->k_allocs, pp->k_pages * 64, pp->k_fallbacks, pp->injected);
+	n += scnprintf(s + n, sizeof(s) - n,
+		       "reserved region: %u of %u pages used; pages taken: %lu reserved, %lu from Linux\n",
+		       bitmap_weight(pp->res_used, pp->res_n), pp->res_n, pp->res_takes, pp->buddy_takes);
 	n += scnprintf(s + n, sizeof(s) - n, "per mapping (us):");
 	for (i = 0; i < T_N; ++i)
 		n += scnprintf(s + n, sizeof(s) - n, " %s %llu", t_names[i],
@@ -484,7 +528,18 @@ static int pp_probe(struct platform_device *pdev)
 	if (!pp)
 		return -ENOMEM;
 	mutex_init(&pp->lock);
+	spin_lock_init(&pp->res_lock);
 	INIT_LIST_HEAD(&pp->allocs);
+	{	/* optional reserved region: whole 64 KB pages, at most one per window slot */
+		struct device_node *np = of_parse_phandle(pdev->dev.of_node, "memory-region", 0);
+		struct reserved_mem *rmem = np ? of_reserved_mem_lookup(np) : NULL;
+
+		of_node_put(np);
+		if (rmem && !(rmem->base & (PP_PAGE - 1))) {
+			pp->res_base = (unsigned long)phys_to_virt(rmem->base);
+			pp->res_n = min_t(unsigned long, rmem->size / PP_PAGE, PP_MAX_PAGES);
+		}
+	}
 	ret = of_property_read_u32(pdev->dev.of_node, "reg", &pp->ipc_addr);
 	if (ret)
 		return ret;
@@ -513,7 +568,8 @@ static int pp_probe(struct platform_device *pdev)
 		pp_global = NULL;
 		return ret;
 	}
-	dev_info(&pdev->dev, "window 0x%08x, %u slots of 64 KB\n", pp->window, pp->slots);
+	dev_info(&pdev->dev, "window 0x%08x, %u slots of 64 KB; reserved %u pages at 0x%08lx\n",
+		 pp->window, pp->slots, pp->res_n, pp->res_base);
 	return 0;
 }
 
