@@ -56,6 +56,8 @@ void pb_console_write(const uint8_t* data,size_t len);
 //                         once when its target flips (default); 1 = it finishes first; 0 = per row
 //   ESC ] pbgfxack=N BEL  engine, pixel mode: 1 = report each shown frame as ESC G ! / ESC G . on input
 //   ESC ] pbpad=N BEL   engine, pixel mode: 1 = game-pad buttons in the keyboard area (see pad_names)
+//   ESC ] pbkeepon=N BEL  engine: 1 = keep the panel powered while idle (test: does a static image
+//                         fade because of power-down?); 0 = power down after 1 s idle (default)
 static volatile int req_clk, req_clk_msg, req_rot=-1, req_win=-1, req_swap=-1, req_cols=-1;
 static volatile bool req_mem, req_clear, eng_wanted=true, req_poweroff, req_download;
 static volatile int64_t req_poweroff_at;
@@ -140,6 +142,7 @@ static uint32_t* eP;                   // pixel mode: staging plane (row mode) o
 // Non-flashing tidy-up against ghosting: once the window has been still for e_tidy_ms, push every
 // pixel toward its current color for e_tidy_frames frames (ESC]pbtidy=MS, 0 disables).
 static int e_tidy_ms=1500, e_tidy_frames=3;
+static volatile bool e_keep_on;       // ESC]pbkeepon=1: never power down while idle
 static uint8_t e_tidycnt[480];
 static bool e_untidy;
 static int64_t e_last_change;
@@ -616,7 +619,7 @@ static void e_task_fn(void* arg) {
                 e_untidy=false;++e_tidies;memset(e_tidycnt,e_tidy_frames,sizeof(e_tidycnt));
                 continue;
             }
-            if(e_powered && !(e_untidy && e_tidy_ms>0) && now-idle_since>1000000)e_power(false);
+            if(e_powered && !e_keep_on && !(e_untidy && e_tidy_ms>0) && now-idle_since>1000000)e_power(false);
             burst=0;
             ulTaskNotifyTake(pdTRUE,pdMS_TO_TICKS(50));
             continue;
@@ -1063,6 +1066,7 @@ static bool pb_control(const uint8_t* d,size_t n) {
     else if(m>7 && !memcmp(p,"frames=",7)){int v=pb_num(d,11,n-1);if(v>=1&&v<=15)e_push_frames=v;}
     else if(m>10 && !memcmp(p,"gfxframes=",10)){int v=pb_num(d,14,n-1);if(v>=1&&v<=15)e_gfx_push_frames=v;}
     else if(m>5 && !memcmp(p,"tidy=",5)){int v=pb_num(d,9,n-1);e_tidy_ms=v>60000?60000:v;}
+    else if(m>7 && !memcmp(p,"keepon=",7)){e_keep_on=pb_num(d,11,n-1)!=0;if(!e_keep_on && e_task)xTaskNotifyGive(e_task);}
     else if(m>4 && !memcmp(p,"gfx=",4))pb_gfx(pb_num(d,8,n-1)!=0);
     else if(m==4 && !memcmp(p,"sync",4))pb_gfx_sync();
     else if(m>7 && !memcmp(p,"gfxpix=",7))e_pix_wanted=pb_num(d,11,n-1);
