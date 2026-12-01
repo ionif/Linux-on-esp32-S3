@@ -150,6 +150,9 @@ userspace() {
         -O2 -Wall -Wextra "$repo/paperboard/linux/cpubench.c" -o "$exp/out/programs/cpubench"
     "$base/crosstool-NG/builds/xtensa-esp32s3-linux-uclibcfdpic/bin/xtensa-esp32s3-linux-uclibcfdpic-gcc" \
         -O2 -Wall -Wextra "$repo/paperboard/linux/pooltest.c" -o "$exp/out/programs/pooltest"
+    # poolstress forks: link the NOMMU fork backend (libfork) like the other forking programs.
+    (source "$exp/programs/env.sh" && "$CC" $CFLAGS -O2 -Wall -Wextra "$repo/paperboard/linux/poolstress.c" \
+        -o "$exp/out/programs/poolstress" $LDFLAGS $LIBS)
     # Doom (doomgeneric, GPL-2.0) for the panel window; pinned in paperboard/doom/build-doom.sh.
     doom_rev=$(sed -n 's/^DOOMGENERIC_REV=//p' "$repo/paperboard/doom/build-doom.sh")
     clone_locked https://github.com/ozkl/doomgeneric "$doom_rev" "$exp/out/doomgeneric-src"

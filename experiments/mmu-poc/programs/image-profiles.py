@@ -104,6 +104,9 @@ def pack(selected, output):
         install(PROGRAMS / 'gfxdemo', tree / 'usr/bin/gfxdemo')
         install(PROGRAMS / 'cpubench', tree / 'usr/bin/cpubench')
         install(PROGRAMS / 'pooltest', tree / 'usr/bin/pooltest')
+        install(PROGRAMS / 'poolstress', tree / 'usr/bin/poolstress')
+        install(REPO / 'paperboard/linux/soak.sh', tree / 'usr/bin/soak')
+        install(REPO / 'paperboard/linux/poolperf.sh', tree / 'usr/bin/poolperf')
         install(REPO / 'paperboard/linux/download-mode', tree / 'usr/bin/download-mode')
         install(PROGRAMS / 'dtach', tree / 'usr/bin/dtach')
         install(PROGRAMS / 'dtach-b027c27b2439081064d07a86883c8e0b20a183c9/COPYING',

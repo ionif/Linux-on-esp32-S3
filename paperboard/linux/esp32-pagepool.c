@@ -61,6 +61,18 @@ struct esp32_ipc_mmu_cmd {
 	u32 cycles[3];		/* core-0 cycles per phase, see linux_mmu.c */
 };
 #define PP_FLAG_NOWB	1u
+#define PP_FLAG_FAIL	2u	/* test: fail this request; map after (flags >> 8) pages */
+
+/* Which NOMMU mappings use the pool (mm/nommu.c): >= pool_min always, > fallback_min when no
+ * contiguous block is free. Runtime-tunable for stress tests. */
+static unsigned long pool_min = 65536, fallback_min = 16384;
+module_param(pool_min, ulong, 0644);
+module_param(fallback_min, ulong, 0644);
+/* Failure injection (tests): fail_after = N fails the N-th request to core 0 from now (1 = the
+ * next); a failing map maps fail_page pages first, so every rollback step can be reached. */
+static int fail_after, fail_page;
+module_param(fail_after, int, 0644);
+module_param(fail_page, int, 0644);
 
 /* Skip core 0's cache write-backs: a mapped page was free and is zeroed next, an unmapped one is
  * being freed, so their contents are garbage either way (invalidates still drop every line). */
@@ -94,6 +106,7 @@ struct pagepool {
 	struct list_head allocs;
 	unsigned long maps, unmaps, failures;
 	unsigned long k_allocs, k_pages, k_fallbacks;	/* kernel API: live allocations, live 64 KB pages */
+	unsigned long injected;			/* failures injected (fail_after) */
 	u64 t_ns[T_N];
 	u64 c_map[3], c_unmap[3];	/* core-0 cycles, summed */
 	unsigned long n_mapcmd, n_unmapcmd, pages_mapped;
@@ -144,6 +157,10 @@ static int pp_cmd(struct pagepool *pp, u32 code, unsigned int slot, struct page 
 		pp->cmd->slot = slot + done;
 		pp->cmd->count = k;
 		pp->cmd->flags = nowb ? PP_FLAG_NOWB : 0;
+		if (fail_after > 0 && --fail_after == 0) {
+			pp->cmd->flags |= PP_FLAG_FAIL | (clamp(fail_page, 0, (int)k) << 8);
+			pp->injected++;
+		}
 		for (i = 0; i < k; ++i)
 			pp->cmd->pages[i] = (u32)page_address(page[done + i]);
 		ret = pp_io(pp);
@@ -277,6 +294,16 @@ static unsigned long pp_get_unmapped_area(struct file *file, unsigned long addr,
  * not zeroed here: do_mmap() clears anonymous mappings and file mappings are read over it. The
  * window is on the data bus: never for executable mappings.
  */
+unsigned long esp32_pagepool_min_len(void)
+{
+	return READ_ONCE(pool_min);
+}
+
+unsigned long esp32_pagepool_fallback_len(void)
+{
+	return READ_ONCE(fallback_min);
+}
+
 bool esp32_pagepool_owns(unsigned long addr)
 {
 	struct pagepool *pp = READ_ONCE(pp_global);
@@ -372,10 +399,10 @@ static ssize_t pp_read(struct file *file, char __user *buf, size_t count, loff_t
 	mutex_lock(&pp->lock);
 	n = scnprintf(s, sizeof(s),
 		      "window 0x%08x %u slots; used slots %u; maps %lu unmaps %lu failures %lu; nowb %d\n"
-		      "program memory: %lu allocations, %lu KB live, %lu fell back to normal memory\n",
+		      "program memory: %lu allocations, %lu KB live, %lu fell back to normal memory; injected %lu\n",
 		      pp->window, pp->slots, bitmap_weight(pp->slot_used, pp->slots),
 		      pp->maps, pp->unmaps, pp->failures, nowb,
-		      pp->k_allocs, pp->k_pages * 64, pp->k_fallbacks);
+		      pp->k_allocs, pp->k_pages * 64, pp->k_fallbacks, pp->injected);
 	n += scnprintf(s + n, sizeof(s) - n, "per mapping (us):");
 	for (i = 0; i < T_N; ++i)
 		n += scnprintf(s + n, sizeof(s) - n, " %s %llu", t_names[i],

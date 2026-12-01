@@ -65,6 +65,7 @@ struct esp32_ipc_mmu_cmd {
                             // unmap: window, MMU, normal-view inval)
 };
 #define MMU_FLAG_NOWB 1u   // map: the page was free and is zeroed next; unmap: it is being freed
+#define MMU_FLAG_FAIL 2u   // test (Linux's fail_after): fail this request; a map maps (flags >> 8) pages first
 
 static uint32_t s_window, s_window_size;
 
@@ -102,6 +103,10 @@ static uint32_t mmu_do(volatile struct esp32_ipc_mmu_cmd* cmd)
     uint32_t vaddr = s_window + slot * MMU_POOL_PAGE;
     if (code == MMU_CMD_MAP) {
         uint32_t paddr[16];
+        if (cmd->flags & MMU_FLAG_FAIL) {   // injected: map only the first k pages, then fail
+            uint32_t k = (cmd->flags >> 8) & 0xff;
+            n = k < n ? k : n;
+        }
         for (uint32_t i = 0; i < n; ++i)   // only into free slots of our window
             if (((volatile uint32_t*)DR_REG_MMU_TABLE)[MMU_FIRST_ENTRY + slot + i] != MMU_INVALID)
                 return 5;
@@ -120,15 +125,19 @@ static uint32_t mmu_do(volatile struct esp32_ipc_mmu_cmd* cmd)
             Cache_Invalidate_Addr(cmd->pages[i], MMU_POOL_PAGE);
         }
         c1 = esp_cpu_get_cycle_count();
-        mmu_map_pages(vaddr, paddr, n);
+        if (n)
+            mmu_map_pages(vaddr, paddr, n);
         c2 = esp_cpu_get_cycle_count();
-        cache_hal_invalidate_addr(vaddr, n * MMU_POOL_PAGE);
+        if (n)
+            cache_hal_invalidate_addr(vaddr, n * MMU_POOL_PAGE);
         cmd->cycles[0] = c1 - c0;
         cmd->cycles[1] = c2 - c1;
         cmd->cycles[2] = esp_cpu_get_cycle_count() - c2;
-        return 0;
+        return (cmd->flags & MMU_FLAG_FAIL) ? 6 : 0;
     }
     if (code == MMU_CMD_UNMAP) {
+        if (cmd->flags & MMU_FLAG_FAIL)     // injected: leave the slots mapped
+            return 7;
         uint32_t nowb = cmd->flags & MMU_FLAG_NOWB, c0 = esp_cpu_get_cycle_count(), c1, c2;
         if (!nowb)   // ROM; cache_hal's writeback is compiled out here
             Cache_WriteBack_Addr(vaddr, n * MMU_POOL_PAGE);

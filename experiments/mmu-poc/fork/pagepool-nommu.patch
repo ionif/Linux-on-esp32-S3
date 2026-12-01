@@ -75,18 +75,18 @@ index 275d837..79b68d0 100644
  
 -	base = alloc_pages_exact(total << PAGE_SHIFT, GFP_KERNEL);
 +	/*
-+	 * ESP32-S3 page pool: big mappings (64 KB and up) are stitched from 64 KB blocks wherever they
-+	 * are, so they never need a large physically contiguous block (NOMMU fragmentation). Medium
-+	 * ones try a contiguous block without retrying or OOM-killing first and fall back to the pool.
++	 * ESP32-S3 page pool: big mappings (pool_min, 64 KB) are stitched from 64 KB blocks wherever
++	 * they are, so they never need a large physically contiguous block (NOMMU fragmentation).
++	 * Medium ones (> fallback_min, 16 KB) try a contiguous block without retry/OOM-kill first.
 +	 * Never executable mappings: the pool window is on the data bus.
 +	 */
 +	base = NULL;
-+	if (len >= SZ_64K && !(vma->vm_flags & VM_EXEC))
++	if (len >= esp32_pagepool_min_len() && !(vma->vm_flags & VM_EXEC))
 +		base = esp32_pagepool_alloc(len, &pool_top);
 +	if (!base)
 +		base = alloc_pages_exact(total << PAGE_SHIFT, GFP_KERNEL |
-+					 (len > SZ_16K ? __GFP_NOWARN | __GFP_NORETRY : 0));
-+	if (!base && len > SZ_16K && !(vma->vm_flags & VM_EXEC))
++					 (len > esp32_pagepool_fallback_len() ? __GFP_NOWARN | __GFP_NORETRY : 0));
++	if (!base && len > esp32_pagepool_fallback_len() && !(vma->vm_flags & VM_EXEC))
 +		base = esp32_pagepool_alloc(len, &pool_top);
  	if (!base)
  		goto enomem;
