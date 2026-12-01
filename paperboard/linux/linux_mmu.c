@@ -27,7 +27,8 @@
 #include "esp_attr.h"
 #include "esp_mmu_map.h"
 #include "esp_private/cache_utils.h"
-#include "soc/ext_mem_defs.h"
+#include "soc/ext_mem_defs.h"   // DR_REG_MMU_TABLE, MMU_INVALID (0x4000: what init_linux_mmap leaves in the hole)
+#include "esp32s3/rom/cache.h"
 #include "hal/mmu_hal.h"
 #include "hal/cache_hal.h"
 #include "hal/cache_ll.h"
@@ -39,7 +40,6 @@
 #define MMU_ENTRIES      0x40u                  // 64 slots of 64 KB = 4 MB
 #define MMU_WINDOW       (0x3c000000u + MMU_FIRST_ENTRY * MMU_POOL_PAGE)
 #define MMU_WINDOW_SIZE  (MMU_ENTRIES * MMU_POOL_PAGE)
-#define MMU_INVALID      0x4000u                // what init_linux_mmap leaves in the hole
 
 enum { MMU_STATE_IDLE, MMU_STATE_READY, MMU_STATE_DONE };
 enum { MMU_CMD_INFO, MMU_CMD_MAP, MMU_CMD_UNMAP };
@@ -110,8 +110,8 @@ static uint32_t mmu_do(volatile struct esp32_ipc_mmu_cmd* cmd)
         return 0;
     }
     if (code == MMU_CMD_UNMAP) {
-        cache_hal_writeback_addr(vaddr, n * MMU_POOL_PAGE);
-        cache_hal_invalidate_addr(vaddr, n * MMU_POOL_PAGE);
+        Cache_WriteBack_Addr(vaddr, n * MMU_POOL_PAGE);   // ROM; cache_hal's writeback is compiled out here
+        Cache_Invalidate_Addr(vaddr, n * MMU_POOL_PAGE);
         mmu_unmap_pages(vaddr, n);
         return 0;
     }
