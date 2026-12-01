@@ -29,6 +29,11 @@ if ! patch -d "$kernel_dir" --force --dry-run -R -p1 < "$task_dir/nommu-quiet-oo
     patch -d "$kernel_dir" --forward --batch --dry-run -p1 < "$task_dir/nommu-quiet-oom.patch"
     patch -d "$kernel_dir" --forward --batch -p1 < "$task_dir/nommu-quiet-oom.patch"
 fi
+# PaperS3: executable mappings (no pool fallback) get the allocator's full effort; failed mappings say why.
+if ! patch -d "$kernel_dir" --force --dry-run -R -p1 < "$task_dir/pagepool-nommu-exec.patch" >/dev/null 2>&1; then
+    patch -d "$kernel_dir" --forward --batch --dry-run -p1 < "$task_dir/pagepool-nommu-exec.patch"
+    patch -d "$kernel_dir" --forward --batch -p1 < "$task_dir/pagepool-nommu-exec.patch"
+fi
 make -C "$kernel_dir" -j"${JOBS:-8}" ARCH=xtensa CROSS_COMPILE="$prefix-" xipImage \
     2>&1 | tee "$experiment_dir/out/kernel-quiet-details.log"
 test "$(wc -c < "$kernel_dir/arch/xtensa/boot/xipImage")" -le $((0x400000))

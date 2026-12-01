@@ -1,0 +1,43 @@
+--- a/mm/nommu.c	2026-12-01 23:48:40.354403000 +0000
++++ b/mm/nommu.c	2026-12-01 23:48:40.374309250 +0000
+@@ -927,6 +927,7 @@
+ 			   unsigned long capabilities)
+ {
+ 	unsigned long total, point, pool_top = 0;
++	bool pool_ok, pool_fallback;
+ 	void *base;
+ 	int ret, order;
+ 
+@@ -972,16 +973,28 @@
+ 	 * Medium ones (> fallback_min, 16 KB) try a contiguous block without retry/OOM-kill first.
+ 	 * Never executable mappings: the pool window is on the data bus.
+ 	 */
++	pool_ok = !(vma->vm_flags & VM_EXEC);	/* the pool window is on the data bus */
+ 	base = NULL;
+-	if (len >= esp32_pagepool_min_len() && !(vma->vm_flags & VM_EXEC))
++	if (len >= esp32_pagepool_min_len() && pool_ok)
+ 		base = esp32_pagepool_alloc(len, &pool_top);
++	/*
++	 * A contiguous block without retry only when the pool can still take over: an executable
++	 * mapping has no fallback and needs the allocator's full effort (reclaim, retries).
++	 */
++	pool_fallback = pool_ok && len > esp32_pagepool_fallback_len();
+ 	if (!base)
+ 		base = alloc_pages_exact(total << PAGE_SHIFT, GFP_KERNEL |
+-					 (len > esp32_pagepool_fallback_len() ? __GFP_NOWARN | __GFP_NORETRY : 0));
+-	if (!base && len > esp32_pagepool_fallback_len() && !(vma->vm_flags & VM_EXEC))
++					 (pool_fallback ? __GFP_NOWARN | __GFP_NORETRY : 0));
++	if (!base && pool_fallback)
+ 		base = esp32_pagepool_alloc(len, &pool_top);
+-	if (!base)
++	if (!base) {
++		pr_warn_ratelimited("pagepool: %lu-byte %s%s mapping failed (pool %s)\n", len,
++				    vma->vm_flags & VM_EXEC ? "executable " : "",
++				    vma->vm_file ? "file" : "anonymous",
++				    !pool_ok ? "not usable" : pool_fallback || len >= esp32_pagepool_min_len()
++				    ? "tried" : "not tried");
+ 		goto enomem;
++	}
+ 	if (pool_top)
+ 		total = (pool_top - (unsigned long)base) >> PAGE_SHIFT;
+ 
