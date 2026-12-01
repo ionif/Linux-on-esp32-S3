@@ -1,0 +1,51 @@
+--- a/mm/nommu.c	2026-12-01 14:37:00.440374625 +0000
++++ b/mm/nommu.c	2026-12-01 14:37:00.447648209 +0000
+@@ -909,6 +909,15 @@
+ 	return -ENODEV;
+ }
+ 
++/* PaperS3: show_mem() is ~30 console lines; print it at most once a minute. */
++static void nommu_oom_dump(void)
++{
++	static DEFINE_RATELIMIT_STATE(rs, 60 * HZ, 1);
++
++	if (__ratelimit(&rs))
++		show_mem();
++}
++
+ /*
+  * set up a private mapping or an anonymous shared mapping
+  */
+@@ -1016,9 +1025,10 @@
+ 	return ret;
+ 
+ enomem:
+-	pr_err("Allocation of length %lu from process %d (%s) failed\n",
++	/* PaperS3: a refused mmap is routine with 8 MB; one line, and the full dump rarely */
++	pr_err_ratelimited("Allocation of length %lu from process %d (%s) failed\n",
+ 	       len, current->pid, current->comm);
+-	show_mem();
++	nommu_oom_dump();
+ 	return -ENOMEM;
+ }
+ 
+@@ -1254,15 +1264,15 @@
+ 
+ error_getting_vma:
+ 	kmem_cache_free(vm_region_jar, region);
+-	pr_warn("Allocation of vma for %lu byte allocation from process %d failed\n",
++	pr_warn_ratelimited("Allocation of vma for %lu byte allocation from process %d failed\n",
+ 			len, current->pid);
+-	show_mem();
++	nommu_oom_dump();
+ 	return -ENOMEM;
+ 
+ error_getting_region:
+-	pr_warn("Allocation of vm region for %lu byte allocation from process %d failed\n",
++	pr_warn_ratelimited("Allocation of vm region for %lu byte allocation from process %d failed\n",
+ 			len, current->pid);
+-	show_mem();
++	nommu_oom_dump();
+ 	return -ENOMEM;
+ }
+ 

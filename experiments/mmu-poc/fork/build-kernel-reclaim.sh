@@ -24,6 +24,11 @@ if ! patch -d "$kernel_dir" --force --dry-run -R -p1 < "$task_dir/nommu-maple-fi
     patch -d "$kernel_dir" --forward --batch --dry-run -p1 < "$task_dir/nommu-maple-fixes.patch"
     patch -d "$kernel_dir" --forward --batch -p1 < "$task_dir/nommu-maple-fixes.patch"
 fi
+# PaperS3: a refused mmap prints one rate-limited line; the ~30-line memory dump at most once a minute.
+if ! patch -d "$kernel_dir" --force --dry-run -R -p1 < "$task_dir/nommu-quiet-oom.patch" >/dev/null 2>&1; then
+    patch -d "$kernel_dir" --forward --batch --dry-run -p1 < "$task_dir/nommu-quiet-oom.patch"
+    patch -d "$kernel_dir" --forward --batch -p1 < "$task_dir/nommu-quiet-oom.patch"
+fi
 make -C "$kernel_dir" -j"${JOBS:-8}" ARCH=xtensa CROSS_COMPILE="$prefix-" xipImage \
     2>&1 | tee "$experiment_dir/out/kernel-quiet-details.log"
 test "$(wc -c < "$kernel_dir/arch/xtensa/boot/xipImage")" -le $((0x400000))
