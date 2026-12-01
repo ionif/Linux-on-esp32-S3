@@ -84,11 +84,12 @@ int main(int argc, char** argv) {
     for (unsigned pages = 1; pages <= 8 && !bad; ++pages) {
         struct blk b;
         if (blk_map(&b, pages, pages)) { printf("  map %u pages: %s\n", pages, strerror(errno)); break; }
+        void* at = b.p;
         bad |= check(&b, 1);   // new memory is zeroed
         fill(&b);
         bad |= check(&b, 0);
         blk_unmap(&b);
-        printf("  %u pages at %p: %s\n", pages, (void*)b.p, bad ? "FAIL" : "ok");
+        printf("  %u pages at %p: %s\n", pages, at, bad ? "FAIL" : "ok");
     }
 
     printf("2. churn, %d operations\n", churn_ops);
