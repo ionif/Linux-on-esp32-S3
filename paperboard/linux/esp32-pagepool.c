@@ -68,6 +68,7 @@ struct esp32_ipc_mmu_cmd {
 };
 #define PP_FLAG_NOWB	1u
 #define PP_FLAG_FAIL	2u	/* test: fail this request; map after (flags >> 8) pages */
+#define PP_FLAG_CORE0MEM 4u	/* INFO: the DT reserves core0-mem (core 0's engine may use it) */
 
 /* Which NOMMU mappings use the pool (mm/nommu.c): >= pool_min always, > fallback_min when no
  * contiguous block is free. Runtime-tunable for stress tests. */
@@ -556,6 +557,18 @@ static int pp_probe(struct platform_device *pdev)
 		return -ENOMEM;
 
 	pp->cmd->code = PP_CMD_INFO;
+	/*
+	 * Core 0's slice of PSRAM (DT reserved-memory "core0-mem", 64 KB at 0x3dff0000): its display
+	 * engine keeps its pixel-mode plane there instead of its scarce internal SRAM - only once this
+	 * request says the reservation exists (an older kernel would hand those pages to programs).
+	 */
+	{
+		struct device_node *c0 = of_find_node_by_name(NULL, "core0-mem");
+		struct reserved_mem *r0 = c0 ? of_reserved_mem_lookup(c0) : NULL;
+
+		of_node_put(c0);
+		pp->cmd->flags = r0 && r0->base == 0x3dff0000 && r0->size >= 0x10000 ? PP_FLAG_CORE0MEM : 0;
+	}
 	ret = pp_io(pp);
 	if (ret || !pp->cmd->window) {
 		dev_err(&pdev->dev, "core 0 has no MMU window (firmware without linux_mmu.c?)\n");

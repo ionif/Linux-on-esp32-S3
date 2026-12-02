@@ -2,7 +2,7 @@ diff --git a/arch/xtensa/boot/dts/esp32s3-devkit-c1.dts b/arch/xtensa/boot/dts/e
 index 36fb761..d423d24 100644
 --- a/arch/xtensa/boot/dts/esp32s3-devkit-c1.dts
 +++ b/arch/xtensa/boot/dts/esp32s3-devkit-c1.dts
-@@ -128,6 +128,24 @@
+@@ -128,6 +128,29 @@
  		compatible = "esp,esp32-wifi-shmem";
  		reg = <1>;
  	};
@@ -21,7 +21,12 @@ index 36fb761..d423d24 100644
 +		#size-cells = <1>;
 +		ranges;
 +		pagepool_mem: pagepool-mem@3df00000 {
-+			reg = <0x3df00000 0x00100000>;	/* 1 MB, the top of Linux's 8 MB */
++			reg = <0x3df00000 0x000f0000>;	/* 960 KB below core 0's slice */
++		};
++		/* Core 0's display engine keeps its pixel-mode plane here (pb_console.c): its internal SRAM
++		 * ran down to 2 KB with it there. Same address on both cores (shared MMU and cache). */
++		core0-mem@3dff0000 {
++			reg = <0x3dff0000 0x00010000>;	/* 64 KB, the top of Linux's 8 MB */
 +		};
 +	};
  };
@@ -60,7 +65,7 @@ new file mode 100644
 index 0000000..1111111
 --- /dev/null
 +++ b/drivers/misc/esp32-pagepool.c
-@@ -0,0 +1,593 @@
+@@ -0,0 +1,606 @@
 +// SPDX-License-Identifier: GPL-2.0
 +/*
 + * esp32-pagepool - contiguous memory for NOMMU Linux on the ESP32-S3, stitched from 64 KB PSRAM pages
@@ -131,6 +136,7 @@ index 0000000..1111111
 +};
 +#define PP_FLAG_NOWB	1u
 +#define PP_FLAG_FAIL	2u	/* test: fail this request; map after (flags >> 8) pages */
++#define PP_FLAG_CORE0MEM 4u	/* INFO: the DT reserves core0-mem (core 0's engine may use it) */
 +
 +/* Which NOMMU mappings use the pool (mm/nommu.c): >= pool_min always, > fallback_min when no
 + * contiguous block is free. Runtime-tunable for stress tests. */
@@ -619,6 +625,18 @@ index 0000000..1111111
 +		return -ENOMEM;
 +
 +	pp->cmd->code = PP_CMD_INFO;
++	/*
++	 * Core 0's slice of PSRAM (DT reserved-memory "core0-mem", 64 KB at 0x3dff0000): its display
++	 * engine keeps its pixel-mode plane there instead of its scarce internal SRAM - only once this
++	 * request says the reservation exists (an older kernel would hand those pages to programs).
++	 */
++	{
++		struct device_node *c0 = of_find_node_by_name(NULL, "core0-mem");
++		struct reserved_mem *r0 = c0 ? of_reserved_mem_lookup(c0) : NULL;
++
++		of_node_put(c0);
++		pp->cmd->flags = r0 && r0->base == 0x3dff0000 && r0->size >= 0x10000 ? PP_FLAG_CORE0MEM : 0;
++	}
 +	ret = pp_io(pp);
 +	if (ret || !pp->cmd->window) {
 +		dev_err(&pdev->dev, "core 0 has no MMU window (firmware without linux_mmu.c?)\n");

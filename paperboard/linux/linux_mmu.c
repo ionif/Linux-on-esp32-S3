@@ -24,6 +24,7 @@
 // IPC address 3, protocol like linux_flash.c: Linux first sends NULL and gets a command block back;
 // then it fills the block, sends it, waits for READY, sets its own READY and spins until DONE.
 #include "sdkconfig.h"
+#include <stdbool.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
@@ -66,6 +67,11 @@ struct esp32_ipc_mmu_cmd {
 };
 #define MMU_FLAG_NOWB 1u   // map: the page was free and is zeroed next; unmap: it is being freed
 #define MMU_FLAG_FAIL 2u   // test (Linux's fail_after): fail this request; a map maps (flags >> 8) pages first
+#define MMU_FLAG_CORE0MEM 4u   // INFO: Linux's DT reserves core0-mem (64 KB at 0x3dff0000) for core 0
+
+// Set when the running kernel's pool driver says core0-mem is reserved (pb_console.c puts the display
+// engine's pixel-mode plane there). RAM, so false again on every boot.
+bool g_linux_core0_mem;
 
 static uint32_t s_window, s_window_size;
 
@@ -94,6 +100,7 @@ static uint32_t mmu_do(volatile struct esp32_ipc_mmu_cmd* cmd)
 {
     uint32_t code = cmd->code, slot = cmd->slot, n = cmd->count;
     if (code == MMU_CMD_INFO) {
+        g_linux_core0_mem = (cmd->flags & MMU_FLAG_CORE0MEM) != 0;
         cmd->window = s_window;
         cmd->window_size = s_window_size;
         return s_window ? 0 : 1;

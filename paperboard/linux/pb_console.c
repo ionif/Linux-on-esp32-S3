@@ -4,6 +4,7 @@
 //  * boot/fallback: epdiy procedural DU updates, landscape (the original Paperboard path);
 //  * engine (default, takes over at boot before Linux starts): PaperBoy-style continuous scan with
 //    push state, portrait 68x27 console in a 480x432 window. See "Fast e-ink engine" below.
+#include "esp_mmu_map.h"
 #include <string.h>
 #include <stdio.h>
 #include "freertos/FreeRTOS.h"
@@ -937,11 +938,28 @@ static void e_gfx_apply(void) {
     ++gfx_shown;
     int64_t w=esp_timer_get_time()-gfx_sync_at;gfx_wait_us+=w;if(w>gfx_wait_max)gfx_wait_max=w;
 }
+// Core 0's slice of Linux's PSRAM (DT reserved-memory core0-mem, 64 KB at 0x3dff0000): the pixel-mode
+// plane eP (27 KB) lives there instead of internal SRAM, which it drove down to ~1 KB free. Same address
+// on both cores (shared MMU and data cache). Used only once the running kernel's pool driver has said
+// the reservation exists (linux_mmu.c, INFO request) - an older kernel would hand those pages to programs.
+#define CORE0_MEM_BASE 0x3dff0000u
+#define CORE0_MEM_SIZE 0x10000u
+extern bool g_linux_core0_mem;
+static unsigned e_planes_in_psram;
+static uint32_t* e_core0_slice(void) {
+    esp_paddr_t pa;mmu_target_t tgt;
+    if(!g_linux_core0_mem)return NULL;
+    if(esp_mmu_vaddr_to_paddr((void*)CORE0_MEM_BASE,&pa,&tgt)!=ESP_OK||tgt!=MMU_TARGET_PSRAM0)return NULL;
+    _Static_assert(E_PLANE*4<=CORE0_MEM_SIZE,"eP must fit in core0-mem");
+    e_planes_in_psram=1;
+    return (uint32_t*)CORE0_MEM_BASE;
+}
 static void pb_gfx(bool on) {   // IPC task: same task as the pixel packets, so ordering holds
     if(!e_on || on==e_gfx)return;
     if(!on){req_pad=0;gfx_ack=false;}   // the pad and acks belong to pixel mode
     if(on) {
         // Staging plane: allocated on first use and kept (freeing it could race the engine).
+        if(!eP)eP=e_core0_slice();   // Linux's reserved PSRAM slice, else internal SRAM
         if(!eP)eP=heap_caps_aligned_calloc(4,1,E_PLANE*4,MALLOC_CAP_INTERNAL|MALLOC_CAP_8BIT);
         if(eP)memset(eP,0,E_PLANE*4);
         gfx_commit=false;
