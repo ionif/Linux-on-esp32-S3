@@ -971,12 +971,10 @@ static void psram_slice_test(void) {
     psram_test_us=(uint32_t)(esp_timer_get_time()-t0);psram_test_bad=bad;psram_test_state=bad?3:2;
 }
 static uint32_t* e_core0_slice(void) {
-    esp_paddr_t pa;mmu_target_t tgt;
+    // Only Linux's word is needed: it runs, so its PSRAM mapping exists, and its DT reserves the slice.
+    // (esp_mmu_vaddr_to_paddr() here, with Linux running, hung core 0 until the watchdog reset it;
+    // linux_mmu.c only calls it while Linux is parked.)
     if(!g_linux_core0_mem)return NULL;
-    if(esp_mmu_vaddr_to_paddr((void*)CORE0_MEM_BASE,&pa,&tgt)!=ESP_OK||tgt!=MMU_TARGET_PSRAM0)return NULL;
-    // Core 0's cache bus must be enabled for this range (Linux's PSRAM is otherwise core 1's): without
-    // it the first access faulted and reset the chip. Same as linux_mmu.c does for the pool window.
-    cache_ll_l1_enable_bus(0,cache_ll_l1_get_bus(0,CORE0_MEM_BASE,CORE0_MEM_SIZE));
     _Static_assert(E_PLANE*4<=CORE0_MEM_SIZE,"eP must fit in core0-mem");
     e_planes_in_psram=1;
     return (uint32_t*)CORE0_MEM_BASE;
