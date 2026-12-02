@@ -948,6 +948,18 @@ static void e_gfx_apply(void) {
 #define CORE0_MEM_SIZE 0x10000u
 extern bool g_linux_core0_mem;
 static unsigned e_planes_in_psram;
+// TEMPORARY test (ESC]pbtest=1): core 0 writes and reads back the whole slice; result in pbmem.
+static volatile int psram_test_state;   // 0 not run, 1 running, 2 ok, 3 mismatch
+static volatile uint32_t psram_test_us, psram_test_bad;
+static void psram_slice_test(void) {
+    psram_test_state=1;
+    int64_t t0=esp_timer_get_time();
+    volatile uint32_t* w=(volatile uint32_t*)CORE0_MEM_BASE;
+    uint32_t bad=0;
+    for(unsigned i=0;i<CORE0_MEM_SIZE/4;++i)w[i]=0xa5a50000u^i;
+    for(unsigned i=0;i<CORE0_MEM_SIZE/4;++i)if(w[i]!=(0xa5a50000u^i))++bad;
+    psram_test_us=(uint32_t)(esp_timer_get_time()-t0);psram_test_bad=bad;psram_test_state=bad?3:2;
+}
 static uint32_t* e_core0_slice(void) {
     esp_paddr_t pa;mmu_target_t tgt;
     if(!g_linux_core0_mem)return NULL;
@@ -1087,6 +1099,8 @@ static void pb_mem_line(char* out,size_t n) {
              (unsigned)heap_caps_get_largest_free_block(in),(unsigned)heap_caps_get_free_size(MALLOC_CAP_DMA),
              (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_DMA),
              !eP?"-":e_planes_in_psram?"PSRAM":"SRAM",(int)esp_reset_reason());
+    if(len>0&&(size_t)len<n)len+=snprintf(out+len,n-len,"[psram test] state %d, %u us, %u bad words; linux says slice reserved: %d\r\n",
+             psram_test_state,(unsigned)psram_test_us,(unsigned)psram_test_bad,(int)g_linux_core0_mem);
     if(len<0||(size_t)len>=n)return;
     {   // MMU entries free in the hole Linux's boot leaves (0x100-0x17f) and in the page-pool window
         // (0x140-0x17f). esp_mm's own free count doesn't see init_linux_mmap's direct writes.
@@ -1142,6 +1156,7 @@ static bool pb_control(const uint8_t* d,size_t n) {
     else if(m>7 && !memcmp(p,"settle=",7)){int v=pb_num(d,11,n-1);e_settle_frames=v<0?0:v>1000?1000:v;}
     else if(m>5 && !memcmp(p,"scan=",5)){e_scan_idle=pb_num(d,9,n-1)!=0;if(e_task)xTaskNotifyGive(e_task);}
     else if(m>11 && !memcmp(p,"tidyframes=",11)){int v=pb_num(d,15,n-1);if(v>=1&&v<=30)e_tidy_frames=v;}
+    else if(m>5 && !memcmp(p,"test=",5)){if(g_linux_core0_mem)psram_slice_test();else psram_test_state=4;}
     else if(m>7 && !memcmp(p,"keepon=",7)){e_keep_on=pb_num(d,11,n-1)!=0;if(!e_keep_on && e_task)xTaskNotifyGive(e_task);}
     else if(m>4 && !memcmp(p,"gfx=",4))pb_gfx(pb_num(d,8,n-1)!=0);
     else if(m==4 && !memcmp(p,"sync",4))pb_gfx_sync();
