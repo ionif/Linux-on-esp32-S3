@@ -340,7 +340,7 @@ static void e_neutral_frame(void) {
 #define KB_HB (KB_H/2/8)
 #define KB_TOP 24
 #define KB_ROW_H 96
-#define KB_DRAW_FRAMES 6
+#define KB_DRAW_FRAMES 10   // balanced: the first half opposite (see kb_row)
 #define KB_KEY_FRAMES 4
 // Switching between the keyboard and the game pad first flashes the keyboard area white, black,
 // white (KB_FLASH_FRAMES each): the pad's large black buttons are not cleared by the
@@ -468,8 +468,11 @@ static void kb_row(int px,uint8_t* out) {
     }
     const uint8_t* row=kb_bmp[px/2];
     bool full=kb_full_frames>0;
-    // Balance: the first frames of a redraw (or key-tap redraw) push the opposite colour.
-    bool kick=full?kb_full_frames>KB_DRAW_FRAMES-e_kick_frames(KB_DRAW_FRAMES)
+    // Balance. A full redraw drives every keyboard pixel, changed or not, so with a short kick the
+    // unchanged background still got a net push one way on every redraw and greyed. Half the frames
+    // opposite, half toward the image: zero net drive on unchanged pixels; changed ones switch in the
+    // second half. A key-tap redraw inverts the whole key (every pixel changes): a short kick.
+    bool kick=full?(e_balance>0 && kb_full_frames>KB_DRAW_FRAMES/2)
                   :kb_rect_frames>KB_KEY_FRAMES-e_kick_frames(KB_KEY_FRAMES);
     for(int j=0;j<KB_H/8;++j) {               // 8 panel columns per step = 4 half-res bits
         uint8_t half=(uint8_t)((row[j>>1]>>((j&1)*4))&0x0f);
