@@ -48,3 +48,13 @@ No assembler range errors anywhere with the GCC limit: its estimate never let an
 through; the longest loop it kept is 166 bytes. It dropped 1 loop more than needed in mbedTLS
 (-O2, -O3) — the price of the margin. Note libcurl (-O2) and dropbear (-O3) also get relaxed loops:
 the bug is not only mbedTLS. (busybox, iptables, wpa_supplicant didn't run: script quoting.)
+
+## Whole images, same benchmark (tools/bench-image.sh), 2026-12-02
+
+| | gas expansion (a6490c1) | GCC limit + gas error (83eae08) |
+|---|---|---|
+| HTTPS handshake median (7, text.npr.org) | 0.55 s | 0.55 s |
+| Doom conversion in game / same frame x20 | 60.0 / 57.4 ms | 60.4 / 57.2 ms |
+| bignum 1024 / 2048 private (image's libmbedcrypto) | 182.9 / 1239 ms | 177.3 / 1230 ms |
+| userland relaxed loops | 1 (expanded, correct) | 0 |
+| rootfs | 7774208 B | 7774208 B |
