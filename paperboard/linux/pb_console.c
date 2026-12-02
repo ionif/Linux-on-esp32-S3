@@ -5,6 +5,8 @@
 //  * engine (default, takes over at boot before Linux starts): PaperBoy-style continuous scan with
 //    push state, portrait 68x27 console in a 480x432 window. See "Fast e-ink engine" below.
 #include "esp_mmu_map.h"
+#include "hal/cache_ll.h"
+#include "esp_system.h"
 #include <string.h>
 #include <stdio.h>
 #include "freertos/FreeRTOS.h"
@@ -950,6 +952,9 @@ static uint32_t* e_core0_slice(void) {
     esp_paddr_t pa;mmu_target_t tgt;
     if(!g_linux_core0_mem)return NULL;
     if(esp_mmu_vaddr_to_paddr((void*)CORE0_MEM_BASE,&pa,&tgt)!=ESP_OK||tgt!=MMU_TARGET_PSRAM0)return NULL;
+    // Core 0's cache bus must be enabled for this range (Linux's PSRAM is otherwise core 1's): without
+    // it the first access faulted and reset the chip. Same as linux_mmu.c does for the pool window.
+    cache_ll_l1_enable_bus(0,cache_ll_l1_get_bus(0,CORE0_MEM_BASE,CORE0_MEM_SIZE));
     _Static_assert(E_PLANE*4<=CORE0_MEM_SIZE,"eP must fit in core0-mem");
     e_planes_in_psram=1;
     return (uint32_t*)CORE0_MEM_BASE;
@@ -1077,10 +1082,11 @@ static void pb_heap_line(char* out,size_t n){if(n)out[0]=0;}
 #endif
 static void pb_mem_line(char* out,size_t n) {
     const uint32_t in=MALLOC_CAP_INTERNAL|MALLOC_CAP_8BIT;
-    int len=snprintf(out,n,"[mem] internal free=%u min=%u largest=%u dma free=%u largest=%u\r\n",
+    int len=snprintf(out,n,"[mem] internal free=%u min=%u largest=%u dma free=%u largest=%u; pixel plane in %s; last reset %d\r\n",
              (unsigned)heap_caps_get_free_size(in),(unsigned)heap_caps_get_minimum_free_size(in),
              (unsigned)heap_caps_get_largest_free_block(in),(unsigned)heap_caps_get_free_size(MALLOC_CAP_DMA),
-             (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_DMA));
+             (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_DMA),
+             !eP?"-":e_planes_in_psram?"PSRAM":"SRAM",(int)esp_reset_reason());
     if(len<0||(size_t)len>=n)return;
     {   // MMU entries free in the hole Linux's boot leaves (0x100-0x17f) and in the page-pool window
         // (0x140-0x17f). esp_mm's own free count doesn't see init_linux_mmap's direct writes.
