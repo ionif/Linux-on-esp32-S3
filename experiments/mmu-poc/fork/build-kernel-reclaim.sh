@@ -14,6 +14,11 @@ if ! patch -d "$kernel_dir" --force --dry-run -R -p1 < "$task_dir/reclaim.patch"
 fi
 patch -d "$kernel_dir" --forward --batch --dry-run -p1 < "$task_dir/quiet-trace.patch"
 patch -d "$kernel_dir" --forward --batch -p1 < "$task_dir/quiet-trace.patch"
+# pagepool-nommu-exec.patch edits lines inside pagepool-nommu.patch's hunk: take it off first (if a
+# previous build applied it) so the checks below see the tree they expect; it is applied again last.
+if patch -d "$kernel_dir" --force --dry-run -R -p1 < "$task_dir/pagepool-nommu-exec.patch" >/dev/null 2>&1; then
+    patch -d "$kernel_dir" --force --batch -R -p1 < "$task_dir/pagepool-nommu-exec.patch"
+fi
 # PaperS3: NOMMU program memory from the ESP32-S3 MMU page pool (driver: linux patch 07).
 if ! patch -d "$kernel_dir" --force --dry-run -R -p1 < "$task_dir/pagepool-nommu.patch" >/dev/null 2>&1; then
     patch -d "$kernel_dir" --forward --batch --dry-run -p1 < "$task_dir/pagepool-nommu.patch"
