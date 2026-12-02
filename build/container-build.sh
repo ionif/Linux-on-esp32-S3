@@ -64,20 +64,28 @@ toolchain() {
     make -j"$JOBS"
     ./ct-ng xtensa-esp32s3-linux-uclibcfdpic
     python3 "$repo/build/pin-toolchain.py" .config
-    # PaperS3: hardware loops stay on; binutils gets our fix for relaxed long loops in FDPIC code
-    # (experiments/toolchain/fdpic-long-loop: without it a loop body > 256 bytes ran once).
+    # PaperS3: hardware loops stay on. A loop body too long for the LOOP instruction was relaxed into
+    # code loading an absolute loop end that nothing relocates in FDPIC (the body ran once; see
+    # experiments/toolchain/fdpic-long-loop). GCC now keeps such loops as ordinary branches under FDPIC,
+    # and gas refuses them there instead of producing wrong code (alternatives/README.md compares this
+    # with our gas expansion, kept on the gas-loop-expansion branch).
     sed -i -e 's/^CT_PATCH_ORDER=.*/CT_PATCH_ORDER="bundled,local"/' .config
     grep -q '^CT_LOCAL_PATCH_DIR=' .config && sed -i "s|^CT_LOCAL_PATCH_DIR=.*|CT_LOCAL_PATCH_DIR=\"$repo/experiments/toolchain/ctng-patches\"|" .config \
         || echo "CT_LOCAL_PATCH_DIR=\"$repo/experiments/toolchain/ctng-patches\"" >> .config
     grep -qx 'CT_PATCH_ORDER="bundled,local"' .config
     CT_PREFIX="$PWD/builds" ./ct-ng build
     test -x builds/xtensa-esp32s3-linux-uclibcfdpic/bin/xtensa-esp32s3-linux-uclibcfdpic-gcc
-    # The patched gas must be in place: a too-long loop must get the FDPIC expansion (an `add` of the
-    # distance literal before `wsr.lend`). crosstool-NG deletes its extracted sources, so test it.
+    # Both patches must be in place; crosstool-NG deletes its extracted sources, so test the tools.
+    # gas: a too-long loop in FDPIC code is an error.
+    local t=builds/xtensa-esp32s3-linux-uclibcfdpic/bin/xtensa-esp32s3-linux-uclibcfdpic
     printf '\t.text\n\tloop a2, 1f\n\t.rept 150\n\t_addi a4, a4, 0\n\t.endr\n1:\tret\n' > /tmp/longloop-check.S
-    XTENSA_GNU_CONFIG="$base/xtensa-dynconfig/esp32s3.so" builds/xtensa-esp32s3-linux-uclibcfdpic/bin/xtensa-esp32s3-linux-uclibcfdpic-as /tmp/longloop-check.S -o /tmp/longloop-check.o
-    XTENSA_GNU_CONFIG="$base/xtensa-dynconfig/esp32s3.so" builds/xtensa-esp32s3-linux-uclibcfdpic/bin/xtensa-esp32s3-linux-uclibcfdpic-objdump -d /tmp/longloop-check.o \
-        | grep -B3 'wsr.lend' | grep -qE '\sadd\s'
+    if XTENSA_GNU_CONFIG="$base/xtensa-dynconfig/esp32s3.so" $t-as /tmp/longloop-check.S -o /tmp/longloop-check.o 2>/dev/null; then
+        echo "gas accepted a too-long FDPIC loop: binutils patch missing" >&2; return 1
+    fi
+    # GCC: a long loop body (stock GCC makes one relaxed hardware loop of it) gets no hardware loop.
+    XTENSA_GNU_CONFIG="$base/xtensa-dynconfig/esp32s3.so" $t-gcc -O2 -fbranch-count-reg \
+        -c "$repo/experiments/toolchain/fdpic-long-loop/tests/longloop-check.c" -o /tmp/longloop-check.o
+    test "$(XTENSA_GNU_CONFIG="$base/xtensa-dynconfig/esp32s3.so" $t-objdump -d /tmp/longloop-check.o | grep -cE '\sloop(gtz|nez)?\s')" = 0
 }
 
 rootfs_base() {

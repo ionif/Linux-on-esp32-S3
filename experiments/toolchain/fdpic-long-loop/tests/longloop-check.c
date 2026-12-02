@@ -1,0 +1,55 @@
+void f(unsigned *d, const unsigned *s, int n, unsigned k)
+{
+    for (int i = 0; i < n; ++i) {
+        unsigned x = s[i];
+        x = x * k + (x >> 1) + s[i + 0];
+        x = x * k + (x >> 2) + s[i + 1];
+        x = x * k + (x >> 3) + s[i + 2];
+        x = x * k + (x >> 4) + s[i + 3];
+        x = x * k + (x >> 5) + s[i + 4];
+        x = x * k + (x >> 6) + s[i + 0];
+        x = x * k + (x >> 7) + s[i + 1];
+        x = x * k + (x >> 1) + s[i + 2];
+        x = x * k + (x >> 2) + s[i + 3];
+        x = x * k + (x >> 3) + s[i + 4];
+        x = x * k + (x >> 4) + s[i + 0];
+        x = x * k + (x >> 5) + s[i + 1];
+        x = x * k + (x >> 6) + s[i + 2];
+        x = x * k + (x >> 7) + s[i + 3];
+        x = x * k + (x >> 1) + s[i + 4];
+        x = x * k + (x >> 2) + s[i + 0];
+        x = x * k + (x >> 3) + s[i + 1];
+        x = x * k + (x >> 4) + s[i + 2];
+        x = x * k + (x >> 5) + s[i + 3];
+        x = x * k + (x >> 6) + s[i + 4];
+        x = x * k + (x >> 7) + s[i + 0];
+        x = x * k + (x >> 1) + s[i + 1];
+        x = x * k + (x >> 2) + s[i + 2];
+        x = x * k + (x >> 3) + s[i + 3];
+        x = x * k + (x >> 4) + s[i + 4];
+        x = x * k + (x >> 5) + s[i + 0];
+        x = x * k + (x >> 6) + s[i + 1];
+        x = x * k + (x >> 7) + s[i + 2];
+        x = x * k + (x >> 1) + s[i + 3];
+        x = x * k + (x >> 2) + s[i + 4];
+        x = x * k + (x >> 3) + s[i + 0];
+        x = x * k + (x >> 4) + s[i + 1];
+        x = x * k + (x >> 5) + s[i + 2];
+        x = x * k + (x >> 6) + s[i + 3];
+        x = x * k + (x >> 7) + s[i + 4];
+        x = x * k + (x >> 1) + s[i + 0];
+        x = x * k + (x >> 2) + s[i + 1];
+        x = x * k + (x >> 3) + s[i + 2];
+        x = x * k + (x >> 4) + s[i + 3];
+        x = x * k + (x >> 5) + s[i + 4];
+        x = x * k + (x >> 6) + s[i + 0];
+        x = x * k + (x >> 7) + s[i + 1];
+        x = x * k + (x >> 1) + s[i + 2];
+        x = x * k + (x >> 2) + s[i + 3];
+        x = x * k + (x >> 3) + s[i + 4];
+        x = x * k + (x >> 4) + s[i + 0];
+        x = x * k + (x >> 5) + s[i + 1];
+        x = x * k + (x >> 6) + s[i + 2];
+        d[i] = x;
+    }
+}

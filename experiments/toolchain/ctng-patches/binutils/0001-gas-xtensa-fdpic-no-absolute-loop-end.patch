@@ -1,0 +1,93 @@
+--- a/gas/config/xtensa-relax.h
++++ b/gas/config/xtensa-relax.h
+@@ -171,6 +171,8 @@
+ extern TransitionTable *xg_build_widen_table (transition_cmp_fn);
+ 
+ extern bool xg_has_userdef_op_fn (OpType);
++/* Provided by the assembler: true when producing FDPIC output.  */
++extern bool xg_fdpic_p (void);
+ extern long xg_apply_userdef_op_fn (OpType, long);
+ 
+ enum flix_level
+--- a/gas/config/xtensa-relax.c
++++ b/gas/config/xtensa-relax.c
+@@ -296,8 +296,12 @@
+   {"l32i %at,%as,%imm | %at!=%as ? IsaUseConst16",
+    "const16 %at,HI16U(%imm); const16 %at,LOW16U(%imm); add %at,%at,%as; l32i %at,%at,0"},
+ 
++  /* Widening loops.  These load the loop end as an absolute address,
++     which nothing relocates in FDPIC code (the body would run once), so
++     they are not used for FDPIC: a loop body too long for the LOOP
++     instruction is an error there instead.  */
+   /* Widening loops with literals.  */
+-  {"loop %as,%label | %as!=1 ? IsaUseLoops ? IsaUseL32R",
++  {"loop %as,%label | %as!=1 ? IsaUseLoops ? IsaUseL32R ? no-IsaUseFDPIC",
+    "loop %as,%LABEL;"
+    "rsr.lend    %as;"		/* LEND */
+    "wsr.lbeg    %as;"		/* LBEG */
+@@ -309,7 +313,7 @@
+    "rsr.lcount    %as;"		/* LCOUNT */
+    "addi    %as, %as, 1;"
+    "LABEL"},
+-  {"loopgtz %as,%label | %as!=1 ? IsaUseLoops ? IsaUseL32R",
++  {"loopgtz %as,%label | %as!=1 ? IsaUseLoops ? IsaUseL32R ? no-IsaUseFDPIC",
+    "beqz    %as,%label;"
+    "bltz    %as,%label;"
+    "loopgtz %as,%LABEL;"
+@@ -323,7 +327,7 @@
+    "rsr.lcount    %as;"		/* LCOUNT */
+    "addi    %as, %as, 1;"
+    "LABEL"},
+-  {"loopnez %as,%label | %as!=1 ? IsaUseLoops ? IsaUseL32R",
++  {"loopnez %as,%label | %as!=1 ? IsaUseLoops ? IsaUseL32R ? no-IsaUseFDPIC",
+    "beqz     %as,%label;"
+    "loopnez %as,%LABEL;"
+    "rsr.lend    %as;"		/* LEND */
+@@ -338,7 +342,7 @@
+    "LABEL"},
+ 
+   /* Widening loops with const16.  */
+-  {"loop %as,%label | %as!=1 ? IsaUseLoops ? IsaUseConst16",
++  {"loop %as,%label | %as!=1 ? IsaUseLoops ? IsaUseConst16 ? no-IsaUseFDPIC",
+    "loop %as,%LABEL;"
+    "rsr.lend    %as;"		/* LEND */
+    "wsr.lbeg    %as;"		/* LBEG */
+@@ -349,7 +353,7 @@
+    "rsr.lcount    %as;"		/* LCOUNT */
+    "addi    %as, %as, 1;"
+    "LABEL"},
+-  {"loopgtz %as,%label | %as!=1 ? IsaUseLoops ? IsaUseConst16",
++  {"loopgtz %as,%label | %as!=1 ? IsaUseLoops ? IsaUseConst16 ? no-IsaUseFDPIC",
+    "beqz    %as,%label;"
+    "bltz    %as,%label;"
+    "loopgtz %as,%LABEL;"
+@@ -362,7 +366,7 @@
+    "rsr.lcount    %as;"		/* LCOUNT */
+    "addi    %as, %as, 1;"
+    "LABEL"},
+-  {"loopnez %as,%label | %as!=1 ? IsaUseLoops ? IsaUseConst16",
++  {"loopnez %as,%label | %as!=1 ? IsaUseLoops ? IsaUseConst16 ? no-IsaUseFDPIC",
+    "beqz     %as,%label;"
+    "loopnez %as,%LABEL;"
+    "rsr.lend    %as;"		/* LEND */
+@@ -1575,6 +1579,8 @@
+ 		 && produce_flix == FLIX_ALL);
+ 	  else if (!strcmp (option_name, "Booleans"))
+ 	    option_available = (XCHAL_HAVE_BOOLEANS == 1);
++	  else if (!strcmp (option_name, "FDPIC"))
++	    option_available = xg_fdpic_p ();
+ 	  else
+ 	    as_warn (_("invalid configuration option '%s' in transition rule '%s'"),
+ 		     req_or_option->option_name, from_string);
+--- a/gas/config/tc-xtensa.c
++++ b/gas/config/tc-xtensa.c
+@@ -651,6 +651,9 @@
+ static bool opt_linkrelax = true;
+ static bool xtensa_fdpic = DEFAULT_FDPIC;
+ 
++/* For the relaxation tables (xtensa-relax.c).  */
++bool xg_fdpic_p (void) { return xtensa_fdpic; }
++
+ /* When workaround_short_loops is TRUE, all loops with early exits must
+    have at least 3 instructions.  workaround_all_short_loops is a modifier
+    to the workaround_short_loop flag.  In addition to the

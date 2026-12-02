@@ -1,4 +1,13 @@
-# Xtensa FDPIC: relaxed long `loop`s (binutils fix)
+# Xtensa FDPIC: relaxed long `loop`s
+
+**In use (since 2026-12-02): GCC + gas error**, not the gas expansion described below. GCC keeps loop
+bodies estimated over 224 bytes as ordinary branch loops under FDPIC
+(`../ctng-patches/gcc/0001-gcc-xtensa-fdpic-loop-length.patch`), and gas refuses a too-long loop in
+FDPIC code instead of emitting the absolute loop end
+(`../ctng-patches/binutils/0001-gas-xtensa-fdpic-no-absolute-loop-end.patch`). Correct, 1-3% faster
+on mbedTLS bignum and a much smaller change: see `alternatives/README.md`. The gas expansion below
+works too (tested on the board) and is kept on the `gas-loop-expansion` branch; its advantage is that
+long loops in hand-written assembly work instead of failing to assemble.
 
 **Bug.** When a zero-overhead `loop` body is longer than the instruction's 8-bit end offset, gas
 relaxes it into `loop; rsr.lend; wsr.lbeg; l32r <literal>; wsr.lend; ...` where the literal is the
