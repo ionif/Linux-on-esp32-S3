@@ -1,0 +1,82 @@
+--- a/drivers/tty/serial/esp32_acm.c
++++ b/drivers/tty/serial/esp32_acm.c
+@@ -12,7 +12,9 @@
+ #include <linux/reset.h>
+ #include <linux/serial_core.h>
+ #include <linux/slab.h>
++#include <linux/syscalls.h>
+ #include <linux/tty_flip.h>
++#include <linux/workqueue.h>
+ #include <asm/serial.h>
+ 
+ #define DRIVER_NAME	"esp32s3-acm"
+@@ -99,8 +101,61 @@
+ 	int_ena = esp32s3_acm_read(port, USB_SERIAL_JTAG_INT_ENA_REG);
+ 	int_ena &= ~USB_SERIAL_JTAG_SERIAL_IN_EMPTY_INT_ENA;
+ 	esp32s3_acm_write(port, USB_SERIAL_JTAG_INT_ENA_REG, int_ena);
++}
++
++/*
++ * PaperS3: the host's flash tool sends ESC ] papers3-download BEL to restart the board into the
++ * ROM's USB download mode. It is matched here, before the tty layer, so it works whatever program
++ * owns the console (the panel mirrors the USB login, so a full-screen program there also owns it)
++ * and even when that program has stopped reading. The bytes still reach the tty afterwards.
++ * The request goes to core 0 (it turns the panel's high voltage off, then resets); if core 0 has
++ * not reset the chip within 3 s, Linux sets the same force-download flag and resets it itself.
++ */
++static const char esp32s3_acm_magic[] = "\033]papers3-download\007";
++static unsigned int esp32s3_acm_magic_pos;
++int (*esp32s3_acm_download_hook)(void);
++EXPORT_SYMBOL_GPL(esp32s3_acm_download_hook);
++
++#define ESP32S3_RTC_CNTL_BASE			0x60008000
++#define ESP32S3_RTC_CNTL_OPTIONS0_REG		0x000
++#define ESP32S3_RTC_CNTL_SW_SYS_RST		BIT(31)
++#define ESP32S3_RTC_CNTL_OPTION1_REG		0x12c
++#define ESP32S3_RTC_CNTL_FORCE_DOWNLOAD_BOOT	BIT(0)
++
++static void esp32s3_acm_download(struct work_struct *work)
++{
++	int (*hook)(void) = READ_ONCE(esp32s3_acm_download_hook);
++	void __iomem *rtc;
++	int ret = -ENODEV;
++
++	pr_notice(DRIVER_NAME ": download mode requested by the host\n");
++	ksys_sync();	/* /etc and /home are JFFS2 on flash */
++	if (hook)
++		ret = hook();
++	if (!ret)
++		msleep(3000);
++	pr_warn(DRIVER_NAME ": core 0 did not restart (%d); resetting from Linux\n", ret);
++	rtc = ioremap(ESP32S3_RTC_CNTL_BASE, 0x200);
++	if (!rtc)
++		return;
++	writel(ESP32S3_RTC_CNTL_FORCE_DOWNLOAD_BOOT, rtc + ESP32S3_RTC_CNTL_OPTION1_REG);
++	writel(readl(rtc + ESP32S3_RTC_CNTL_OPTIONS0_REG) | ESP32S3_RTC_CNTL_SW_SYS_RST,
++	       rtc + ESP32S3_RTC_CNTL_OPTIONS0_REG);
+ }
++static DECLARE_WORK(esp32s3_acm_download_work, esp32s3_acm_download);
+ 
++static void esp32s3_acm_match_magic(u8 c)
++{
++	if (c == (u8)esp32s3_acm_magic[esp32s3_acm_magic_pos])
++		++esp32s3_acm_magic_pos;
++	else
++		esp32s3_acm_magic_pos = c == (u8)esp32s3_acm_magic[0];
++	if (esp32s3_acm_magic_pos == sizeof(esp32s3_acm_magic) - 1) {
++		esp32s3_acm_magic_pos = 0;
++		schedule_work(&esp32s3_acm_download_work);
++	}
++}
++
+ static void esp32s3_acm_rxint(struct uart_port *port)
+ {
+ 	struct tty_port *tty_port = &port->state->port;
+@@ -117,6 +172,7 @@
+ 		u32 rx = esp32s3_acm_read(port, USB_SERIAL_JTAG_EP1_REG);
+ 
+ 		++port->icount.rx;
++		esp32s3_acm_match_magic(rx);
+ 		tty_insert_flip_char(tty_port, rx, TTY_NORMAL);
+ 	}
+ 	spin_unlock_irqrestore(&port->lock, flags);
