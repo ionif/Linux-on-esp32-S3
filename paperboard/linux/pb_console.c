@@ -185,6 +185,10 @@ static bool e_shown_valid;
 RTC_NOINIT_ATTR static uint32_t e_crumb_magic, e_crumb_step;
 static int64_t e_started_us;
 static void e_crumb(uint32_t step){e_crumb_magic=E_CRUMB_MAGIC;e_crumb_step=step;}
+// TEMPORARY: where core 0 is when the PSRAM-plane hang hits (survives the watchdog reset).
+RTC_NOINIT_ATTR static uint32_t dbg_magic, dbg_step;
+static uint32_t dbg_last_step;
+#define DBG(s) do{dbg_magic=0x44424721u;dbg_step=(s);}while(0)
 
 static void e_build_luts(void) {
     for(int v=0;v<256;++v) {
@@ -574,6 +578,7 @@ static int kb_hit(int tx,int ty) {   // touch (portrait) coordinates -> key inde
 }
 static bool e_frame(void) {   // returns whether any row carried a real change
     int64_t t0=esp_timer_get_time();
+    DBG(40);
     unsigned rows=0;int k=0;bool changed=false;
     e_frame_start();
     for(int r=0;r<E_WROWS;++r) {
@@ -597,6 +602,7 @@ static bool e_frame(void) {   // returns whether any row carried a real change
     if(kb_flash>0)--kb_flash;
     else{if(kb_full_frames>0)--kb_full_frames;if(kb_rect_frames>0)--kb_rect_frames;}
     e_frame_us=esp_timer_get_time()-t0;e_rows_last=rows;++e_frames;
+    DBG(41);
     return changed;
 }
 // Push the whole window to one color for n frames (code 0x55 black, 0xAA white).
@@ -904,6 +910,7 @@ static bool pb_pixels(const uint8_t* d,size_t n) {
     if(!nb || n-10<(size_t)nc*nb || (yb+nb)*8>E_WCOLS || x0+nc>E_WROWS){++gfx_bad;return true;}
     bool direct=!eP||gfx_pix;   // per-pixel drive (or no SRAM for staging): straight into eT
     uint32_t* plane=direct?eT:eP;
+    DBG(20);
     for(unsigned i=0;i<nc;++i,p+=nb) {
         int px=(int)(x0+i), r=(e_rot&1)?(E_WROWS-1-px):px;
         uint8_t* row=(uint8_t*)plane+r*E_SW*4;
@@ -917,6 +924,7 @@ static bool pb_pixels(const uint8_t* d,size_t n) {
         ++gfx_cols;
     }
     ++gfx_pkts;
+    DBG(21);
     if(direct && e_task)xTaskNotifyGive(e_task);
     return true;
 }
@@ -932,10 +940,12 @@ static void e_gfx_apply(void) {
     for(int r=0;r<E_WROWS;++r)if(e_dirty[r]||e_rowcnt[r])return;
     gfx_commit=false;
     bool changed=false;
+    DBG(30);
     for(int r=0;r<E_WROWS;++r) {
         uint32_t *src=eP+r*E_SW, *dst=eT+r*E_SW;
         if(memcmp(src,dst,E_SW*4)){memcpy(dst,src,E_SW*4);e_dirty[r]=1;changed=true;}
     }
+    DBG(31);
     if(gfx_ack)kb_emit(changed?"\033G!":"\033G.",3);
     ++gfx_shown;
     int64_t w=esp_timer_get_time()-gfx_sync_at;gfx_wait_us+=w;if(w>gfx_wait_max)gfx_wait_max=w;
@@ -973,17 +983,21 @@ static uint32_t* e_core0_slice(void) {
 }
 static void pb_gfx(bool on) {   // IPC task: same task as the pixel packets, so ordering holds
     if(!e_on || on==e_gfx)return;
+    DBG(on?10:15);
     if(!on){req_pad=0;gfx_ack=false;}   // the pad and acks belong to pixel mode
     if(on) {
         // Staging plane: allocated on first use and kept (freeing it could race the engine).
         if(!eP)eP=e_core0_slice();   // Linux's reserved PSRAM slice, else internal SRAM
+        DBG(11);
         if(!eP)eP=heap_caps_aligned_calloc(4,1,E_PLANE*4,MALLOC_CAP_INTERNAL|MALLOC_CAP_8BIT);
         if(eP)memset(eP,0,E_PLANE*4);
+        DBG(12);
         gfx_commit=false;
         gfx_pix=e_pix_wanted && eP;
         memset(eT,0,E_PLANE*4);for(int r=0;r<E_WROWS;++r)e_dirty[r]=1;
     }
     e_gfx=on;
+    DBG(on?13:16);
     // Back to the terminal: a full clean first (white, black, white). Pixel mode's fast-changing
     // dither leaves the window gray, which the terminal's 4-push redraw does not clear.
     if(!on){req_term_redraw=true;req_clear=true;}
@@ -1099,8 +1113,8 @@ static void pb_mem_line(char* out,size_t n) {
              (unsigned)heap_caps_get_largest_free_block(in),(unsigned)heap_caps_get_free_size(MALLOC_CAP_DMA),
              (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_DMA),
              !eP?"-":e_planes_in_psram?"PSRAM":"SRAM",(int)esp_reset_reason());
-    if(len>0&&(size_t)len<n)len+=snprintf(out+len,n-len,"[psram test] state %d, %u us, %u bad words; linux says slice reserved: %d\r\n",
-             psram_test_state,(unsigned)psram_test_us,(unsigned)psram_test_bad,(int)g_linux_core0_mem);
+    if(len>0&&(size_t)len<n)len+=snprintf(out+len,n-len,"[psram test] state %d, %u us, %u bad words; linux says slice reserved: %d; last step before reset %u\r\n",
+             psram_test_state,(unsigned)psram_test_us,(unsigned)psram_test_bad,(int)g_linux_core0_mem,(unsigned)dbg_last_step);
     if(len<0||(size_t)len>=n)return;
     {   // MMU entries free in the hole Linux's boot leaves (0x100-0x17f) and in the page-pool window
         // (0x140-0x17f). esp_mm's own free count doesn't see init_linux_mmap's direct writes.
@@ -1348,6 +1362,8 @@ static void touch_test_init(void) {
 #endif
 }
 void pb_console_init(void) {
+    if(dbg_magic==0x44424721u)dbg_last_step=dbg_step;   // TEMPORARY (PSRAM-plane hang)
+    dbg_magic=0;
     // Must run on core 0 BEFORE linux_boot takes over core 1. No external-RAM malloc.
     configASSERT(xPortGetCoreID()==0);
     // PaperS3: no software VCOM (fixed in hardware). Boot renderer at 5 MHz (Paperboard default);
