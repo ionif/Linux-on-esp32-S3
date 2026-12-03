@@ -10,6 +10,10 @@ which is based on [paulneja's Linux-on-esp32-S3](https://github.com/paulneja/Lin
 Zhang's [PaperBoy](https://gitlab.com/zephray/paperboy) (MIT), including its fast drive, the
 PaperS3's pin map and the power sequence; [E-paper panel](#e-paper-panel) lists what was changed.
 
+This port was vibe-coded: most of the code, debugging and documentation was done by an AI coding
+assistant (Claude Code), while I directed the work and tested it on the board. Expect rough edges,
+and read the code before relying on it.
+
 ## What works
 
 - A portrait terminal on the panel, 68 or 80 columns (`termwidth 68|80`), with an on-screen touch
@@ -113,7 +117,8 @@ From paulneja's and svermigo's work, unchanged here:
 
 Limits:
 
-- 8 MB of RAM, and no memory protection between processes (`fork()` copies memory, there is no MMU).
+- 8 MB of PSRAM, of which Linux gets about 6 MB, and no memory protection between processes
+  (`fork()` copies memory, there is no MMU).
 - Only Xtensa FDPIC binaries run.
 - `/etc` and `/home` are JFFS2 on flash, and heavy writes can get very slow.
 - The root filesystem is read-only cramfs, run straight from flash.
@@ -144,7 +149,7 @@ What was changed:
 
 - **Memory.** PaperBoy keeps a 4-bit counter for each pixel. Here the image and its push state
   are 1-bit planes, three in the terminal (79 KB in core 0's internal RAM) and four in pixel mode
-  (105 KB), against about 130 KB for PaperBoy's layout over the same window. The planes are worked
+  (105 KB), against about 127 KB for PaperBoy's layout over the same window. The planes are worked
   on 32 pixels at a time, and only rows with pending changes are computed.
 - **Power.** Frames run only while something changes, and the panel powers down after 1 s idle.
   PaperBoy scans neutral frames all the time; `ESC ] pbscan=1 BEL` turns that back on.
