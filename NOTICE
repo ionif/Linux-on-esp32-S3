@@ -106,3 +106,24 @@ component below remains additionally available under its own original license.
    authorities). The Mozilla store is distributed under the Mozilla Public
    License 2.0. See https://wiki.mozilla.org/CA
 ================================================================================
+7. PaperS3 additions
+
+   paperboard/epdiy/      — epdiy e-paper driver library, LGPL-3.0
+                            (paperboard/epdiy/LICENSE), Valentin Roland and contributors,
+                            https://github.com/vroland/epdiy
+   paperboard/linux/pb_console.c
+                          — the fast e-ink engine is adapted from Wenting Zhang's PaperBoyS3,
+                            MIT license; the copyright and permission notice is reproduced
+                            in the file.
+   paperboard/doom/       — a port of doomgeneric (GPLv2), fetched at a pinned commit and
+                            patched at build time; the image carries its license under
+                            /usr/share/licenses/doomgeneric. No Doom game data (WAD) is
+                            included.
+   paperboard/browser/fonts.h
+                          — glyphs rendered from Noto Sans and Noto Sans Mono, SIL Open Font
+                            License 1.1 (paperboard/browser/LICENSE_OFL.txt; installed as
+                            /usr/share/licenses/noto-fonts/OFL.txt).
+   paperboard/browser/roots.pem
+                          — a subset of the Mozilla CA Certificate Store (see section 6),
+                            Mozilla Public License 2.0.
+================================================================================
