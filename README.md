@@ -69,8 +69,9 @@ What we changed:
 - **DC pin.** The i80 bus wants a DC pin that the panel doesn't have. PaperBoy passes GPIO 49,
   which doesn't exist on the ESP32-S3 (a likely boot-loop cause on older ESP-IDF), so we pass
   GPIO 47, the unused microSD CS pin.
-- **Ours entirely:** the portrait terminal (68 or 80 columns), the on-screen keyboard and game pad,
-  and the runtime controls (`ESC ] pb… BEL`, listed at the top of `pb_console.c`).
+
+New in this port: the portrait terminal (68 or 80 columns), the on-screen keyboard and game pad,
+and the runtime controls (`ESC ] pb… BEL`, listed at the top of `pb_console.c`).
 
 ## Build
 
