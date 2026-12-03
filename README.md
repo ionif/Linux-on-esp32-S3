@@ -142,8 +142,10 @@ From Wenting Zhang's [PaperBoy](https://gitlab.com/zephray/paperboy) (MIT; the n
 
 What was changed:
 
-- **Memory.** The push state is two bit planes (54 KB in core 0's internal RAM), worked on 32
-  pixels at a time, and only rows with pending changes are computed.
+- **Memory.** PaperBoy keeps a 4-bit counter for each pixel. Here the image and its push state
+  are 1-bit planes, three in the terminal (79 KB in core 0's internal RAM) and four in pixel mode
+  (105 KB), against about 130 KB for PaperBoy's layout over the same window. The planes are worked
+  on 32 pixels at a time, and only rows with pending changes are computed.
 - **Power.** Frames run only while something changes, and the panel powers down after 1 s idle.
   PaperBoy scans neutral frames all the time; `ESC ] pbscan=1 BEL` turns that back on.
 - **Balanced drive.** A pixel starting a change is first pushed the opposite way for a frame or two,
