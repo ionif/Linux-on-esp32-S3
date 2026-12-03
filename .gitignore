@@ -1,2 +1,5 @@
 build-output/
 __pycache__/
+/build-output
+tools/.venv/
+tools/.flashed

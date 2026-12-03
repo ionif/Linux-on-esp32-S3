@@ -432,3 +432,11 @@ That release's patch/clone flow was reproduced against fresh clones, and the ful
 multi-hour compile has been run inside the container with the result booting on
 hardware. That first claim was made here once before it was true; it is not
 being made again without a booting board behind it.
+
+## Debugging kernel memory (PaperS3)
+
+To see what holds slab memory (`/proc/slabinfo` and per-cache statistics), set
+`CONFIG_SLUB_DEBUG=y` in `new-files/board/espressif/esp32s3/devkit_c1_16m_linux.config` (it is
+`# CONFIG_SLUB_DEBUG is not set` normally) and build with `tools/papers3 build --kernel`. Without a
+`slub_debug=` boot option this adds statistics only, no poisoning or red zones. It costs memory, so
+don't ship it.

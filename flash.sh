@@ -2,7 +2,7 @@
 set -eu
 
 DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
-IMG="$DIR/images"
+IMG=""
 PORT=""
 ERASE=0
 PARTS=0
@@ -11,11 +11,11 @@ usage() {
 	cat <<'EOF'
 Usage: ./flash.sh [-p PORT] [--images DIR] [--parts] [--erase]
 
-Requires Python 3 and esptool. Images come from images/ beside this script
-unless --images points somewhere else, such as a build-output artifacts
-directory.
+Requires Python 3 and esptool. Images come from the newest
+build-output/*/artifacts directory beside this script unless --images points
+somewhere else.
   -p, --port PORT  Serial/COM adapter (otherwise autodetected)
-  --images DIR     Read the images from DIR instead of images/
+  --images DIR     Read the images from DIR (a build's artifacts directory)
   --parts          Write separate images; preserve /home unless --erase is used
   --erase          Erase the entire chip before writing; destroys all board data
   -h, --help       Show this help
@@ -40,6 +40,11 @@ while [ $# -gt 0 ]; do
 	esac
 done
 
+if [ -z "$IMG" ]; then
+	IMG=$(ls -td "$DIR"/build-output/*/artifacts 2>/dev/null | head -1 || true)
+	[ -n "$IMG" ] || { echo "error: no build found in build-output/; build first or pass --images DIR" >&2; exit 1; }
+	echo "Using images from $IMG"
+fi
 command -v python3 >/dev/null 2>&1 || { echo "error: Python 3 is required" >&2; exit 1; }
 CSV="$DIR/new-files/esp-hosted/network_adapter/partition_table.esp32s3.16m8r"
 OFFSETS=$(python3 - "$IMG" "$CSV" "$PARTS" "$ERASE" <<'PY'

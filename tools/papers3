@@ -1,0 +1,113 @@
+#!/usr/bin/env bash
+# PaperS3 dev loop. Run from anywhere.
+#
+#   papers3 build [--fast|--kernel]   build HEAD of the repo on macOS (build/build-in-volume.sh has the modes)
+#   papers3 flash [DIR] [--all] [--wipe-etc] [--wipe-home]
+#        Flash the newest build in $PAPERS3_OUT (default build-output/; or DIR). Writes only partitions whose image changed since the
+#        last flash from this tool (state in tools/.flashed). /etc and /home are kept unless asked —
+#        they hold Wi-Fi config, the root password and ~/.shell. --all writes everything once.
+#        Hands-off: if the board is running Linux it is put into download mode by a byte sequence the
+#        USB console driver watches for (kernel patch 08; works under full-screen programs too), or
+#        `download-mode` on older kernels; if it is already in download mode (long-press until the red
+#        LED blinks) that works too. After flashing, esptool restarts it (watchdog reset) and the tool
+#        waits for the prompt. The side button still works: long-press = download mode, click = boot.
+#   papers3 boot                      print the boot reminder, then wait for boot to finish
+#   papers3 log [SECONDS] [FILE]      capture the USB console
+#   papers3 run 'cmd' ['cmd' ...]     run commands on the device's root shell and print the output
+#   papers3 push LOCAL REMOTE         copy a file to the device over USB (SHA-1 checked)
+set -euo pipefail
+here=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
+repo=$(cd "$here/.." && pwd)
+out_root=${PAPERS3_OUT:-$repo/build-output}   # where build/build-in-volume.sh puts builds
+state=$here/.flashed
+venv=$here/.venv
+py() {
+	if [ ! -x "$venv/bin/python3" ]; then
+		/usr/bin/python3 -m venv "$venv" >/dev/null && "$venv/bin/pip" install -q --disable-pip-version-check pyserial >/dev/null
+	fi
+	"$venv/bin/python3" -I "$here/serial_tool.py" "$@"
+}
+port() { ls /dev/cu.usbmodem* 2>/dev/null | head -1; }
+# Is the ROM download mode on USB (esptool answers)?
+in_rom() { local p; p=$(port); [ -n "$p" ] && esptool --chip esp32s3 --port "$p" --before no-reset --after no-reset read-mac >/dev/null 2>&1; }
+
+cmd=${1:-}; shift || true
+case "$cmd" in
+build)
+	exec "$repo/build/build-in-volume.sh" "$@" "$repo" ;;
+flash)
+	dir=""; all=0; wipe_etc=0; wipe_home=0
+	for a in "$@"; do
+		case "$a" in
+			--all) all=1 ;; --wipe-etc) wipe_etc=1 ;; --wipe-home) wipe_home=1 ;;
+			*) dir=$a ;;
+		esac
+	done
+	[ -n "$dir" ] || dir=$(ls -td "$out_root"/*/ | head -1)
+	art=${dir%/}/artifacts
+	[ -f "$art/SHA256SUMS" ] || { echo "no artifacts in $art" >&2; exit 1; }
+	p=$(port); [ -n "$p" ] || { echo "PaperS3 not on USB (download mode?)" >&2; exit 1; }
+	# offset file partition
+	parts="0x0 bootloader.bin boot
+0x8000 partition-table.bin ptable
+0x10000 network_adapter.bin firmware
+0x140000 xipImage kernel
+0x540000 rootfs.cramfs rootfs
+0xd0000 etc.jffs2 etc
+0xcc0000 home.jffs2 home"
+	touch "$state"
+	args=(); names=()
+	while read -r off file name; do
+		sum=$(shasum -a 256 "$art/$file" | cut -d' ' -f1)
+		prev=$(grep "^$name " "$state" | cut -d' ' -f2 || true)
+		want=0
+		case "$name" in
+			etc) [ $wipe_etc = 1 ] && want=1 ;;
+			home) [ $wipe_home = 1 ] && want=1 ;;
+			*) { [ $all = 1 ] || [ "$sum" != "$prev" ]; } && want=1 ;;
+		esac
+		if [ "$name" = etc ] || [ "$name" = home ]; then
+			[ $want = 0 ] && [ "$sum" != "$prev" ] && [ -n "$prev" ] &&
+				echo "note: $name image changed but is kept (use --wipe-$name to reset it to the build's defaults)"
+		fi
+		[ $want = 1 ] && { args+=("$off" "$art/$file"); names+=("$name:$sum"); }
+	done <<< "$parts"
+	if [ ${#args[@]} = 0 ]; then echo "nothing changed since the last flash"; exit 0; fi
+	# Ask for download mode with the byte sequence the USB console driver watches for (kernel patch
+	# 08): it works whatever program owns the console (the panel mirrors the USB login, so a full-screen
+	# program there owns it too). Sent first, before any esptool probe, so esptool's sync bytes never
+	# land in a running program. The ROM ignores it, so it is harmless if the board is already there.
+	py download
+	sleep 1
+	ok=0
+	for _ in $(seq 1 20); do in_rom && { ok=1; break; }; sleep 0.5; done
+	if [ $ok = 0 ] && [ "$(py probe)" = linux ]; then
+		echo "no answer to the sequence (kernel without patch 08?): typing download-mode"
+		py send 'download-mode'
+		sleep 2   # the command sleeps 1 s before restarting; don't feed esptool's sync bytes to the shell
+		for _ in $(seq 1 40); do in_rom && { ok=1; break; }; sleep 0.5; done
+	fi
+	[ $ok = 1 ] || { echo "board did not enter download mode (long-press the side button, then rerun)" >&2; exit 1; }
+	p=$(port)
+	printf 'flashing:'; for n in "${names[@]}"; do printf ' %s' "${n%%:*}"; done; echo " -> $p"
+	esptool --chip esp32s3 --port "$p" --before no-reset --after no-reset write-flash \
+		--flash-mode dio --flash-size 16MB --flash-freq 80m "${args[@]}" 2>&1 | tr '\r' '\n' | grep -E 'Wrote|Hash|ERROR'
+	# The last step restarts the chip (watchdog reset): it boots normally whether download mode came
+	# from download-mode or the button (tested 2026-11-30).
+	esptool --chip esp32s3 --port "$p" --before no-reset --after watchdog-reset verify-flash \
+		--flash-mode dio --flash-size 16MB --flash-freq 80m "${args[@]}" 2>&1 | tr '\r' '\n' | grep -E 'Verification|ERROR|differ'
+	for n in "${names[@]}"; do
+		k=${n%%:*}; v=${n#*:}
+		grep -v "^$k " "$state" > "$state.tmp" || true
+		echo "$k $v" >> "$state.tmp"; mv "$state.tmp" "$state"
+	done
+	echo "done; booting..."
+	py wait-boot 150 || echo "no prompt yet: single-click the side button to boot" >&2 ;;
+boot)
+	echo "Single-click the side button to boot; waiting..."
+	py wait-boot 150 ;;
+log)  py log "${1:-60}" "${2:-}" ;;
+run)  py run "$@" ;;
+push) py push "$@" ;;
+*)    sed -n '2,21p' "$0"; exit 1 ;;
+esac

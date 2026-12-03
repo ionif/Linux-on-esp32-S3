@@ -6,9 +6,6 @@ handling Wi-Fi, flash and the 4.7" e-paper panel. This is a port of
 [paulneja/Linux-on-esp32-S3](https://github.com/paulneja/Linux-on-esp32-S3). The parts that
 come from them are summarised under [Base system](#base-system).
 
-**The images in `images/` and `web-installer/` are upstream Paperboard builds. They don't drive
-the PaperS3's panel.** Build the PaperS3 image from source as described below.
-
 ## What works
 
 - A portrait terminal on the panel, 68 or 80 columns (`termwidth 68|80`), with an on-screen touch
@@ -43,9 +40,11 @@ On a Linux host with Docker, as a regular user:
 JOBS=8 bash build/reproduce.sh
 ```
 
-This builds the toolchain, kernel, ESP-IDF firmware and userland from source, and needs a lot of
-time and disk space (see [the build pipeline](build/README.md)). The result is in
-`build-output/reproduce.XXXXXX/artifacts/`.
+On macOS with Docker Desktop, use `build/build-in-volume.sh` instead. It runs the same build inside
+a Docker volume (macOS's case-insensitive file system breaks the toolchain build), and with
+`--fast` or `--kernel` it rebuilds only what changed. Either way this builds the toolchain,
+kernel, ESP-IDF firmware and userland from source, and the first build takes a lot of time and
+disk space (see [the build pipeline](build/README.md)). Results go to `build-output/`.
 
 ## Flash
 
@@ -54,16 +53,31 @@ The PaperS3's console is the ESP32-S3's own USB port (on a Mac it shows up as
 to enter download mode, then:
 
 ```sh
-./flash.sh -p /dev/cu.usbmodemXXXX --images build-output/reproduce.XXXXXX/artifacts
+./flash.sh -p /dev/cu.usbmodemXXXX
 ```
 
-**This writes the whole chip, including `/etc` and `/home`.** Click the side button to boot
-afterwards if it doesn't restart by itself.
+This flashes the newest build in `build-output/` (or pass `--images DIR`). **It writes the whole
+chip, including `/etc` and `/home`.** Click the side button to boot afterwards if it doesn't
+restart by itself.
 
 Once Linux is running, the board can be put into download mode without touching it: run
 `download-mode` on the board, or send the byte sequence `ESC ] papers3-download BEL` to the USB
 console. The USB console driver acts on that sequence whatever program is running, so flashing
 works even with Doom or the browser open.
+
+## Development tools
+
+`tools/papers3` wraps the edit-build-flash loop (macOS; needs Docker, esptool and Python 3):
+
+```sh
+tools/papers3 build --fast            # or --kernel, or no option for a clean build
+tools/papers3 flash                   # hands-off; writes only partitions that changed, keeps /etc and /home
+tools/papers3 run 'uname -a' 'free'   # run commands on the board's shell and print the output
+tools/papers3 push LOCAL /tmp/FILE    # copy a file to the board over USB
+```
+
+`tools/bench-image.sh` runs the benchmark set used to compare images (cpubench, bignum, HTTPS
+handshakes, Doom frame conversion).
 
 ## Using it
 
