@@ -1,7 +1,8 @@
 # Linux on the M5Stack PaperS3
 
 Linux 6.11 running natively on the M5Stack PaperS3. Linux runs on one core of the ESP32-S3, and
-ESP-IDF runs on the other, handling Wi-Fi, flash and the 4.7" e-paper panel.
+Espressif's firmware (ESP-IDF) runs on the other, handling Wi-Fi, flash and the 4.7" e-paper
+panel.
 
 The port builds on [svermigo's Paperboard build](https://github.com/svermigo/Linux-on-esp32-S3),
 which is based on [paulneja's Linux-on-esp32-S3](https://github.com/paulneja/Linux-on-esp32-S3);
