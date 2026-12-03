@@ -52,7 +52,7 @@ From Wenting Zhang's [PaperBoy](https://gitlab.com/zephray/paperboy) (MIT; the n
 - the PaperS3 pin map (the epdiy board file uses the same pins and delays, without PaperBoy code);
 - the GT911 touch setup (`main/touch.c`), ported to ESP-IDF's older I2C API.
 
-What we changed:
+What was changed:
 
 - **Memory.** The push state is two bit planes (54 KB in core 0's internal RAM), worked on 32
   pixels at a time, and only rows with pending changes are computed.
