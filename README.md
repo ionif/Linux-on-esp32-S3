@@ -36,6 +36,42 @@ GT911 touch, a battery and a USB-C port. No other hardware is needed.
 The side button: **click** to power on and boot, **long-press** to enter USB download mode (for
 flashing).
 
+## E-paper panel
+
+The panel is driven from core 0 by the engine in `paperboard/linux/pb_console.c`. Linux writes to
+it through `/dev/epd` (`paperboard/linux/esp_epd.c`). Before the engine starts, epdiy draws the
+boot messages, using a PaperS3 board file (`paperboard/epdiy/src/board/m5_papers3.c`).
+
+From Wenting Zhang's [PaperBoy](https://gitlab.com/zephray/paperboy) (MIT; the notice is kept in
+`pb_console.c`):
+
+- the frame and gate timing, the 8-bit i80 bus setup and the power-on sequence;
+- the push codes, and the scheme of pushing a changed pixel for a fixed number of frames (4) instead
+  of running a full waveform;
+- the placement of the 480x432 window on the panel;
+- the PaperS3 pin map (the epdiy board file uses the same pins and delays, without PaperBoy code);
+- the GT911 touch setup (`main/touch.c`), ported to ESP-IDF's older I2C API.
+
+What we changed:
+
+- **Memory.** The push state is two bit planes (54 KB in core 0's internal RAM), worked on 32
+  pixels at a time, and only rows with pending changes are computed.
+- **Power.** Frames run only while something changes, and the panel powers down after 1 s idle.
+  PaperBoy scans neutral frames all the time; `ESC ] pbscan=1 BEL` turns that back on.
+- **Balanced drive.** A pixel starting a change is first pushed the opposite way for a frame or two,
+  as M5GFX does. With one-way pushes only, static text drifted grey within minutes.
+- **Tidy pass.** After 1.5 s without changes, every pixel gets 3 more frames toward its current
+  colour. It doesn't flash, and it clears the ghosts that typing leaves.
+- **Type, then delete.** A pixel whose target flips back mid-push now finishes its push. Before,
+  it stopped half-way and left a grey mark.
+- **Pixel mode** for full-screen programs (Doom, `gfxdemo`): per-pixel push counters, so a pixel
+  can turn round at once, 6 frames per change, and an acknowledgement for each frame shown.
+- **DC pin.** The i80 bus wants a DC pin that the panel doesn't have. PaperBoy passes GPIO 49,
+  which doesn't exist on the ESP32-S3 (a likely boot-loop cause on older ESP-IDF), so we pass
+  GPIO 47, the unused microSD CS pin.
+- **Ours entirely:** the portrait terminal (68 or 80 columns), the on-screen keyboard and game pad,
+  and the runtime controls (`ESC ] pb… BEL`, listed at the top of `pb_console.c`).
+
 ## Build
 
 On a Linux host with Docker, as a regular user:
