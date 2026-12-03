@@ -4,7 +4,9 @@ Linux 6.11 running natively on the PaperS3's ESP32-S3: Linux on core 1, and ESP-
 handling Wi-Fi, flash and the 4.7" e-paper panel. This is a port of
 [svermigo's Paperboard build](https://github.com/svermigo/Linux-on-esp32-S3), which comes from
 [paulneja/Linux-on-esp32-S3](https://github.com/paulneja/Linux-on-esp32-S3). The parts that
-come from them are summarised under [Base system](#base-system).
+come from them are summarised under [Base system](#base-system). The panel driver on core 0 is
+adapted from Wenting Zhang's [PaperBoy](https://gitlab.com/zephray/paperboy) (MIT): its fast
+e-ink drive, the PaperS3's pin map and its power sequence.
 
 ## What works
 
