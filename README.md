@@ -100,24 +100,6 @@ such loops as ordinary loops, and gas reports an error instead of producing wron
 [experiments/toolchain/fdpic-long-loop](experiments/toolchain/fdpic-long-loop/README.md). The
 `gas-loop-expansion` branch has an alternative fix that makes long loops work in gas instead.
 
-## Credits
-
-- Max Filippov (jcmvbkbc): the Xtensa Linux port and ESP32 build
-  ([linux-xtensa](https://github.com/jcmvbkbc/linux-xtensa),
-  [esp32-linux-build](https://github.com/jcmvbkbc/esp32-linux-build)).
-- paulneja: the split between Linux and ESP-IDF, and NOMMU `fork()`
-  ([Linux-on-esp32-S3](https://github.com/paulneja/Linux-on-esp32-S3)).
-- svermigo: the e-paper terminal this port is based on
-  ([Linux-on-esp32-S3](https://github.com/svermigo/Linux-on-esp32-S3)).
-- Wenting Zhang: the panel drive, pin map and power sequence, from
-  [PaperBoy](https://gitlab.com/zephray/paperboy) (MIT).
-- Valentin Roland and contributors: [epdiy](https://github.com/vroland/epdiy).
-- M5Stack: the PaperS3 documentation and [M5GFX](https://github.com/m5stack/M5GFX).
-- id Software ([DOOM](https://github.com/id-Software/DOOM)) and ozkl and contributors
-  ([doomgeneric](https://github.com/ozkl/doomgeneric)).
-
-Licenses are in [NOTICE](NOTICE), section 7 for the PaperS3 parts.
-
 ## Base system
 
 From paulneja's and svermigo's work, unchanged here:
@@ -178,6 +160,24 @@ What was changed:
 
 New in this port: the portrait terminal (68 or 80 columns), the on-screen keyboard and game pad,
 and the runtime controls (`ESC ] pb… BEL`, listed at the top of `pb_console.c`).
+
+## Credits
+
+- Max Filippov (jcmvbkbc): the Xtensa Linux port and ESP32 build
+  ([linux-xtensa](https://github.com/jcmvbkbc/linux-xtensa),
+  [esp32-linux-build](https://github.com/jcmvbkbc/esp32-linux-build)).
+- paulneja: the split between Linux and ESP-IDF, and NOMMU `fork()`
+  ([Linux-on-esp32-S3](https://github.com/paulneja/Linux-on-esp32-S3)).
+- svermigo: the e-paper terminal this port is based on
+  ([Linux-on-esp32-S3](https://github.com/svermigo/Linux-on-esp32-S3)).
+- Wenting Zhang: the panel drive, pin map and power sequence, from
+  [PaperBoy](https://gitlab.com/zephray/paperboy) (MIT).
+- Valentin Roland and contributors: [epdiy](https://github.com/vroland/epdiy).
+- M5Stack: the PaperS3 documentation and [M5GFX](https://github.com/m5stack/M5GFX).
+- id Software ([DOOM](https://github.com/id-Software/DOOM)) and ozkl and contributors
+  ([doomgeneric](https://github.com/ozkl/doomgeneric)).
+
+Licenses are in [NOTICE](NOTICE), section 7 for the PaperS3 parts.
 
 ## License
 
