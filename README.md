@@ -149,7 +149,8 @@ What was changed:
 - **Power.** Frames run only while something changes, and the panel powers down after 1 s idle.
   PaperBoy scans neutral frames all the time; `ESC ] pbscan=1 BEL` turns that back on.
 - **Balanced drive.** A pixel starting a change is first pushed the opposite way for a frame or two,
-  as M5GFX does. With one-way pushes only, static text drifted grey within minutes.
+  as M5Stack's own display driver ([M5GFX](https://github.com/m5stack/M5GFX)) does. With one-way
+  pushes only, static text drifted grey within minutes.
 - **Tidy pass.** After 1.5 s without changes, every pixel gets 3 more frames toward its current
   colour. It doesn't flash, and it clears the ghosts that typing leaves.
 - **Type, then delete.** A pixel whose target flips back mid-push now finishes its push. Before,
