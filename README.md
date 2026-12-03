@@ -10,9 +10,8 @@ which is based on [paulneja's Linux-on-esp32-S3](https://github.com/paulneja/Lin
 Zhang's [PaperBoy](https://gitlab.com/zephray/paperboy) (MIT), including its fast drive, the
 PaperS3's pin map and the power sequence; [E-paper panel](#e-paper-panel) lists what was changed.
 
-This port was vibe-coded: most of the code, debugging and documentation was done by an AI coding
-assistant (Claude Code), and I just tested ideas on the board. Expect rough edges, and read the
-code before relying on it.
+This port was vibe-coded: most of the code, debugging and documentation was done by Claude Code,
+and I just tested ideas on the board. Expect rough edges, and read the code before relying on it.
 
 ## What works
 
