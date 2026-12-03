@@ -102,11 +102,21 @@ such loops as ordinary loops, and gas reports an error instead of producing wron
 
 ## Credits
 
-Max Filippov (jcmvbkbc) for Xtensa Linux; paulneja for the core split and NOMMU `fork()`; svermigo
-for the e-paper terminal this is based on; Wenting Zhang's PaperBoyS3 (MIT) for the PaperS3's pin
-map, power sequence and panel drive; Valentin Roland and the epdiy contributors; M5Stack for the
-documentation and M5GFX; id Software and the doomgeneric contributors for Doom. Licenses are in
-[NOTICE](NOTICE), section 7 for the PaperS3 parts.
+- Max Filippov (jcmvbkbc): the Xtensa Linux port and ESP32 build
+  ([linux-xtensa](https://github.com/jcmvbkbc/linux-xtensa),
+  [esp32-linux-build](https://github.com/jcmvbkbc/esp32-linux-build)).
+- paulneja: the split between Linux and ESP-IDF, and NOMMU `fork()`
+  ([Linux-on-esp32-S3](https://github.com/paulneja/Linux-on-esp32-S3)).
+- svermigo: the e-paper terminal this port is based on
+  ([Linux-on-esp32-S3](https://github.com/svermigo/Linux-on-esp32-S3)).
+- Wenting Zhang: the panel drive, pin map and power sequence, from
+  [PaperBoy](https://gitlab.com/zephray/paperboy) (MIT).
+- Valentin Roland and contributors: [epdiy](https://github.com/vroland/epdiy).
+- M5Stack: the PaperS3 documentation and [M5GFX](https://github.com/m5stack/M5GFX).
+- id Software ([DOOM](https://github.com/id-Software/DOOM)) and ozkl and contributors
+  ([doomgeneric](https://github.com/ozkl/doomgeneric)).
+
+Licenses are in [NOTICE](NOTICE), section 7 for the PaperS3 parts.
 
 ## Base system
 
