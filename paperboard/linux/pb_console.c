@@ -456,12 +456,49 @@ static void kb_draw_key(int i,bool inv) {
             if((font8x8_basic[ch][gy]>>gx)&1) kb_set(lx+c*8+gx,ly+gy,!fill);
     }
 }
-static void kb_draw_all(void) {
+// Changed-pixel redraws. kb_shown: what the panel holds (or is being pushed to); kb_drv: pixels still
+// being pushed. Half resolution like kb_bmp, in Linux's PSRAM slice after eP (no internal SRAM). A
+// redraw pushes only pixels that differ from kb_shown, for KB_KEY_FRAMES frames (the first ones the
+// opposite way, as the terminal does); unchanged pixels get no drive, so they can't grey. A pixel whose
+// target flips mid-push stays in kb_drv and restarts toward the new target. Until the slice exists
+// (early boot, or an older kernel) and one full redraw has filled kb_shown, redraws are the balanced
+// full ones (KB_DRAW_FRAMES).
+static uint8_t (*kb_shown)[KB_HB], (*kb_drv)[KB_HB];
+static bool kb_shown_valid, kb_chg;
+static void kb_slices(void);
+static bool kb_stage(void) {   // stage a changed-pixel push; false: use the full/rect push
+    if(kb_full_frames>0)return false;   // a full redraw is running; it ends by setting kb_shown
+    kb_slices();
+    if(!kb_shown)return false;
+    if(!kb_shown_valid){kb_full_frames=KB_DRAW_FRAMES;return true;}   // first: learn the panel's image
+    if(kb_flash>0)memset(kb_shown,0,sizeof(kb_bmp));   // the flash leaves the area white
+    int lo=KB_HW,hi=-1;
+    for(int hx=0;hx<KB_HW;++hx) {
+        uint8_t any=0;
+        for(int j=0;j<KB_HB;++j) {
+            uint8_t d=(uint8_t)(kb_bmp[hx][j]^kb_shown[hx][j]);
+            if(d){kb_drv[hx][j]|=d;kb_shown[hx][j]=kb_bmp[hx][j];}
+            any|=kb_drv[hx][j];
+        }
+        if(any){if(hx<lo)lo=hx;hi=hx;}
+    }
+    if(hi<0){kb_chg=false;kb_rect_frames=0;return true;}   // nothing to push
+    kb_chg=true;kb_rx0=2*lo;kb_rx1=2*hi+2;kb_ry0=0;kb_ry1=KB_H;kb_rect_frames=KB_KEY_FRAMES;
+    return true;
+}
+static void kb_push_done(bool full) {   // engine task, after the last frame of a push
+    if(!kb_shown)return;
+    if(full){memcpy(kb_shown,kb_bmp,sizeof(kb_bmp));kb_shown_valid=true;}
+    memset(kb_drv,0,sizeof(kb_bmp));kb_chg=false;
+}
+// force: the balanced full redraw (after a clean, a window change, at start) instead of changed pixels.
+static void kb_draw_all(bool force) {
     memset(kb_bmp,0,sizeof(kb_bmp));
     for(int i=0;i<kb_nkeys;++i) kb_draw_key(i,i==kb_hl);
-    kb_full_frames=KB_DRAW_FRAMES;
+    if(force || !kb_stage())kb_full_frames=KB_DRAW_FRAMES;
 }
 static void kb_push_rect(int x0,int y0,int x1,int y1) {   // portrait keyboard coords, [x0,x1) x [y0,y1)
+    if(kb_stage())return;
     if(kb_rect_frames>0){x0=x0<kb_rx0?x0:kb_rx0;y0=y0<kb_ry0?y0:kb_ry0;x1=x1>kb_rx1?x1:kb_rx1;y1=y1>kb_ry1?y1:kb_ry1;}
     kb_rx0=x0;kb_ry0=y0;kb_rx1=x1;kb_ry1=y1;kb_rect_frames=KB_KEY_FRAMES;
 }
@@ -481,6 +518,7 @@ static void kb_row(int px,uint8_t* out) {
     }
     const uint8_t* row=kb_bmp[px/2];
     bool full=kb_full_frames>0;
+    const uint8_t* drv=(!full && kb_chg)?kb_drv[px/2]:NULL;   // changed-pixel push: only these pixels
     // Balance. A full redraw drives every keyboard pixel, changed or not, so with a short kick the
     // unchanged background still got a net push one way on every redraw and greyed. Half the frames
     // opposite, half toward the image: zero net drive on unchanged pixels; changed ones switch in the
@@ -491,7 +529,8 @@ static void kb_row(int px,uint8_t* out) {
         uint8_t half=(uint8_t)((row[j>>1]>>((j&1)*4))&0x0f);
         uint8_t bits=kb_dbl[half];
         uint8_t mask=0xff;
-        if(!full) {
+        if(drv)mask=kb_dbl[(drv[j>>1]>>((j&1)*4))&0x0f];
+        else if(!full) {
             int c0=j*8;mask=0;
             for(int b=0;b<8;++b){int c=c0+b;if(c>=kb_ry0&&c<kb_ry1)mask|=(uint8_t)(1u<<b);}
         }
@@ -537,7 +576,7 @@ static void kb_press(int i) {
     default: out[n++]=0x1b;out[n++]='[';out[n++]="DBAC"[k->kind-K_LEFT];break;
     }
     if(n)kb_emit(out,n);
-    if(redraw){kb_hl=-1;kb_draw_all();return;}
+    if(redraw){kb_hl=-1;kb_draw_all(false);return;}
     if(kb_hl==i){kb_hl_until=esp_timer_get_time()+150000;return;}   // repeat / same key again: no redraw
     if(kb_hl>=0 && kb_hl!=i){const KbKey* o=&kb_keys[kb_hl];kb_draw_key(kb_hl,false);kb_push_rect(o->x,o->y,o->x+o->w,o->y+o->h);}
     kb_hl=i;kb_draw_key(i,true);kb_push_rect(k->x,k->y,k->x+k->w,k->y+k->h);
@@ -565,7 +604,7 @@ static void kb_service(void) {    // engine task: apply presses and end highligh
             pad_touch=0;pad_held=0;   // no release bytes: the program that wanted them has left
             kb_pad=want;kb_hl=-1;
             if(kb_pad)pad_layout();else{kb_layout();kb_layer=0;kb_ctrl=false;}
-            if(kb_enabled){kb_draw_all();kb_flash=3*KB_FLASH_FRAMES;}   // the redraw runs after the flash
+            if(kb_enabled){kb_flash=3*KB_FLASH_FRAMES;kb_draw_all(false);}   // the redraw runs after the flash
         }
     }
     if(kb_pad){pad_service();return;}
@@ -605,7 +644,10 @@ static bool e_frame(void) {   // returns whether any row carried a real change
     e_frame_end();
     e_pix_even=!e_pix_even;
     if(kb_flash>0)--kb_flash;
-    else{if(kb_full_frames>0)--kb_full_frames;if(kb_rect_frames>0)--kb_rect_frames;}
+    else {
+        if(kb_full_frames>0 && !--kb_full_frames)kb_push_done(true);
+        if(kb_rect_frames>0 && !--kb_rect_frames && kb_chg)kb_push_done(false);
+    }
     e_frame_us=esp_timer_get_time()-t0;e_rows_last=rows;++e_frames;
     return changed;
 }
@@ -635,13 +677,13 @@ static void e_task_fn(void* arg) {
         }
         if(req_win>=0 && !e_powered) {
             e_col0=req_win;req_win=-1;for(int i=0;i<2;++i)memset(e_buf[i],0,E_ROW_BYTES);e_state_white();
-            kb_enabled=e_col0==0;if(kb_enabled)kb_draw_all();   // the keyboard needs the window at the top
+            kb_enabled=e_col0==0;if(kb_enabled)kb_draw_all(true);   // the keyboard needs the window at the top
         }
         if(req_clear) {
             req_clear=false;e_power(true);
             const uint8_t B=(e_swap&1)?0xAA:0x55, W=(e_swap&1)?0x55:0xAA;
             e_push(W,8);e_push(B,8);e_push(W,8);e_state_white();
-            if(kb_enabled)kb_draw_all();
+            if(kb_enabled)kb_draw_all(true);
             idle_since=esp_timer_get_time();
         }
         {   // per-pixel drive on/off. Switch at once: waiting for every row to finish its push never
@@ -968,6 +1010,15 @@ static uint32_t* e_core0_slice(void) {
     e_planes_in_psram=1;
     return (uint32_t*)CORE0_MEM_BASE;
 }
+// The keyboard's shown/drive copies follow eP in the slice (see kb_stage).
+#define KB_SLICE_OFF ((E_PLANE*4+63u)&~63u)
+_Static_assert(KB_SLICE_OFF+2*sizeof(kb_bmp)<=CORE0_MEM_SIZE,"keyboard copies must fit in core0-mem");
+static void kb_slices(void) {
+    if(kb_shown || !g_linux_core0_mem)return;
+    uint8_t* b=(uint8_t*)CORE0_MEM_BASE+KB_SLICE_OFF;
+    kb_drv=(uint8_t(*)[KB_HB])(b+sizeof(kb_bmp));memset(kb_drv,0,sizeof(kb_bmp));
+    kb_shown=(uint8_t(*)[KB_HB])b;kb_shown_valid=false;
+}
 static void pb_gfx(bool on) {   // IPC task: same task as the pixel packets, so ordering holds
     if(!e_on || on==e_gfx)return;
     if(!on){req_pad=0;gfx_ack=false;}   // the pad and acks belong to pixel mode
@@ -1015,7 +1066,7 @@ static bool e_start(char* msg,size_t n,bool clean) {
         e_crumb_magic=0;return false;
     }
     memset(eT,0,E_PLANE*4);e_state_white();
-    kb_layout();kb_enabled=e_col0==0;if(kb_enabled)kb_draw_all();
+    kb_layout();kb_enabled=e_col0==0;if(kb_enabled)kb_draw_all(true);
     e_crumb(5);e_build_luts();cur_clk=e_clk;e_shown_valid=false;
     if(xTaskCreatePinnedToCore(e_task_fn,"epd-engine",4096,NULL,1,&e_task,0)!=pdPASS) {
         snprintf(msg,n,"engine: task create failed\r\n");return false;
