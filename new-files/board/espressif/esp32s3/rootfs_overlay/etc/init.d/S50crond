@@ -3,7 +3,8 @@ set -e
 case "${1:-}" in
     start)
         # Off by default (PaperS3: frees ~96 KB of RAM). cron-server on creates the marker.
-        [ -e /etc/cron/enabled ] || exit 0
+        # The line also tells tools/serial_tool.py wait-boot that rcS is done.
+        [ -e /etc/cron/enabled ] || { echo 'Starting cron: off (cron-server on)'; exit 0; }
         /usr/sbin/cron-setup --prepare
         if start-stop-daemon -K -t -q -p /var/run/crond.pid -n crond; then exit 0; fi
         export SHELL=/bin/sh PATH=/usr/bin:/bin:/usr/sbin:/sbin
