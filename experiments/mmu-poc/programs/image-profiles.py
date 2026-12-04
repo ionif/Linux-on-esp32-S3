@@ -15,7 +15,14 @@ PROGRAMS = OUT / 'programs'
 REPO = EXP.parent.parent
 BUILD = (REPO.parent / 'refs/esp32-linux-build/build').resolve()
 HOST = BUILD / 'build-buildroot-esp32s3_devkit_c1_16m/host'
-LIMIT = 0x780000
+def _partition_size(name):   # from the one partition table
+    table = REPO / 'new-files/esp-hosted/network_adapter/partition_table.esp32s3.16m8r'
+    for line in table.read_text().splitlines():
+        f = [x.strip() for x in line.split(',')]
+        if f and f[0] == name:
+            return int(f[4], 0)
+    raise SystemExit(f'no {name} partition in {table}')
+LIMIT = _partition_size('rootfs')
 # 'all' dropped micropython for Doom (PaperS3): the image had 32 KiB free and Doom must run from flash.
 PROFILES = {'all': ['bash', 'dash', 'make', 'socat'],
             'bash-red': ['bash', 'dash', 'make', 'socat'],

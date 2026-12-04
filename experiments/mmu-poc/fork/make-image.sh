@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 task_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
+source "$task_dir/../programs/partitions.sh"   # part_size
 repo_dir=$(cd -- "$task_dir/../../.." && pwd)
 out_dir="$task_dir/../out"
 host_dir="$repo_dir/../refs/esp32-linux-build/build/build-buildroot-esp32s3_devkit_c1_16m/host"
@@ -14,7 +15,7 @@ install -m 755 "$task_dir/fork-run.sh" "$image_dir/tree/usr/bin/fork-run"
 "$host_dir/bin/mkcramfs" -X -q "$image_dir/tree" "$out_dir/rootfs-fork.cramfs"
 "$host_dir/bin/cramfsck" "$out_dir/rootfs-fork.cramfs"
 cp "$out_dir/linux-fork/arch/xtensa/boot/xipImage" "$out_dir/xipImage-fork"
-test "$(wc -c < "$out_dir/xipImage-fork")" -le $((0x400000))
-test "$(wc -c < "$out_dir/rootfs-fork.cramfs")" -le $((0x780000))
+test "$(wc -c < "$out_dir/xipImage-fork")" -le "$(part_size linux)"
+test "$(wc -c < "$out_dir/rootfs-fork.cramfs")" -le "$(part_size rootfs)"
 sha256sum "$out_dir/xipImage-fork" "$out_dir/rootfs-fork.cramfs" "$out_dir/fork-test"
 echo "No flash performed; images/ unchanged."

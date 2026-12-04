@@ -22,7 +22,7 @@ Recover by rewriting the factory `/home`:
 ```sh
 esptool --chip esp32s3 --port YOUR_COM_ADAPTER \
     --before default-reset --after no-reset \
-    write-flash 0xcc0000 ARTIFACTS/home.jffs2
+    write-flash 0xd40000 ARTIFACTS/home.jffs2
 ```
 
 That erases whatever was in `/home`. Treat the partition as scratch space.
@@ -46,7 +46,7 @@ all 52 blocks, or establish the exact interaction with execution from flash.
 Check the image rather than the scripts:
 
 ```sh
-python3 -c "d=open('linux-esp32s3-native-full.bin','rb').read()[0xcc0000:0x1000000]
+python3 -c "d=open('linux-esp32s3-native-full.bin','rb').read()[0xd40000:0x1000000]
 print(d[:12].hex(), d.count(b'\xff'), len(d))"
 ```
 

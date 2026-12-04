@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 task_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
+source "$task_dir/../../programs/partitions.sh"   # part_size
 repo_dir=$(cd -- "$task_dir/../../../.." && pwd)
 out_dir="$task_dir/../../out"
 build_dir=$(cd "$repo_dir/../refs/esp32-linux-build/build" && pwd)
@@ -13,6 +14,6 @@ if ! patch --force --dry-run -R -p1 < "$task_dir/scheduler.patch" >/dev/null 2>&
     patch --batch --forward -p1 < "$task_dir/scheduler.patch"
 fi
 make -j8 ARCH=xtensa CROSS_COMPILE="$prefix" xipImage 2>&1 | tee "$out_dir/real-bins/kernel-slice-build.log"
-test "$(wc -c < arch/xtensa/boot/xipImage)" -le $((0x400000))
+test "$(wc -c < arch/xtensa/boot/xipImage)" -le "$(part_size linux)"
 cp arch/xtensa/boot/xipImage "$out_dir/real-bins/xipImage-fork-slice"
 sha256sum "$out_dir/real-bins/xipImage-fork-slice"

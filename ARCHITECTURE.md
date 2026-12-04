@@ -124,21 +124,24 @@ Linux FDPIC loader and the fork backend, not `mmu-run`.
 | `phy_init` | `0xf000` | 4K | WiFi PHY calibration data |
 | `factory` | `0x10000` | 768K | `network_adapter.bin` (Core 0 firmware) |
 | `etc` | `0xd0000` | 448K | jffs2, writable, wear-leveled — `/etc` |
-| `linux` | `0x140000` | 4M | `xipImage`, XIP kernel |
-| `rootfs` | `0x540000` | 7.5M | `rootfs.cramfs`, read-only root |
-| `home` | `0xcc0000` | 3.25M | jffs2, writable — `/home` |
+| `linux` | `0x140000` | 3.625M | `xipImage`, XIP kernel |
+| `rootfs` | `0x4e0000` | 8.375M | `rootfs.cramfs`, read-only root |
+| `home` | `0xd40000` | 2.75M | jffs2, writable — `/home` |
+
+PaperS3 (2026-12-04): the kernel partition shrank from 4M to 3.625M and `/home` from
+3.25M to 2.75M, giving the root filesystem 896K more.
 
 The authoritative source of this layout is
 `new-files/esp-hosted/network_adapter/partition_table.esp32s3.16m8r`, and this
 table is a copy of it — if the two disagree, the CSV is right. It matters more
 than it looks: the kernel derives the rootfs XIP address from the partition
-offset (`0x42000000 + 0x540000`), so flashing `rootfs.cramfs` at the wrong
+offset (`0x42000000 + 0x4e0000`), so flashing `rootfs.cramfs` at the wrong
 offset panics the kernel with "Cannot open root device". A booting board prints
 both, which is the quickest way to check this table against reality:
 
 ```
-0x000000540000-0x000000cc0000 : "rootfs"
-cramfs: checking physical address 0x42540000 for linear cramfs image
+0x0000004e0000-0x000000d40000 : "rootfs"
+cramfs: checking physical address 0x424e0000 for linear cramfs image
 ```
 
 The layout has been recut several times — `rootfs` grown for curl and its CA

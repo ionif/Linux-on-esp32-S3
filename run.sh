@@ -365,9 +365,13 @@ do_recover() {
 	ask "  Continue?" || return 1
 	free_port "$port" || return 1
 	local tool; tool=$(have esptool && echo esptool || echo esptool.py)
+	local etc_off home_off   # from the partition table, like flash.sh
+	etc_off=$(awk -F, '{gsub(/[ \t]/,"")} $1=="etc"{print $4}' "$REPO/new-files/esp-hosted/network_adapter/partition_table.esp32s3.16m8r")
+	home_off=$(awk -F, '{gsub(/[ \t]/,"")} $1=="home"{print $4}' "$REPO/new-files/esp-hosted/network_adapter/partition_table.esp32s3.16m8r")
+	[ -n "$etc_off" ] && [ -n "$home_off" ] || { red "can't read the partition table"; return 1; }
 	"$tool" --chip esp32s3 --port "$port" --baud 460800 \
 		--before default-reset --after no-reset \
-		write-flash 0xd0000 "$a/etc.jffs2" 0xcc0000 "$a/home.jffs2"
+		write-flash "$etc_off" "$a/etc.jffs2" "$home_off" "$a/home.jffs2"
 	local rc=$?
 	[ "$rc" -eq 0 ] && green "partitions restored" || red "the restore failed"
 	return "$rc"

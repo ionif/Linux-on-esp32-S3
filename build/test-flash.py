@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+import struct
 import json
 import os
 from pathlib import Path
@@ -12,22 +13,41 @@ REPO = Path(__file__).resolve().parents[1]
 TABLE = Path('new-files/esp-hosted/network_adapter/partition_table.esp32s3.16m8r')
 
 
+def table_binary(csv):
+    """partition-table.bin for the CSV (names, offsets, sizes: what flash.sh checks), 0xFF padded."""
+    out = b''
+    for line in csv.read_text().splitlines():
+        f = [x.strip() for x in line.split(',')]
+        if len(f) < 5 or f[0].startswith('#'):
+            continue
+        out += struct.pack('<HBBII16sI', 0x50AA, 0, 0, int(f[3], 0), int(f[4], 0), f[0].encode(), 0)
+    return out + b'\xff' * (0xC00 - len(out))
+
+
+def part(name):
+    for line in (REPO / TABLE).read_text().splitlines():
+        f = [x.strip() for x in line.split(',')]
+        if f[0] == name:
+            return int(f[3], 0), int(f[4], 0)
+    raise KeyError(name)
+
+
 class FlashTests(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory(prefix='esp32 flash test ')
         self.addCleanup(self.temp.cleanup)
         self.root = Path(self.temp.name)
-        self.images = self.root / 'images'
-        self.images.mkdir()
+        self.images = self.root / 'build-output' / 'test build' / 'artifacts'   # flash.sh's default
+        self.images.mkdir(parents=True)
         shutil.copy2(REPO / 'flash.sh', self.root / 'flash.sh')
         self.table = self.root / TABLE
         self.table.parent.mkdir(parents=True)
         shutil.copy2(REPO / TABLE, self.table)
-        shutil.copy2(REPO / 'images/partition-table.bin', self.images)
+        (self.images / 'partition-table.bin').write_bytes(table_binary(REPO / TABLE))
         for name, size in {
             'bootloader.bin': 4096, 'network_adapter.bin': 4096,
             'etc.jffs2': 4096, 'xipImage': 4096, 'rootfs.cramfs': 4096,
-            'home.jffs2': 0x340000, 'linux-esp32s3-native-full.bin': 0x1000000,
+            'home.jffs2': part('home')[1], 'linux-esp32s3-native-full.bin': 0x1000000,
         }.items():
             with (self.images / name).open('wb') as stream:
                 stream.truncate(size)
@@ -88,7 +108,7 @@ if 'write_flash' in sys.argv and os.environ.get('FAIL_WRITE') == '1':
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(len(calls), 2)
         self.assertIn('erase_flash', calls[0])
-        self.assertEqual(calls[1][-2:], [str(0xcc0000), str(self.images / 'home.jffs2')])
+        self.assertEqual(calls[1][-2:], [str(part('home')[0]), str(self.images / 'home.jffs2')])
         self.assertIn('COM test', calls[1])
 
     def test_missing_each_part_never_erases(self):
@@ -158,14 +178,14 @@ if 'write_flash' in sys.argv and os.environ.get('FAIL_WRITE') == '1':
     def test_bad_csv_never_erases(self):
         original = self.table.read_text()
         for text in (
-            original.replace('0x00cc0000', 'not-a-number'),
-            original.replace('0x00cc0000', '$(touch injected)'),
-            original.replace('0x00cc0000', '0x00cb0000'),
-            original.replace('0x00cc0000', '0x00cc0001'),
-            original.replace('0x00340000', '0x00350000'),
-            original.replace('0x00340000', '0'),
-            original.replace('0x00340000', '-4096'),
-            original.replace('0x00340000', '0x00330000'),
+            original.replace('0x00d40000', 'not-a-number'),
+            original.replace('0x00d40000', '$(touch injected)'),
+            original.replace('0x00d40000', '0x00d30000'),
+            original.replace('0x00d40000', '0x00d40001'),
+            original.replace('0x002c0000', '0x002d0000'),
+            original.replace('0x002c0000', '0'),
+            original.replace('0x002c0000', '-4096'),
+            original.replace('0x002c0000', '0x002b0000'),
             original + original.splitlines()[-1] + '\n',
             '\n'.join(original.splitlines()[:-1]),
         ):

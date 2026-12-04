@@ -58,15 +58,20 @@ if [ $fast = 1 ]; then
 				new-files/toplevel/apply-local-changes.sh) ;;
 				*.md|LICENSE|NOTICE|web-installer/*|images/*|kernel-driver-esp32-ng/*) ;;
 				# Host-side tools: not part of the image.
-				tools/*|build/build-in-volume.sh|.gitignore) ;;
+				tools/*|build/build-in-volume.sh|.gitignore|run.sh|build/test-flash.py) ;;
 				# The userspace stage reruns in full on --fast, so these take effect. (container-build.sh is
 				# only safe while the change is to the userspace/package stages; check before relying on it.)
 				build/container-build.sh|experiments/mmu-poc/programs/image-profiles.py) ;;
+				# Size checks and helpers of the userspace stage (it reruns them).
+				experiments/mmu-poc/programs/env.sh|experiments/mmu-poc/programs/partitions.sh|\
+				experiments/mmu-poc/programs/make-image.sh|experiments/mmu-poc/programs/compact-image.sh|\
+				experiments/mmu-poc/fork/make-image.sh) ;;
 				new-files/board/espressif/esp32s3/devkit_c1_16m_linux.config|\
 				new-files/board/espressif/esp32s3/patches/linux/*|\
 				new-files/board/espressif/esp32s3/rootfs_overlay/*|\
 				experiments/mmu-poc/fork/*.patch|\
-				experiments/mmu-poc/fork/build-kernel-reclaim.sh)
+				experiments/mmu-poc/fork/build-kernel-reclaim.sh|\
+				experiments/mmu-poc/fork/real/build-kernel-slice.sh|experiments/mmu-poc/fork/real/make-image.sh)
 					if [ $kernel = 1 ]; then need_kernel=1; else blocker=$f; break; fi ;;
 				*) blocker=$f; break ;;
 			esac

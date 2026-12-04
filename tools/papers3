@@ -48,14 +48,26 @@ flash)
 	[ -f "$art/SHA256SUMS" ] || { echo "no artifacts in $art" >&2; exit 1; }
 	p=$(port); [ -n "$p" ] || { echo "PaperS3 not on USB (download mode?)" >&2; exit 1; }
 	# offset file partition
-	parts="0x0 bootloader.bin boot
-0x8000 partition-table.bin ptable
-0x10000 network_adapter.bin firmware
-0x140000 xipImage kernel
-0x540000 rootfs.cramfs rootfs
-0xd0000 etc.jffs2 etc
-0xcc0000 home.jffs2 home"
+	# Offsets from the build being flashed (its manifest), so an older build goes where its table says.
+	parts=$(python3 - "$art/build-manifest.json" <<'PY'
+import json, sys
+p = json.load(open(sys.argv[1]))['partitions']
+print('0x0 bootloader.bin boot\n0x8000 partition-table.bin ptable')
+for part, f, name in (('factory', 'network_adapter.bin', 'firmware'), ('linux', 'xipImage', 'kernel'),
+                      ('rootfs', 'rootfs.cramfs', 'rootfs'), ('etc', 'etc.jffs2', 'etc'), ('home', 'home.jffs2', 'home')):
+    print(hex(p[part]['offset']), f, name)
+PY
+) || { echo "can't read partition offsets from $art/build-manifest.json" >&2; exit 1; }
 	touch "$state"
+	# A new partition table moves partitions: everything must be written, and /etc and /home reset
+	# (their old contents are at the old offsets). Refuse unless asked for explicitly.
+	pt_sum=$(shasum -a 256 "$art/partition-table.bin" | cut -d' ' -f1)
+	pt_prev=$(grep "^ptable " "$state" | cut -d' ' -f2 || true)
+	if [ -n "$pt_prev" ] && [ "$pt_sum" != "$pt_prev" ] && ! { [ $all = 1 ] && [ $wipe_etc = 1 ] && [ $wipe_home = 1 ]; }; then
+		echo "the partition table changed: flash with --all --wipe-etc --wipe-home (this erases /etc and /home;" >&2
+		echo "save what you need from the board first)" >&2
+		exit 1
+	fi
 	args=(); names=()
 	while read -r off file name; do
 		sum=$(shasum -a 256 "$art/$file" | cut -d' ' -f1)

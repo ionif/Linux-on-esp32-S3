@@ -41,6 +41,6 @@ if ! patch -d "$kernel_dir" --force --dry-run -R -p1 < "$task_dir/pagepool-nommu
 fi
 make -C "$kernel_dir" -j"${JOBS:-8}" ARCH=xtensa CROSS_COMPILE="$prefix-" xipImage \
     2>&1 | tee "$experiment_dir/out/kernel-quiet-details.log"
-test "$(wc -c < "$kernel_dir/arch/xtensa/boot/xipImage")" -le $((0x400000))
+test "$(wc -c < "$kernel_dir/arch/xtensa/boot/xipImage")" -le "$(part_size linux)"
 cp "$kernel_dir/arch/xtensa/boot/xipImage" "$experiment_dir/out/real-bins/xipImage-fork-quiet"
 sha256sum "$experiment_dir/out/real-bins/xipImage-fork-quiet"
