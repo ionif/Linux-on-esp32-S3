@@ -1181,7 +1181,7 @@ static void pb_mem_line(char* out,size_t n) {
         if(l2<0||(size_t)(len+l2)>=n)return;
         len+=l2;
     }
-    if(e_on)snprintf(out+len,n-len,"[eng] clk=%dMHz frames=%u last %u rows %u us push=%d tidy=%dms/%u rot=%d win=%d dropped=%u keys-dropped=%u\r\n"
+    if(e_on){snprintf(out+len,n-len,"[eng] clk=%dMHz frames=%u last %u rows %u us push=%d tidy=%dms/%u rot=%d win=%d dropped=%u keys-dropped=%u\r\n"
                      "[gfx] mode=%d pix=%d push=%d staged=%d packets=%u columns=%u rejected=%u frames %u sent %u shown, wait %u ms avg %u max\r\n"
                      "[row] fast=%d sent %u skipped %u, per sent row: wait %u.%u us, start %u.%u us\r\n",
                      e_clk,e_frames,e_rows_last,(unsigned)e_frame_us,e_push_frames,e_tidy_ms,e_tidies,e_rot,e_col0,dropped_chunks,kb_dropped,
@@ -1190,7 +1190,8 @@ static void pb_mem_line(char* out,size_t n) {
                      e_fast,(unsigned)e_rows_sent,(unsigned)e_rows_skipped,
                      (unsigned)(e_rows_sent?e_cyc_wait/24u/e_rows_sent/10u:0),(unsigned)(e_rows_sent?e_cyc_wait/24u/e_rows_sent%10u:0),
                      (unsigned)(e_rows_sent?e_cyc_tx/24u/e_rows_sent/10u:0),(unsigned)(e_rows_sent?e_cyc_tx/24u/e_rows_sent%10u:0));
-    e_cyc_wait=e_cyc_tx=e_rows_sent=e_rows_skipped=0;   // per report
+        e_cyc_wait=e_cyc_tx=e_rows_sent=e_rows_skipped=0;   // per report
+    }
     else snprintf(out+len,n-len,"[epd] clk=%dMHz last update %u rows in %u ms, draw errors=%u\r\n",
                   cur_clk,last_rows,(unsigned)(last_update_us/1000),err_count);
 }
