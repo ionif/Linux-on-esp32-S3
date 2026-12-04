@@ -15,6 +15,7 @@
 #   papers3 log [SECONDS] [FILE]      capture the USB console
 #   papers3 run 'cmd' ['cmd' ...]     run commands on the device's root shell and print the output
 #   papers3 push LOCAL REMOTE         copy a file to the device over USB (SHA-1 checked)
+#   papers3 pull REMOTE LOCAL         copy a file off the device over USB (SHA-1 checked)
 set -euo pipefail
 here=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 repo=$(cd "$here/.." && pwd)
@@ -121,5 +122,6 @@ boot)
 log)  py log "${1:-60}" "${2:-}" ;;
 run)  py run "$@" ;;
 push) py push "$@" ;;
+pull) py pull "$@" ;;
 *)    sed -n '2,21p' "$0"; exit 1 ;;
 esac

@@ -7,6 +7,7 @@
   serial_tool.py send CMD               type one command and return at once (e.g. download-mode)
   serial_tool.py probe                 print linux / rom / none: what is answering on USB
   serial_tool.py push LOCAL REMOTE      copy a file over the console (base64 -d on the device, SHA-1 checked)
+  serial_tool.py pull REMOTE LOCAL      copy a file off the device (dd | base64 in pieces, SHA-1 checked)
 
 Never run bash loops with $(...) on the device: every substitution forks a ~1.3 MB bash (NOMMU).
 """
@@ -215,6 +216,52 @@ def push(local, remote, piece=32768, rate=40000):
     return 0
 
 
+def pull(remote, local, piece=32768):
+    """Copy a file off the device: each piece is `dd ... | base64` ended by a marker."""
+    import base64, hashlib, re
+    s = open_port(time.time() + 10)
+    if s is None:
+        print('no PaperS3 serial port', file=sys.stderr)
+        return 1
+    marker = b'__PULL_OK__'
+
+    def cmd(line, timeout=60.0):
+        s.write(line.encode() + b'\r')
+        buf = b''
+        end = time.time() + timeout
+        while time.time() < end:
+            buf += s.read(65536)
+            if marker + b'\r\n' in buf or marker + b'\n' in buf:
+                return buf[:buf.rindex(marker)]
+        raise RuntimeError(f'no reply to {line!r}: {buf[-300:]!r}')
+
+    s.write(b'\r'); time.sleep(0.5); s.read(65536)
+    cmd(f"stty -echo; echo {marker.decode()}")
+    t0 = time.time()
+    try:
+        info = cmd(f"wc -c < '{remote}'; sha1sum '{remote}'; echo {marker.decode()}").decode(errors='replace')
+        size = int(re.search(r'^\s*(\d+)\s*$', info, re.M).group(1))
+        want = re.search(r'\b([0-9a-f]{40})\b', info).group(1)
+        data = bytearray()
+        for i in range((size + piece - 1) // piece):
+            # Take only what lies between the begin marker and the end marker: the prompt of the
+            # previous command (with its escape codes) may still arrive in this buffer.
+            out = cmd(f"echo __PULL_BEGIN__; dd if='{remote}' bs={piece} skip={i} count=1 2>/dev/null | base64; echo {marker.decode()}")
+            out = out[out.rindex(b'__PULL_BEGIN__') + len(b'__PULL_BEGIN__'):]
+            data += base64.b64decode(re.sub(rb'[^A-Za-z0-9+/=]', b'', out))
+            print(f'\r{len(data)}/{size}', end='', file=sys.stderr, flush=True)
+        print(file=sys.stderr)
+    finally:
+        s.write(b'stty echo\r'); time.sleep(0.3)
+    got = hashlib.sha1(data).hexdigest()
+    if len(data) != size or got != want:
+        print(f'mismatch: {len(data)} bytes sha1 {got}, want {size} sha1 {want}', file=sys.stderr)
+        return 1
+    open(local, 'wb').write(data)
+    print(f'ok: {local} ({size} bytes, sha1 {got}) in {time.time() - t0:.0f} s')
+    return 0
+
+
 if __name__ == '__main__':
     a = sys.argv[1:]
     if not a:
@@ -233,5 +280,7 @@ if __name__ == '__main__':
         sys.exit(run(a[1:]))
     elif a[0] == 'push' and len(a) == 3:
         sys.exit(push(a[1], a[2]))
+    elif a[0] == 'pull' and len(a) == 3:
+        sys.exit(pull(a[1], a[2]))
     else:
         sys.exit(__doc__)
