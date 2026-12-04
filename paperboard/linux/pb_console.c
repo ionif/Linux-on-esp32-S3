@@ -335,14 +335,17 @@ static void e_neutral_frame(void) {
     ++e_neutral_frames;
 }
 // ---- On-screen keyboard ------------------------------------------------------------------------
-// Below the terminal: portrait x 30..509 (window rows 30..509), y 432..959 (panel columns 432..959).
+// Below the terminal: portrait x 0..539 (the window's rows), y 432..959 (panel columns 432..959).
 // GT911 reports portrait coordinates directly (USB down: x 0..539 left->right, y 0..959 top->bottom).
-// The image is kept at half resolution (8 KB) and doubled when pushed; it is drawn once and only
+// The image is kept at half resolution (9 KB) and doubled when pushed; it is drawn once and only
 // re-pushed for a pressed key (inverted for ~150 ms) or a layer/modifier change. Only the engine
 // task touches it; the touch task posts key presses.
-#define KB_X0 30
+#define KB_X0 0
 #define KB_Y0 432
-#define KB_W 480
+#define KB_W 540
+// Layouts are written on the original 480-px grid (48-px keys) and scaled by KB_W/480 = 9/8, which
+// keeps every key edge on a whole pixel (48 -> 54).
+#define KB_SX(v) ((v)*KB_W/480)
 #define KB_H 528
 #define KB_HW (KB_W/2)
 #define KB_HB (KB_H/2/8)
@@ -379,15 +382,15 @@ static int kb_hl=-1;
 static int64_t kb_hl_until;
 static int kb_full_frames, kb_rect_frames, kb_flash, kb_rx0, kb_rx1, kb_ry0, kb_ry1;
 static uint8_t kb_dbl[16];
-static void kb_add(int x,int y,int w,uint8_t kind,uint8_t row,uint8_t col) {
+static void kb_add(int x,int y,int w,uint8_t kind,uint8_t row,uint8_t col) {   // x, w on the 480 grid
     if(kb_nkeys<(int)(sizeof(kb_keys)/sizeof(kb_keys[0])))
-        kb_keys[kb_nkeys++]=(KbKey){(int16_t)x,(int16_t)y,(int16_t)w,KB_ROW_H,kind,row,col};
+        kb_keys[kb_nkeys++]=(KbKey){(int16_t)KB_SX(x),(int16_t)y,(int16_t)(KB_SX(x+w)-KB_SX(x)),KB_ROW_H,kind,row,col};
 }
-static void kb_add_box(int x,int y,int w,int h,int id) {
+static void kb_add_box(int x,int y,int w,int h,int id) {   // x, w on the 480 grid
     if(kb_nkeys<(int)(sizeof(kb_keys)/sizeof(kb_keys[0])))
-        kb_keys[kb_nkeys++]=(KbKey){(int16_t)x,(int16_t)y,(int16_t)w,(int16_t)h,(uint8_t)(K_PAD+id),0,0};
+        kb_keys[kb_nkeys++]=(KbKey){(int16_t)KB_SX(x),(int16_t)y,(int16_t)(KB_SX(x+w)-KB_SX(x)),(int16_t)h,(uint8_t)(K_PAD+id),0,0};
 }
-static void pad_layout(void) {   // portrait keyboard area 480 x 528
+static void pad_layout(void) {   // portrait keyboard area 480 x 528 on the 480 grid (shown 540 wide)
     kb_nkeys=0;
     static const int top[]={9,10,11,12,13};
     for(int i=0;i<5;++i) kb_add_box(i*96,16,96,88,top[i]);
