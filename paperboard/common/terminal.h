@@ -2,11 +2,11 @@
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
-// M5Stack PaperS3 / ED047TC1. Engine: portrait 480x432 window, 7x16 cells -> 68x27 (the 8x8 font
-// draws glyphs in its left 7 pixels; 68 columns fit 67-column telnet animations).
+// M5Stack PaperS3 / ED047TC1. Engine: portrait 540x432 window (the panel's full width), 7x16 cells
+// -> 77x27 (the 8x8 font draws glyphs in its left 7 pixels), or 6x16 cells -> 90x27 (5x7 font).
 // The epdiy boot/fallback renderer keeps landscape 16x24 cells and shows only the first 22 rows.
-#define PB_COLS 68            // default width (pb_init); 80 is available at runtime (pb_set_cols)
-#define PB_MAX_COLS 80
+#define PB_COLS 77            // default width (pb_init); 90 is available at runtime (pb_set_cols)
+#define PB_MAX_COLS 90
 #define PB_ROWS 27
 #define PB_WIDTH 960
 #define PB_HEIGHT 540

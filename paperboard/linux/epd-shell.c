@@ -41,7 +41,7 @@ int main(int argc,char** argv) {
     int master,display,status=0;
     char slave[128];
     pid_t child;
-    struct winsize size={.ws_row=27,.ws_col=68,.ws_xpixel=476,.ws_ypixel=432};
+    struct winsize size={.ws_row=27,.ws_col=77,.ws_xpixel=539,.ws_ypixel=432};
     // Read-write: the on-screen keyboard sends its keys back through /dev/epd.
     display=open("/dev/epd",O_RDWR|O_CLOEXEC);
     if(display<0)display=open("/dev/epd",O_WRONLY|O_CLOEXEC);
@@ -52,7 +52,7 @@ int main(int argc,char** argv) {
     }
     if(ioctl(master,TIOCSWINSZ,&size)){perror("PTY size");return 1;}
     // Only the documented basic ANSI subset is available; avoid advertising xterm.
-    setenv("TERM","vt100",1);setenv("COLUMNS","68",1);setenv("LINES","27",1);
+    setenv("TERM","vt100",1);setenv("COLUMNS","77",1);setenv("LINES","27",1);
     if(tcgetattr(STDIN_FILENO,&saved)==0) {
         struct termios t=saved;cfmakeraw(&t);
         if(tcsetattr(STDIN_FILENO,TCSANOW,&t)){perror("serial raw mode");return 1;}

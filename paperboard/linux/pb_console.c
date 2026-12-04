@@ -48,7 +48,7 @@ void pb_console_write(const uint8_t* data,size_t len);
 //   ESC ] pbswap=N BEL  engine: bit0 swaps black/white push codes, bit1 reverses pixel order in a byte
 //   ESC ] pbclear BEL   engine: flashing clean refresh of the window, then redraw
 //   ESC ] pbeng=N BEL   0 keeps the epdiy renderer (only before the engine has started)
-//   ESC ] pbcols=N BEL  terminal width 68 (7-px cells) or 80 (6-px cells, 5x7 font); see termwidth
+//   ESC ] pbcols=N BEL  terminal width 77 (7-px cells) or 90 (6-px cells, 5x7 font); see termwidth
 //   ESC ] pbpoweroff BEL  finish drawing, power the panel down, pulse the PaperS3 power-hold pin
 //   ESC ] pbgfx=N BEL   engine: 1 = pixel mode (ESC _ px packets draw the window), 0 = terminal
 //   ESC ] pbsync BEL    engine, pixel mode: end of frame; shown once the previous frame has settled
@@ -122,7 +122,14 @@ static int64_t last_update_us;
 #define E_GDCK 18
 static const int e_data_pins[8]={6,14,7,12,9,11,8,10};
 #define E_ROW_BYTES (960/4+16)        // 240 bytes of 2-bit codes + PaperBoy's EPD_LINE_PAD
-#define E_WROWS 480                    // window: panel rows 30..509 (portrait width)
+#define E_WROWS 540                    // window: all 540 panel rows (portrait width; was 30..509)
+// Frame layout: 2 bare gate pulses, E_PRE zero rows, the window's rows, E_POST zero rows (543 in all,
+// as PaperBoy's 2 + 28 + 480 + 33 for its rows 30..509).
+#define E_PRE 0
+#define E_POST 1
+// Pixel mode keeps PaperBoy's 480-px window, centered, so programs drawing 480 px wide are unchanged.
+#define GFX_W 480
+#define GFX_X0 ((E_WROWS-GFX_W)/2)
 #define E_WCOLS 432                    // window: 432 panel columns (portrait height); col 0 = top edge with USB down
 #define E_SW 14                        // plane words per row (432 bits -> 54 bytes, padded to 56)
 #define E_PLANE (E_WROWS*E_SW)
@@ -158,7 +165,7 @@ static unsigned e_neutral_frames;
 static volatile int e_balance=2;      // ESC]pbbalance=N: opposite frames at the start of a change
 // Opposite frames for an n-frame push: e_balance, but always fewer than half of n.
 static int e_kick_frames(int n){int b=e_balance;while(b>0&&n<2*b+1)--b;return b;}
-static uint8_t e_tidycnt[480];
+static uint8_t e_tidycnt[E_WROWS];
 static bool e_untidy;
 static int64_t e_last_change;
 static unsigned e_tidies;
@@ -313,10 +320,10 @@ static void e_frame_start(void) {
     gpio_set_level(E_GDCK,0);gpio_set_level(E_GDCK,1);esp_rom_delay_us(8);gpio_set_level(E_GDSP,1);
     esp_rom_delay_us(10);gpio_set_level(E_GDCK,0);
     for(int i=0;i<2;++i){gpio_set_level(E_GDCK,1);gpio_set_level(E_GDCK,0);}
-    for(int i=0;i<28;++i)e_send(e_zero);
+    for(int i=0;i<E_PRE;++i)e_send(e_zero);
 }
 static void e_frame_end(void) {
-    for(int i=0;i<33;++i)e_send(e_zero);
+    for(int i=0;i<E_POST;++i)e_send(e_zero);
     while(!e_dma_done){}
 }
 // A frame where every pixel gets "no change": each row's storage capacitors are refreshed at zero drive
@@ -328,7 +335,7 @@ static void e_neutral_frame(void) {
     ++e_neutral_frames;
 }
 // ---- On-screen keyboard ------------------------------------------------------------------------
-// Below the terminal: portrait x 30..509 (the window's rows), y 432..959 (panel columns 432..959).
+// Below the terminal: portrait x 30..509 (window rows 30..509), y 432..959 (panel columns 432..959).
 // GT911 reports portrait coordinates directly (USB down: x 0..539 left->right, y 0..959 top->bottom).
 // The image is kept at half resolution (8 KB) and doubled when pushed; it is drawn once and only
 // re-pushed for a pressed key (inverted for ~150 ms) or a layer/modifier change. Only the engine
@@ -457,10 +464,12 @@ static void kb_push_rect(int x0,int y0,int x1,int y1) {   // portrait keyboard c
 }
 static bool kb_row_active(int px) {
     if(!kb_enabled)return false;
+    px-=KB_X0;if(px<0||px>=KB_W)return false;   // window row -> keyboard x
     return kb_flash>0 || kb_full_frames>0 || (kb_rect_frames>0 && px>=kb_rx0 && px<kb_rx1);
 }
 // Keyboard part of a panel row (panel columns 432..959 -> 132 bus bytes) for portrait x px.
 static void kb_row(int px,uint8_t* out) {
+    px-=KB_X0;   // window row -> keyboard x (kb_row_active checked the range)
     if(kb_flash>0) {   // white, black, white (counting down)
         bool blk=kb_flash<=2*KB_FLASH_FRAMES && kb_flash>KB_FLASH_FRAMES;
         uint16_t v=blk?e_lutb[0xff]:e_lutw[0xff];
@@ -687,8 +696,8 @@ static void e_px(int r,int c,int on) {
 }
 // Portrait cell (cx,cy): 7x16 px, the 8x8 font doubled vertically (bit 7 dropped: only '_' and '*'
 // use it, losing one edge pixel). Portrait x runs along the
-// window's 480 rows, portrait y along its 432 columns; pbrot flips either axis.
-// 5x7 font for the 80-column mode: glyphs 0-127 of Adafruit-GFX src/glcdfont.c ("classic" font),
+// window's 540 rows, portrait y along its 432 columns; pbrot flips either axis.
+// 5x7 font for the 90-column mode: glyphs 0-127 of Adafruit-GFX src/glcdfont.c ("classic" font),
 // column-major, 5 bytes per glyph, bit 0 = top row, 8 rows incl. descenders. License:
 //   Software License Agreement (BSD License)
 //
@@ -844,7 +853,7 @@ static const uint8_t font5x7[128][5] = {
     {0x02,0x01,0x02,0x04,0x02},
     {0x3C,0x26,0x23,0x26,0x3C},
 };
-// 80 columns: 6-px cells with the 5x7 font (5 glyph columns + 1 spacing column), rows doubled.
+// 90 columns: 6-px cells with the 5x7 font (5 glyph columns + 1 spacing column), rows doubled.
 static void e_cell(int cx,int cy,uint8_t ch,bool inv,unsigned cols) {
     unsigned c7=ch<128?ch:'?';
     bool narrow=cols>(E_WROWS/7);
@@ -873,7 +882,8 @@ static void e_render(const PbTerminal* t) {
     if(changed && e_task)xTaskNotifyGive(e_task);
 }
 // ---- pixel mode -----------------------------------------------------------------------------
-// ESC ] pbgfx=1 BEL: pixels own the 480x432 portrait window (white to start); the terminal keeps
+// ESC ] pbgfx=1 BEL: pixels own the 480x432 portrait window, centered in the terminal's 540 px
+// (white to start); the terminal keeps
 // its text but stops drawing. ESC ] pbgfx=0 BEL: back to the terminal, redrawn in full.
 // Pixel packet = one /dev/epd write: "ESC _ p x", u16 x0, u8 yb, u8 nb, u16 ncols (little endian),
 // then ncols columns of nb bytes. Column i is portrait x = x0+i; bit k of its byte j is the pixel at
@@ -899,11 +909,11 @@ static bool pb_pixels(const uint8_t* d,size_t n) {
     if(!e_on || !e_gfx){++gfx_bad;return true;}
     unsigned x0=d[4]|(unsigned)d[5]<<8, yb=d[6], nb=d[7], nc=d[8]|(unsigned)d[9]<<8;
     const uint8_t* p=d+10;
-    if(!nb || n-10<(size_t)nc*nb || (yb+nb)*8>E_WCOLS || x0+nc>E_WROWS){++gfx_bad;return true;}
+    if(!nb || n-10<(size_t)nc*nb || (yb+nb)*8>E_WCOLS || x0+nc>GFX_W){++gfx_bad;return true;}
     bool direct=!eP||gfx_pix;   // per-pixel drive (or no SRAM for staging): straight into eT
     uint32_t* plane=direct?eT:eP;
     for(unsigned i=0;i<nc;++i,p+=nb) {
-        int px=(int)(x0+i), r=(e_rot&1)?(E_WROWS-1-px):px;
+        int px=GFX_X0+(int)(x0+i), r=(e_rot&1)?(E_WROWS-1-px):px;
         uint8_t* row=(uint8_t*)plane+r*E_SW*4;
         if(!(e_rot&2)) {
             if(!memcmp(row+yb,p,nb))continue;

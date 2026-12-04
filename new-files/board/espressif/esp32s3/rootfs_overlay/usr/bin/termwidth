@@ -1,10 +1,12 @@
 #!/bin/sh
-# termwidth 68|80 - switch the PaperS3 panel terminal between 68 columns (7-px cells, larger text)
-# and 80 columns (6-px cells, 5x7 font), and tell programs on this terminal the new size.
+# termwidth 77|90 - switch the PaperS3 panel terminal between 77 columns (7-px cells, larger text)
+# and 90 columns (6-px cells, 5x7 font), and tell programs on this terminal the new size.
+# 68 and 80 (the widths before the terminal used the panel's full width) are taken as 77 and 90.
 case "$1" in
-	68|80) ;;
-	*) echo "usage: termwidth 68|80" >&2; exit 2 ;;
+	77|68) cols=77 ;;
+	90|80) cols=90 ;;
+	*) echo "usage: termwidth 77|90" >&2; exit 2 ;;
 esac
-printf '\033]pbcols=%s\007' "$1" > /dev/epd || exit 1
+printf '\033]pbcols=%s\007' "$cols" > /dev/epd || exit 1
 # Sets the window size of the current terminal (the epd-shell PTY) and sends SIGWINCH.
-stty cols "$1" rows 27 2>/dev/null
+stty cols "$cols" rows 27 2>/dev/null
