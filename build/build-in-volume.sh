@@ -59,6 +59,8 @@ if [ $fast = 1 ]; then
 				*.md|LICENSE|NOTICE|web-installer/*|images/*|kernel-driver-esp32-ng/*) ;;
 				# Host-side tools: not part of the image.
 				tools/*|build/build-in-volume.sh|.gitignore|run.sh|build/test-flash.py) ;;
+				# Tests run from the host against a booted board.
+				experiments/mmu-poc/programs/test-*-board.py) ;;
 				# The userspace stage reruns in full on --fast, so these take effect. (container-build.sh is
 				# only safe while the change is to the userspace/package stages; check before relying on it.)
 				build/container-build.sh|experiments/mmu-poc/programs/image-profiles.py) ;;
