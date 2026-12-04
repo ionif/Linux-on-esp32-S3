@@ -19,6 +19,8 @@
 #include "esp_lcd_panel_io.h"
 #include "soc/soc.h"
 #include "soc/rtc_cntl_reg.h"
+#include "soc/gpio_reg.h"
+#include "esp_cpu.h"
 #if CONFIG_HEAP_TASK_TRACKING
 #include "esp_heap_task_info.h"
 #endif
@@ -57,6 +59,7 @@ void pb_console_write(const uint8_t* data,size_t len);
 //                         once when its target flips (default); 1 = it finishes first; 0 = per row
 //   ESC ] pbgfxack=N BEL  engine, pixel mode: 1 = report each shown frame as ESC G ! / ESC G . on input
 //   ESC ] pbpad=N BEL   engine, pixel mode: 1 = game-pad buttons in the keyboard area (see pad_names)
+//   ESC ] pbfast=N BEL  engine speed tests, see e_send (bit 0 register pins, bit 1 skip zero rows)
 //   ESC ] pbkeepon=N BEL  engine: 1 = keep the panel powered while idle (test: does a static image
 //                         fade because of power-down?); 0 = power down after 1 s idle (default)
 //   ESC ] pbsettle=N BEL  engine: after drawing, scan N neutral frames before the panel may power
@@ -206,15 +209,36 @@ static void e_build_luts(void) {
 static IRAM_ATTR bool e_trans_done(esp_lcd_panel_io_handle_t io,esp_lcd_panel_io_event_data_t* ed,void* ctx) {
     (void)io;(void)ed;(void)ctx;e_dma_done=true;return false;
 }
+// Row timing (pbmem "[row]"): CPU cycles waiting for the previous row's DMA, starting this one, and
+// rows sent / skipped since the last report. Speed tests (ESC]pbfast=N, default 0):
+//   bit 0: set CKV and LE by register writes instead of gpio_set_level();
+//   bit 1: skip the DMA of an all-zero row when the source drivers already hold zeros (the previous
+//          row shifted was zero too). The latch then outputs zeros again; a row that drives pixels is
+//          always followed by a full DMA, so its gate-on time is unchanged.
+static volatile int e_fast;
+static bool e_shifted_zero;
+static uint32_t e_cyc_wait, e_cyc_tx, e_rows_sent, e_rows_skipped;
+static inline void e_pin(int pin,int v) {   // pins < 32 (CKV 18, LE 15)
+    if(e_fast&1)REG_WRITE(v?GPIO_OUT_W1TS_REG:GPIO_OUT_W1TC_REG,1u<<pin);
+    else gpio_set_level(pin,v);
+}
 static void e_send(const uint8_t* row) {
+    uint32_t c0=esp_cpu_get_cycle_count();
     while(!e_dma_done){}
-    gpio_set_level(E_GDCK,0);gpio_set_level(E_SDLE,1);gpio_set_level(E_SDLE,0);gpio_set_level(E_GDCK,1);
+    uint32_t c1=esp_cpu_get_cycle_count();
+    e_pin(E_GDCK,0);e_pin(E_SDLE,1);e_pin(E_SDLE,0);e_pin(E_GDCK,1);
+    bool zero=row==e_zero;
+    e_cyc_wait+=c1-c0;
+    if(zero && e_shifted_zero && (e_fast&2)){++e_rows_skipped;return;}   // nothing new to shift in
     e_dma_done=false;
     esp_lcd_panel_io_tx_color(e_io,-1,row,E_ROW_BYTES);
+    e_shifted_zero=zero;
+    e_cyc_tx+=esp_cpu_get_cycle_count()-c1;++e_rows_sent;
 }
 static void e_power(bool on) {
     if(on==e_powered)return;
     if(on) {
+        e_shifted_zero=false;   // source driver contents unknown after power-up
         gpio_set_level(E_PWR,1);esp_rom_delay_us(100);gpio_set_level(E_BST,1);esp_rom_delay_us(100);
         gpio_set_level(E_GDCK,1);gpio_set_level(E_GDSP,1);vTaskDelay(1);
     } else {
@@ -1158,10 +1182,15 @@ static void pb_mem_line(char* out,size_t n) {
         len+=l2;
     }
     if(e_on)snprintf(out+len,n-len,"[eng] clk=%dMHz frames=%u last %u rows %u us push=%d tidy=%dms/%u rot=%d win=%d dropped=%u keys-dropped=%u\r\n"
-                     "[gfx] mode=%d pix=%d push=%d staged=%d packets=%u columns=%u rejected=%u frames %u sent %u shown, wait %u ms avg %u max\r\n",
+                     "[gfx] mode=%d pix=%d push=%d staged=%d packets=%u columns=%u rejected=%u frames %u sent %u shown, wait %u ms avg %u max\r\n"
+                     "[row] fast=%d sent %u skipped %u, per sent row: wait %u.%u us, start %u.%u us\r\n",
                      e_clk,e_frames,e_rows_last,(unsigned)e_frame_us,e_push_frames,e_tidy_ms,e_tidies,e_rot,e_col0,dropped_chunks,kb_dropped,
                      e_gfx?1:0,e_pix?1:0,e_gfx_push_frames,eP?1:0,gfx_pkts,gfx_cols,gfx_bad,gfx_syncs,gfx_shown,
-                     (unsigned)(gfx_shown?gfx_wait_us/1000/gfx_shown:0),(unsigned)(gfx_wait_max/1000));
+                     (unsigned)(gfx_shown?gfx_wait_us/1000/gfx_shown:0),(unsigned)(gfx_wait_max/1000),
+                     e_fast,(unsigned)e_rows_sent,(unsigned)e_rows_skipped,
+                     (unsigned)(e_rows_sent?e_cyc_wait/24u/e_rows_sent/10u:0),(unsigned)(e_rows_sent?e_cyc_wait/24u/e_rows_sent%10u:0),
+                     (unsigned)(e_rows_sent?e_cyc_tx/24u/e_rows_sent/10u:0),(unsigned)(e_rows_sent?e_cyc_tx/24u/e_rows_sent%10u:0));
+    e_cyc_wait=e_cyc_tx=e_rows_sent=e_rows_skipped=0;   // per report
     else snprintf(out+len,n-len,"[epd] clk=%dMHz last update %u rows in %u ms, draw errors=%u\r\n",
                   cur_clk,last_rows,(unsigned)(last_update_us/1000),err_count);
 }
@@ -1202,6 +1231,7 @@ static bool pb_control(const uint8_t* d,size_t n) {
     else if(m>7 && !memcmp(p,"settle=",7)){int v=pb_num(d,11,n-1);e_settle_frames=v<0?0:v>1000?1000:v;}
     else if(m>5 && !memcmp(p,"scan=",5)){e_scan_idle=pb_num(d,9,n-1)!=0;if(e_task)xTaskNotifyGive(e_task);}
     else if(m>11 && !memcmp(p,"tidyframes=",11)){int v=pb_num(d,15,n-1);if(v>=1&&v<=30)e_tidy_frames=v;}
+    else if(m>5 && !memcmp(p,"fast=",5)){e_fast=pb_num(d,9,n-1)&3;}
     else if(m>7 && !memcmp(p,"keepon=",7)){e_keep_on=pb_num(d,11,n-1)!=0;if(!e_keep_on && e_task)xTaskNotifyGive(e_task);}
     else if(m>4 && !memcmp(p,"gfx=",4))pb_gfx(pb_num(d,8,n-1)!=0);
     else if(m==4 && !memcmp(p,"sync",4))pb_gfx_sync();
