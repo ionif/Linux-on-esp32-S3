@@ -126,10 +126,13 @@ static int64_t last_update_us;
 static const int e_data_pins[8]={6,14,7,12,9,11,8,10};
 #define E_ROW_BYTES (960/4+16)        // 240 bytes of 2-bit codes + PaperBoy's EPD_LINE_PAD
 #define E_WROWS 540                    // window: all 540 panel rows (portrait width; was 30..509)
-// Frame layout: 2 bare gate pulses, E_PRE zero rows, the window's rows, E_POST zero rows (543 in all,
-// as PaperBoy's 2 + 28 + 480 + 33 for its rows 30..509).
+// Frame layout: 2 bare gate pulses, E_PRE zero rows, the window's rows, E_POST zero rows (544 in all;
+// PaperBoy's is 2 + 28 + 480 + 33 for its rows 30..509). Each e_send latches the row shifted by the
+// one before, so E_POST must be at least 2: the first latches the window's last row, the second
+// latches zeros. With 1, the last row stayed latched and the next frame's bare gate pulses pushed it
+// again onto two more rows (two streaks through the prompt, whose '#' is on that edge).
 #define E_PRE 0
-#define E_POST 1
+#define E_POST 2
 // Pixel mode keeps PaperBoy's 480-px window, centered, so programs drawing 480 px wide are unchanged.
 #define GFX_W 480
 #define GFX_X0 ((E_WROWS-GFX_W)/2)
@@ -1181,15 +1184,16 @@ static void pb_mem_line(char* out,size_t n) {
         if(l2<0||(size_t)(len+l2)>=n)return;
         len+=l2;
     }
-    if(e_on){snprintf(out+len,n-len,"[eng] clk=%dMHz frames=%u last %u rows %u us push=%d tidy=%dms/%u rot=%d win=%d dropped=%u keys-dropped=%u\r\n"
+    if(e_on){uint32_t tpu=esp_rom_get_cpu_ticks_per_us();if(!tpu)tpu=240;   // cycle count -> us
+        snprintf(out+len,n-len,"[eng] clk=%dMHz frames=%u last %u rows %u us push=%d tidy=%dms/%u rot=%d win=%d dropped=%u keys-dropped=%u\r\n"
                      "[gfx] mode=%d pix=%d push=%d staged=%d packets=%u columns=%u rejected=%u frames %u sent %u shown, wait %u ms avg %u max\r\n"
-                     "[row] fast=%d sent %u skipped %u, per sent row: wait %u.%u us, start %u.%u us\r\n",
+                     "[row] cpu %uMHz fast=%d sent %u skipped %u, per sent row: wait %u.%u us, start %u.%u us\r\n",
                      e_clk,e_frames,e_rows_last,(unsigned)e_frame_us,e_push_frames,e_tidy_ms,e_tidies,e_rot,e_col0,dropped_chunks,kb_dropped,
                      e_gfx?1:0,e_pix?1:0,e_gfx_push_frames,eP?1:0,gfx_pkts,gfx_cols,gfx_bad,gfx_syncs,gfx_shown,
                      (unsigned)(gfx_shown?gfx_wait_us/1000/gfx_shown:0),(unsigned)(gfx_wait_max/1000),
-                     e_fast,(unsigned)e_rows_sent,(unsigned)e_rows_skipped,
-                     (unsigned)(e_rows_sent?e_cyc_wait/24u/e_rows_sent/10u:0),(unsigned)(e_rows_sent?e_cyc_wait/24u/e_rows_sent%10u:0),
-                     (unsigned)(e_rows_sent?e_cyc_tx/24u/e_rows_sent/10u:0),(unsigned)(e_rows_sent?e_cyc_tx/24u/e_rows_sent%10u:0));
+                     (unsigned)tpu,e_fast,(unsigned)e_rows_sent,(unsigned)e_rows_skipped,
+                     (unsigned)(e_rows_sent?(uint64_t)e_cyc_wait*10u/tpu/e_rows_sent/10u:0),(unsigned)(e_rows_sent?(uint64_t)e_cyc_wait*10u/tpu/e_rows_sent%10u:0),
+                     (unsigned)(e_rows_sent?(uint64_t)e_cyc_tx*10u/tpu/e_rows_sent/10u:0),(unsigned)(e_rows_sent?(uint64_t)e_cyc_tx*10u/tpu/e_rows_sent%10u:0));
         e_cyc_wait=e_cyc_tx=e_rows_sent=e_rows_skipped=0;   // per report
     }
     else snprintf(out+len,n-len,"[epd] clk=%dMHz last update %u rows in %u ms, draw errors=%u\r\n",
