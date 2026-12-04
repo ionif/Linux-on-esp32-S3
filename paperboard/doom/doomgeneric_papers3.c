@@ -57,7 +57,10 @@
 static int epd=-1;
 static struct termios saved;
 static int raw;
-static unsigned char fb[W][NB], shown[W][NB];
+// Byte-row major: fb[byte][x] bit j = pixel (x, 8*byte+j). Packing and comparing walk memory in
+// order; packets (column-major) are gathered per packet, a few cache lines at a time. The earlier
+// column-major fb[x][byte] made every packed byte a store to a different cache line (14.7 ms a frame).
+static unsigned char fb[NB][W] __attribute__((aligned(4))), shown[NB][W] __attribute__((aligned(4)));
 static unsigned char luma[256];          // palette index -> gray 0..255 (255 = white)
 static unsigned char tone[256];          // palette index -> gray after levels + gamma, this frame
 static int luma_valid, lv_lo=-1, lv_hi;  // levels, smoothed (x16)
@@ -145,15 +148,22 @@ static void build_luma(void) {
 
 static void flush(void) {
     unsigned char pkt[MAXPKT];
+    static signed char lo_of[W], hi_of[W];   // per column: first and last changed byte (-1: none)
+    for(int x=0;x<W;++x){lo_of[x]=NB;hi_of[x]=-1;}
+    for(int b=YB0;b<YB1;++b) {
+        const uint32_t *f=(const uint32_t*)fb[b], *s=(const uint32_t*)shown[b];
+        for(int w=0;w<W/4;++w) {
+            if(f[w]==s[w])continue;
+            for(int x=4*w;x<4*w+4;++x)
+                if(fb[b][x]!=shown[b][x]){if(hi_of[x]<0)lo_of[x]=(signed char)b;hi_of[x]=(signed char)b;}
+        }
+    }
     int x=0;
     while(x<W) {
-        if(!memcmp(fb[x]+YB0,shown[x]+YB0,YB1-YB0)){++x;continue;}
+        if(hi_of[x]<0){++x;continue;}
         int lo=NB,hi=-1,x1=x;
-        while(x1<W && memcmp(fb[x1]+YB0,shown[x1]+YB0,YB1-YB0)) {
-            int l=YB0,h=YB1-1;
-            while(fb[x1][l]==shown[x1][l])++l;
-            while(fb[x1][h]==shown[x1][h])--h;
-            int nlo=l<lo?l:lo, nhi=h>hi?h:hi;
+        while(x1<W && hi_of[x1]>=0) {
+            int nlo=lo_of[x1]<lo?lo_of[x1]:lo, nhi=hi_of[x1]>hi?hi_of[x1]:hi;
             if((x1-x+1)*(nhi-nlo+1)>MAXPKT-HDR)break;
             lo=nlo;hi=nhi;++x1;
         }
@@ -161,7 +171,11 @@ static void flush(void) {
         pkt[0]=0x1b;pkt[1]='_';pkt[2]='p';pkt[3]='x';
         pkt[4]=(unsigned char)x;pkt[5]=(unsigned char)(x>>8);pkt[6]=(unsigned char)lo;pkt[7]=(unsigned char)nb;
         pkt[8]=(unsigned char)nc;pkt[9]=(unsigned char)(nc>>8);
-        for(int i=0;i<nc;++i){memcpy(pkt+HDR+i*nb,fb[x+i]+lo,nb);memcpy(shown[x+i]+lo,fb[x+i]+lo,nb);}
+        for(int j=0;j<nb;++j) {   // packet column i, byte j = fb[lo+j][x+i]
+            const unsigned char* f=fb[lo+j]+x;unsigned char* p=pkt+HDR+j;
+            for(int i=0;i<nc;++i)p[i*nb]=f[i];
+            memcpy(shown[lo+j]+x,f,(size_t)nc);
+        }
         put(pkt,HDR+(size_t)nc*nb);
         st_bytes+=HDR+(size_t)nc*nb;
         x=x1;
@@ -265,8 +279,8 @@ static inline __attribute__((always_inline)) void atk_row(const int16_t* P,int k
     }
     e1[-1]=(int16_t)(e1[-1]+qm2+qm1);   // e1 now points one past the row: cell W-1
 }
-// Up to 8 output rows of bits (rows[j][c], j = row py&7) into the column-major fb byte for those
-// rows: fb[x][byte] bit j = pixel (x, row j). 8x8 bit transposes (Hacker's Delight, transpose8),
+// Up to 8 output rows of bits (rows[j][c], j = row py&7) into fb's byte row for those rows:
+// fb[byte][x] bit j = pixel (x, row j), 8 columns per transpose stored as two words. 8x8 bit transposes (Hacker's Delight, transpose8),
 // with rows and columns reversed to match its MSB-first layout.
 static void pack_rows(uint32_t rows[8][W/32],int byte) {
     for(int c=0;c<W/32;++c) {
@@ -283,11 +297,8 @@ static void pack_rows(uint32_t rows[8][W/32],int byte) {
             t=(x&0xF0F0F0F0u)|((y>>4)&0x0F0F0F0Fu);
             y=((x<<4)&0xF0F0F0F0u)|(y&0x0F0F0F0Fu);
             x=t;
-            int x0=32*c+8*k;
-            fb[x0+7][byte]=(unsigned char)(x>>24);fb[x0+6][byte]=(unsigned char)(x>>16);
-            fb[x0+5][byte]=(unsigned char)(x>>8);fb[x0+4][byte]=(unsigned char)x;
-            fb[x0+3][byte]=(unsigned char)(y>>24);fb[x0+2][byte]=(unsigned char)(y>>16);
-            fb[x0+1][byte]=(unsigned char)(y>>8);fb[x0+0][byte]=(unsigned char)y;
+            uint32_t* d=(uint32_t*)(fb[byte]+32*c+8*k);   // little endian: byte i = column x0+i
+            d[0]=y;d[1]=x;
         }
     }
 }
@@ -314,7 +325,7 @@ static void convert(void) {
     // weights (3,0) (1,2) (2,1), in both directions. Each sharpened source row is scaled across once
     // (hz_row, x3); output rows mix two of those (x3 again, inside atk_row), so values are 0..2295
     // (x9) and the Atkinson threshold and error work in the same units - no division per pixel.
-    // Output bits collect 8 rows at a time in rows[] and then go into the column-major fb.
+    // Output bits collect 8 rows at a time in rows[] and then go into fb's byte rows.
     static int16_t hz[3][W];
     static int16_t err_buf[3][W+1];   // [0] of each row: padding for e1[-1]
     static uint32_t rows[8][W/32];   // bits of the current 8 output rows
