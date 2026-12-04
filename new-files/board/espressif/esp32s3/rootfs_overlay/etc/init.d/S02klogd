@@ -1,0 +1,37 @@
+#!/bin/sh
+# klogd copies kernel messages into syslog (/var/log/messages). PaperS3: off by default to save
+# ~76 KB of RAM; dmesg always has the kernel's messages. Turn it on for debugging with
+# `kernel-log on` (persistent; creates /etc/klogd.enabled) and off with `kernel-log off`.
+DAEMON="klogd"
+PIDFILE="/var/run/$DAEMON.pid"
+KLOGD_ARGS=""
+[ -r "/etc/default/$DAEMON" ] && . "/etc/default/$DAEMON"
+
+start() {
+	[ -e /etc/klogd.enabled ] || return 0
+	printf 'Starting %s: ' "$DAEMON"
+	# shellcheck disable=SC2086 # we need the word splitting
+	start-stop-daemon -b -m -S -q -p "$PIDFILE" -x "/sbin/$DAEMON" -- -n $KLOGD_ARGS
+	status=$?
+	if [ "$status" -eq 0 ]; then echo "OK"; else echo "FAIL"; fi
+	return "$status"
+}
+
+stop() {
+	[ -e "$PIDFILE" ] || return 0
+	printf 'Stopping %s: ' "$DAEMON"
+	start-stop-daemon -K -q -p "$PIDFILE"
+	status=$?
+	rm -f "$PIDFILE"
+	if [ "$status" -eq 0 ]; then echo "OK"; else echo "FAIL"; fi
+	return "$status"
+}
+
+case "$1" in
+	start|stop) "$1" ;;
+	restart|reload) stop; sleep 1; start ;;
+	status)
+		if start-stop-daemon -K -t -q -p "$PIDFILE" 2>/dev/null; then echo "klogd running"
+		else echo "klogd stopped"; exit 1; fi ;;
+	*) echo "Usage: $0 {start|stop|restart|reload|status}"; exit 1 ;;
+esac

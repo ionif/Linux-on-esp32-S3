@@ -22,7 +22,7 @@ def schedule(user, lines):
     cmd('printf "%s\\n" ' + ' '.join(shlex.quote(line) for line in lines) + f' | crontab -u {user} -')
 
 try:
-    cmd('cron-setup --prepare && test ! -e /etc/cron/disabled')
+    cmd('cron-setup --prepare && test ! -e /etc/cron/enabled')   # off by default
     for user in ('cronalpha', 'cronbeta'):
         cmd(f'! id {user} >/dev/null 2>&1 && test ! -e /home/{user} && test ! -e /etc/cron/crontabs/{user}')
         cmd(f'adduser -D -s /usr/bin/user-shell {user}')
@@ -32,7 +32,7 @@ try:
         '@reboot echo reboot-ok > /home/cronalpha/reboot-result'])
     schedule('cronbeta', [
         '* * * * * /usr/bin/id -u > /home/cronbeta/uid; echo "$HOME|$SHELL|$PATH" > /home/cronbeta/env'])
-    cmd('cron-setup && cron-server status')
+    cmd('cron-server on && cron-server status')
     cmd("su - cronalpha -c 'crontab -l >/dev/null && test ! -r /etc/cron/crontabs/cronbeta && ! crontab -u root -l >/dev/null 2>&1'")
     cmd("su - cronbeta -c 'crontab -l > /home/cronbeta/saved && crontab /home/cronbeta/saved'")
     result = cmd("su - cronalpha -c 'VISUAL=/bin/cat EDITOR=/bin/cat crontab -e'")
@@ -50,7 +50,7 @@ try:
     cmd('test "$(cat /home/cronalpha/env)" = "/home/cronalpha|/usr/bin/dash|/cron-alpha-only"')
     cmd('test "$(cat /home/cronbeta/env)" = "/home/cronbeta|/bin/sh|/usr/bin:/bin:/usr/sbin:/sbin"')
     print('PASS: real scheduled jobs, user UID/home ownership, crontab permissions, isolated PATH/SHELL', flush=True)
-    cmd('cron-server off && ! cron-server status && test -f /etc/cron/disabled')
+    cmd('cron-server off && ! cron-server status && test ! -e /etc/cron/enabled')
     cmd('cron-server on && cron-server status')
     cmd('rm -f /home/cronalpha/reboot-result; sync')
     c.port.write(b'reboot\n')

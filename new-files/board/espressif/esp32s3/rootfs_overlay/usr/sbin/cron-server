@@ -3,13 +3,14 @@ set -e
 case "${1:-status}" in
     on|enable)
         /usr/sbin/cron-setup --prepare
+        test ! -L /etc/cron/enabled
+        : > /etc/cron/enabled
         rm -f /etc/cron/disabled
         /usr/sbin/cron-setup
         ;;
     off|disable)
         /usr/sbin/cron-setup --prepare
-        test ! -L /etc/cron/disabled
-        : > /etc/cron/disabled
+        rm -f /etc/cron/enabled
         /etc/init.d/S50crond stop
         echo 'cron disabled (persistent)'
         ;;

@@ -1,0 +1,18 @@
+#!/bin/sh
+# kernel-log on|off|status - copy kernel messages into /var/log/messages (klogd), for debugging.
+# Off by default: klogd holds ~76 KB of RAM, and dmesg always has the kernel's messages.
+set -e
+case "${1:-status}" in
+    on|enable)
+        : > /etc/klogd.enabled
+        /etc/init.d/S02klogd start
+        echo 'Kernel messages now also go to /var/log/messages (stays on after reboot; off: kernel-log off)'
+        ;;
+    off|disable)
+        rm -f /etc/klogd.enabled
+        /etc/init.d/S02klogd stop
+        echo 'Kernel messages: dmesg only (stays off after reboot)'
+        ;;
+    status) /etc/init.d/S02klogd status ;;
+    *) echo 'Usage: kernel-log {on|off|status}' >&2; exit 2 ;;
+esac
