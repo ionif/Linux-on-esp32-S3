@@ -442,8 +442,9 @@ static int load(struct doc* d, const char* url, char* final_url, size_t fsz, cha
     curl_easy_setopt(c, CURLOPT_FOLLOWLOCATION, 1L);
     curl_easy_setopt(c, CURLOPT_MAXREDIRS, 8L);
     curl_easy_setopt(c, CURLOPT_ACCEPT_ENCODING, "");
-    // Says what it is: text.npr.org (the old start page) refuses a "Mozilla/5.0 ..." agent that isn't a browser.
-    curl_easy_setopt(c, CURLOPT_USERAGENT, "browse/0.1 (PaperS3 e-paper)");
+    // Says what it is, including the libcurl it is built on: text.npr.org answers 403 to a
+    // "Mozilla/5.0 ..." agent that isn't a browser, and to one without the libcurl part.
+    curl_easy_setopt(c, CURLOPT_USERAGENT, "browse/0.1 (PaperS3 e-paper) libcurl/" LIBCURL_VERSION);
     curl_easy_setopt(c, CURLOPT_CONNECTTIMEOUT, 20L);
     curl_easy_setopt(c, CURLOPT_TIMEOUT, 90L);
     curl_easy_setopt(c, CURLOPT_WRITEFUNCTION, on_data);
@@ -877,7 +878,7 @@ int main(int argc, char** argv) {
     }
     signal(SIGINT, on_sig); signal(SIGTERM, on_sig); signal(SIGHUP, on_sig);
     ctl("\033]pbgfx=1\007");
-    normalize(argc > 1 ? argv[1] : "lite.cnn.com", url, sizeof(url));
+    normalize(argc > 1 ? argv[1] : "text.npr.org", url, sizeof(url));
     snprintf(hist[0], sizeof(hist[0]), "%s", url); nhist = 1;
     go(url, 0);
     int page = 0, turns = 0;
