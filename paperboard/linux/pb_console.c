@@ -65,7 +65,7 @@ void pb_console_write(const uint8_t* data,size_t len);
 //   ESC ] pbsettle=N BEL  engine: after drawing, scan N neutral frames before the panel may power
 //                         down (PaperBoy keeps scanning neutral frames while idle); default 0
 //   ESC ] pbscan=N BEL    engine: 1 = scan neutral frames all the time while idle (PaperBoy; costs power)
-//   ESC ] pbtidyframes=N BEL  engine: length of the tidy pass, 1..30 frames (default 3)
+//   ESC ] pbtidyframes=N BEL  engine: length of the tidy pass, 1..30 frames (default 4: half opposite)
 //   ESC ] pbbalance=N BEL  engine, per-pixel drive: a pixel starting a change is first pushed the
 //                         opposite way for N frames (0..2), then toward its target (M5GFX does this:
 //                         one-way drive leaves charge that drifts the image grey within minutes)
@@ -161,8 +161,9 @@ static volatile bool gfx_pix;          // this pixel-mode session uses per-pixel
 static bool e_pix, e_pix_even;         // engine task: per-pixel counters in use; push parity
 static uint32_t* eP;                   // pixel mode: staging plane (row mode) or counter bit 1
 // Non-flashing tidy-up against ghosting: once the window has been still for e_tidy_ms, push every
-// pixel toward its current color for e_tidy_frames frames (ESC]pbtidy=MS, 0 disables).
-static int e_tidy_ms=1500, e_tidy_frames=3;
+// pixel the opposite way and then toward its current color, e_tidy_frames frames in all
+// (ESC]pbtidy=MS, 0 disables).
+static int e_tidy_ms=1500, e_tidy_frames=4;   // 2 opposite + 2 toward (see e_frame)
 static volatile bool e_keep_on;       // ESC]pbkeepon=1: never power down while idle
 static volatile int e_settle_frames;  // ESC]pbsettle=N: neutral frames after drawing, before power-down
 static int e_settle_left;
@@ -290,7 +291,8 @@ static esp_err_t e_bus_init(void) {
 // One window row: push the pixels where the target differs from what the panel holds (PaperBoy's
 // rule at row granularity: a changed row gets e_push_frames frames, then the panel is assumed to
 // hold the target). Two bit planes instead of per-pixel counters keep the state at 54 KB.
-// full: tidy pass, push every pixel toward its current color (black stays black, white stays white).
+// full: tidy pass, push every pixel toward its current color (black stays black, white stays white);
+// with kick, the opposite way (the tidy pass's first half).
 // eM keeps a pixel moving for the rest of its row's push even if its target flips back to what the
 // panel held (type-then-delete): without it such pixels stopped half-way and left gray marks.
 static void e_row(int r,uint8_t* out,bool last,bool full,bool kick) {
@@ -300,7 +302,7 @@ static void e_row(int r,uint8_t* out,bool last,bool full,bool kick) {
         if(full) drv=(w==E_SW-1)?0x0000ffffu:0xffffffffu;
         else {drv=m[w]|(tv^c[w]);m[w]=last?0:drv;}
         uint32_t blk=drv&tv, wht=drv&~tv;
-        if(kick && !full){uint32_t x=blk;blk=wht;wht=x;}   // balance: opposite first
+        if(kick){uint32_t x=blk;blk=wht;wht=x;}   // balance: opposite first
         if(last)c[w]=tv;
         int nbytes=(w==E_SW-1)?2:4;
         for(int j=0;j<nbytes;++j) {
@@ -663,7 +665,12 @@ static bool e_frame(void) {   // returns whether any row carried a real change
             int n=e_gfx?e_gfx_push_frames:e_push_frames, rem=--e_rowcnt[r];
             e_row(r,b+e_col0/4,rem==0,false,rem>=n-e_kick_frames(n));changed=true;
         }
-        else if(e_tidycnt[r]) {--e_tidycnt[r];e_row(r,b+e_col0/4,false,true,false);}
+        else if(e_tidycnt[r]) {   // balanced like a full keyboard redraw: the first half of the frames push
+            // the opposite way, so unchanged pixels get no net drive. One-way tidy pushes left charge that
+            // greyed the white background within minutes once the window was full width.
+            int rem=--e_tidycnt[r];
+            e_row(r,b+e_col0/4,false,true,e_balance>0 && rem>=(e_tidy_frames+1)/2);
+        }
         else memset(b+e_col0/4,0,E_WCOLS/4);
         if(kb_enabled) {if(kb)kb_row(px,b+E_WCOLS/4);else memset(b+E_WCOLS/4,0,KB_H/4);}
         e_send(b);k^=1;++rows;

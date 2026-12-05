@@ -155,8 +155,9 @@ What was changed:
 - **Balanced drive.** A pixel starting a change is first pushed the opposite way for a frame or two,
   as M5Stack's own display driver ([M5GFX](https://github.com/m5stack/M5GFX)) does. With one-way
   pushes only, static text drifted grey within minutes.
-- **Tidy pass.** After 1.5 s without changes, every pixel gets 3 more frames toward its current
-  colour. It doesn't flash, and it clears the ghosts that typing leaves.
+- **Tidy pass.** After 1.5 s without changes, every pixel gets 2 frames the opposite way, then 2
+  toward its current colour. It doesn't flash, it clears the ghosts that typing leaves, and the
+  balanced frames keep the background from greying.
 - **Type, then delete.** A pixel whose target flips back mid-push now finishes its push. Before,
   it stopped half-way and left a grey mark.
 - **Pixel mode** for full-screen programs (Doom, `gfxdemo`): per-pixel push counters, so a pixel
