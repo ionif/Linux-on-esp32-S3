@@ -15,8 +15,8 @@ and I just tested ideas on the board. Expect rough edges, and read the code befo
 
 ## What works
 
-- A portrait terminal on the panel, 68 or 80 columns (`termwidth 68|80`), with an on-screen touch
-  keyboard. Keys repeat when held.
+- A portrait terminal across the panel's full width, 77 or 90 columns (`termwidth 77|90`), with an
+  on-screen touch keyboard. Keys repeat when held.
 - The USB console and the panel are the same shell: what you type on either shows on both.
 - Wi-Fi (`wifi`), NTP and HTTPS.
 - Booting from the side button on battery, and turning off with `off`.
@@ -81,6 +81,7 @@ tools/papers3 build --fast            # or --kernel, or no option for a clean bu
 tools/papers3 flash                   # hands-off; writes only partitions that changed, keeps /etc and /home
 tools/papers3 run 'uname -a' 'free'   # run commands on the board's shell and print the output
 tools/papers3 push LOCAL /tmp/FILE    # copy a file to the board over USB
+tools/papers3 pull REMOTE LOCAL       # copy a file off the board
 ```
 
 `tools/bench-image.sh` runs the benchmark set used to compare images (cpubench, bignum, HTTPS
@@ -92,7 +93,7 @@ Open the USB console with any terminal program (the baud rate doesn't matter on 
 as root automatically. Telnet and SSH still need the password, which is `changeme123`: change it
 with `passwd`. Then run `wifi` to join a network.
 
-Things to try: `browse`, `doom`, `termwidth 80`, `off`.
+Things to try: `browse`, `doom`, `termwidth 90`, `off`.
 
 ## Toolchain note
 
@@ -110,7 +111,9 @@ From paulneja's and svermigo's work, unchanged here:
 - Bash as the login shell, with BusyBox as `/bin/sh`, and native `fork()` on NOMMU through
   software memory banks. Also Dash, GNU Make, socat, nano and Lua. (MicroPython was dropped from
   the PaperS3 image to make room for Doom.)
-- Users, permissions, `su`/`passwd`, per-user `cron`, and detachable `session` consoles.
+- Users, permissions, `su`/`passwd`, per-user `cron`, and detachable `session` consoles. To save
+  memory, cron and the kernel log daemon are off by default: `cron-server on` and `kernel-log on`
+  turn them on (the kernel log is still in `dmesg`).
 - Optional SSH (`ssh-server on|off`) and web server (`web-server on|off`), both off by default.
   Telnet is on and sends passwords in clear text: see [SECURITY.md](SECURITY.md).
 
@@ -140,15 +143,16 @@ From Wenting Zhang's [PaperBoy](https://gitlab.com/zephray/paperboy) (MIT; the n
 - the frame and gate timing, the 8-bit i80 bus setup and the power-on sequence;
 - the push codes, and the scheme of pushing a changed pixel for a fixed number of frames (4) instead
   of running a full waveform;
-- the placement of the 480x432 window on the panel;
+- the placement of the 480x432 window on the panel (pixel mode still uses it; the terminal now uses
+  the full 540-pixel width);
 - the PaperS3 pin map (the epdiy board file uses the same pins and delays, without PaperBoy code);
 - the GT911 touch setup (`main/touch.c`), ported to ESP-IDF's older I2C API.
 
 What was changed:
 
 - **Memory.** PaperBoy keeps a 4-bit counter for each pixel. Here the image and its push state
-  are 1-bit planes, three in the terminal (79 KB in core 0's internal RAM) and four in pixel mode
-  (105 KB), against about 127 KB for PaperBoy's layout over the same window. The planes are worked
+  are 1-bit planes, three in the terminal (89 KB in core 0's internal RAM for the full-width window)
+  and four in pixel mode (118 KB), against about 143 KB for PaperBoy's layout over the same window. The planes are worked
   on 32 pixels at a time, and only rows with pending changes are computed.
 - **Power.** Frames run only while something changes, and the panel powers down after 1 s idle.
   PaperBoy scans neutral frames all the time; `ESC ] pbscan=1 BEL` turns that back on.
@@ -166,8 +170,9 @@ What was changed:
   which doesn't exist on the ESP32-S3 (a likely boot-loop cause on older ESP-IDF), so we pass
   GPIO 47, the unused microSD CS pin.
 
-New in this port: the portrait terminal (68 or 80 columns), the on-screen keyboard and game pad,
-and the runtime controls (`ESC ] pb… BEL`, listed at the top of `pb_console.c`).
+New in this port: the full-width portrait terminal (77 or 90 columns), the on-screen keyboard and
+game pad (only the pixels that change are redrawn), and the runtime controls (`ESC ] pb… BEL`,
+listed at the top of `pb_console.c`).
 
 ## Credits
 
