@@ -430,6 +430,17 @@ static size_t on_header(char* b, size_t s, size_t n, void* u) {
     return len;
 }
 
+// True for duckduckgo.com and its subdomains (lite., html.).
+static int is_ddg(const char* url) {
+    const char* h = strstr(url, "://");
+    h = h ? h + 3 : url;
+    size_t n = strcspn(h, "/:?#");
+    static const char dom[] = "duckduckgo.com";
+    size_t dn = sizeof(dom) - 1;
+    if (n < dn || strncasecmp(h + n - dn, dom, dn)) return 0;
+    return n == dn || h[n - dn - 1] == '.';
+}
+
 static int load(struct doc* d, const char* url, char* final_url, size_t fsz, char* err, size_t esz) {
     static struct parser p;
     memset(&p, 0, sizeof(p));
@@ -444,7 +455,10 @@ static int load(struct doc* d, const char* url, char* final_url, size_t fsz, cha
     curl_easy_setopt(c, CURLOPT_ACCEPT_ENCODING, "");
     // Says what it is, including the libcurl it is built on: text.npr.org answers 403 to a
     // "Mozilla/5.0 ..." agent that isn't a browser, and to one without the libcurl part.
-    curl_easy_setopt(c, CURLOPT_USERAGENT, "browse/0.1 (PaperS3 e-paper) libcurl/" LIBCURL_VERSION);
+    // DuckDuckGo is the other way round: it serves an empty page to that agent, so search gets
+    // the Mozilla-prefixed one browse used before.
+    curl_easy_setopt(c, CURLOPT_USERAGENT, is_ddg(url) ? "Mozilla/5.0 (Linux; PaperS3 e-paper) browse/0.1"
+                                                       : "browse/0.1 (PaperS3 e-paper) libcurl/" LIBCURL_VERSION);
     curl_easy_setopt(c, CURLOPT_CONNECTTIMEOUT, 20L);
     curl_easy_setopt(c, CURLOPT_TIMEOUT, 90L);
     curl_easy_setopt(c, CURLOPT_WRITEFUNCTION, on_data);
