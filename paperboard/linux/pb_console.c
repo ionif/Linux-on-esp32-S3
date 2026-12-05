@@ -21,6 +21,9 @@
 #include "soc/rtc_cntl_reg.h"
 #include "soc/gpio_reg.h"
 #include "esp_cpu.h"
+#include "hal/dma_types.h"
+#include "soc/gdma_struct.h"
+#include "soc/lcd_cam_struct.h"
 #if CONFIG_HEAP_TASK_TRACKING
 #include "esp_heap_task_info.h"
 #endif
@@ -59,7 +62,7 @@ void pb_console_write(const uint8_t* data,size_t len);
 //                         once when its target flips (default); 1 = it finishes first; 0 = per row
 //   ESC ] pbgfxack=N BEL  engine, pixel mode: 1 = report each shown frame as ESC G ! / ESC G . on input
 //   ESC ] pbpad=N BEL   engine, pixel mode: 1 = game-pad buttons in the keyboard area (see pad_names)
-//   ESC ] pbfast=N BEL  engine speed tests, see e_send (bit 0 register pins, bit 1 skip zero rows)
+//   ESC ] pbfast=N BEL  engine speed tests, see e_send (bit 0 direct row start from IRAM, bit 1 skip zero rows)
 //   ESC ] pbkeepon=N BEL  engine: 1 = keep the panel powered while idle (test: does a static image
 //                         fade because of power-down?); 0 = power down after 1 s idle (default)
 //   ESC ] pbsettle=N BEL  engine: after drawing, scan N neutral frames before the panel may power
@@ -215,29 +218,71 @@ static IRAM_ATTR bool e_trans_done(esp_lcd_panel_io_handle_t io,esp_lcd_panel_io
 }
 // Row timing (pbmem "[row]"): CPU cycles waiting for the previous row's DMA, starting this one, and
 // rows sent / skipped since the last report. Speed tests (ESC]pbfast=N, default 0):
-//   bit 0: set CKV and LE by register writes instead of gpio_set_level();
+//   bit 0: direct row start. ESP-IDF's tx_color costs ~65 us a row (queue, interrupt, descriptor
+//          setup, mostly running from flash, whose cache Linux on core 1 keeps evicting). This path
+//          runs from IRAM, sets CKV/LE by register writes, reuses a fixed DMA descriptor per row
+//          buffer, and starts the GDMA channel and LCD_CAM itself, polling the LCD's trans-done bit.
+//          The esp_lcd interrupt stays out of it (it disables itself after its last transaction).
 //   bit 1: skip the DMA of an all-zero row when the source drivers already hold zeros (the previous
-//          row shifted was zero too). The latch then outputs zeros again; a row that drives pixels is
-//          always followed by a full DMA, so its gate-on time is unchanged.
+//          row shifted was zero too). Shortens how long blank rows are driven; off by default.
 static volatile int e_fast;
+static int e_mode;                     // e_fast latched at frame start (bit 0 only if the channel is known)
+static int e_dma_ch=-1;                // GDMA TX channel wired to LCD_CAM (found by its peripheral select)
+static DRAM_ATTR dma_descriptor_t e_dsc[3];   // e_buf[0], e_buf[1], e_zero
 static bool e_shifted_zero;
 static uint32_t e_cyc_wait, e_cyc_tx, e_rows_sent, e_rows_skipped;
-static inline void e_pin(int pin,int v) {   // pins < 32 (CKV 18, LE 15)
-    if(e_fast&1)REG_WRITE(v?GPIO_OUT_W1TS_REG:GPIO_OUT_W1TC_REG,1u<<pin);
-    else gpio_set_level(pin,v);
+static int e_find_lcd_dma(void) {
+    for(int ch=0;ch<5;++ch) if(GDMA.channel[ch].out.peri_sel.sel==5) return ch;   // 5: LCD_CAM
+    return -1;
 }
-static void e_send(const uint8_t* row) {
+static IRAM_ATTR void e_wait_dma(void) {
+    if(e_mode&1){while(!(LCD_CAM.lc_dma_int_raw.val&2)){}}   // bit 1: lcd_trans_done
+    else{while(!e_dma_done){}}
+}
+static IRAM_ATTR void e_send(const uint8_t* row) {
     uint32_t c0=esp_cpu_get_cycle_count();
-    while(!e_dma_done){}
+    e_wait_dma();
     uint32_t c1=esp_cpu_get_cycle_count();
-    e_pin(E_GDCK,0);e_pin(E_SDLE,1);e_pin(E_SDLE,0);e_pin(E_GDCK,1);
     bool zero=row==e_zero;
     e_cyc_wait+=c1-c0;
-    if(zero && e_shifted_zero && (e_fast&2)){++e_rows_skipped;return;}   // nothing new to shift in
-    e_dma_done=false;
-    esp_lcd_panel_io_tx_color(e_io,-1,row,E_ROW_BYTES);
+    if(e_mode&1) {
+        REG_WRITE(GPIO_OUT_W1TC_REG,1u<<E_GDCK);REG_WRITE(GPIO_OUT_W1TS_REG,1u<<E_SDLE);
+        REG_WRITE(GPIO_OUT_W1TC_REG,1u<<E_SDLE);REG_WRITE(GPIO_OUT_W1TS_REG,1u<<E_GDCK);
+        if(zero && e_shifted_zero && (e_mode&2)){++e_rows_skipped;return;}
+        dma_descriptor_t* d=&e_dsc[zero?2:row==e_buf[0]?0:1];
+        d->dw0.owner=DMA_DESCRIPTOR_BUFFER_OWNER_DMA;
+        LCD_CAM.lc_dma_int_clr.val=2;
+        GDMA.channel[e_dma_ch].out.link.addr=(uint32_t)d;
+        GDMA.channel[e_dma_ch].out.link.start=1;
+        esp_rom_delay_us(1);                 // as esp_lcd: let the DMA reach the LCD FIFO
+        LCD_CAM.lcd_user.lcd_update=1;LCD_CAM.lcd_user.lcd_start=1;
+    } else {
+        gpio_set_level(E_GDCK,0);gpio_set_level(E_SDLE,1);gpio_set_level(E_SDLE,0);gpio_set_level(E_GDCK,1);
+        if(zero && e_shifted_zero && (e_mode&2)){++e_rows_skipped;return;}
+        e_dma_done=false;
+        esp_lcd_panel_io_tx_color(e_io,-1,row,E_ROW_BYTES);
+    }
     e_shifted_zero=zero;
     e_cyc_tx+=esp_cpu_get_cycle_count()-c1;++e_rows_sent;
+}
+// Called at frame start: pick the path for this frame. Switching back to esp_lcd needs its done flag
+// set (the last direct row finished at the previous frame end).
+static void e_pick_mode(void) {
+    int m=e_fast;
+    if(m&1) {
+        if(e_dma_ch<0 || GDMA.channel[e_dma_ch].out.peri_sel.sel!=5)e_dma_ch=e_find_lcd_dma();
+        if(e_dma_ch<0)m&=~1;
+        else if(!(e_mode&1)) {   // entering: let esp_lcd finish, then fix the descriptors
+            while(!e_dma_done){}
+            const uint8_t* bufs[3]={e_buf[0],e_buf[1],e_zero};
+            for(int i=0;i<3;++i){
+                e_dsc[i].dw0.size=E_ROW_BYTES;e_dsc[i].dw0.length=E_ROW_BYTES;e_dsc[i].dw0.suc_eof=1;
+                e_dsc[i].dw0.owner=DMA_DESCRIPTOR_BUFFER_OWNER_DMA;e_dsc[i].buffer=(void*)bufs[i];e_dsc[i].next=NULL;
+            }
+            LCD_CAM.lcd_user.lcd_cmd=0;LCD_CAM.lcd_user.lcd_dummy=0;LCD_CAM.lcd_user.lcd_dout=1;
+        }
+    } else if(e_mode&1) e_dma_done=true;
+    e_mode=m;
 }
 static void e_power(bool on) {
     if(on==e_powered)return;
@@ -345,6 +390,7 @@ static bool e_row_pix(int r,uint8_t* out,bool even) {
     return left!=0;
 }
 static void e_frame_start(void) {
+    e_pick_mode();
     gpio_set_level(E_GDCK,1);esp_rom_delay_us(7);gpio_set_level(E_GDSP,0);esp_rom_delay_us(10);
     gpio_set_level(E_GDCK,0);gpio_set_level(E_GDCK,1);esp_rom_delay_us(8);gpio_set_level(E_GDSP,1);
     esp_rom_delay_us(10);gpio_set_level(E_GDCK,0);
@@ -353,7 +399,7 @@ static void e_frame_start(void) {
 }
 static void e_frame_end(void) {
     for(int i=0;i<E_POST;++i)e_send(e_zero);
-    while(!e_dma_done){}
+    e_wait_dma();
 }
 // A frame where every pixel gets "no change": each row's storage capacitors are refreshed at zero drive
 // (PaperBoy scans these whenever it has nothing to draw, so pixels are held instead of drifting).
