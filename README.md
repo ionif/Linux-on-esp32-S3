@@ -164,8 +164,14 @@ What was changed:
   balanced frames keep the background from greying.
 - **Type, then delete.** A pixel whose target flips back mid-push now finishes its push. Before,
   it stopped half-way and left a grey mark.
-- **Pixel mode** for full-screen programs (Doom, `gfxdemo`): per-pixel push counters, so a pixel
-  can turn round at once, 6 frames per change, and an acknowledgement for each frame shown.
+- **Pixel mode** for full-screen programs (Doom, `gfxdemo`, `pbfilm`): per-pixel push counters, so a
+  pixel can turn round at once, 6 frames per change, and an acknowledgement for each frame shown.
+  `ESC ] pbgfx=1 BEL` gives PaperBoy's centered 480×432 window; `pbgfx=2` the whole 540×432.
+- **Films.** `paperboard/film/make-film.sh` (on a Mac or PC, with ffmpeg) turns a video into a
+  `.pbf` film: ordered dithering, so still areas don't shimmer, and only the bytes that change
+  are stored. `pbfilm` plays one from a file or a stream, for example
+  `wget -q -O - http://HOST:8000/film.pbf | pbfilm` with `python3 -m http.server` on the other
+  machine. q quits, space pauses.
 - **DC pin.** The i80 bus wants a DC pin that the panel doesn't have. PaperBoy passes GPIO 49,
   which doesn't exist on the ESP32-S3 (a likely boot-loop cause on older ESP-IDF), so we pass
   GPIO 47, the unused microSD CS pin.

@@ -109,6 +109,7 @@ def pack(selected, output):
             install(PROGRAMS / 'doom', tree / 'usr/bin/doom')
             install(PROGRAMS / 'doomgeneric-LICENSE', tree / 'usr/share/licenses/doomgeneric/LICENSE', 0o644)
         install(PROGRAMS / 'gfxdemo', tree / 'usr/bin/gfxdemo')
+        install(PROGRAMS / 'pbfilm', tree / 'usr/bin/pbfilm')   # film player (paperboard/film)
         install(PROGRAMS / 'cpubench', tree / 'usr/bin/cpubench')
         install(PROGRAMS / 'pooltest', tree / 'usr/bin/pooltest')
         install(PROGRAMS / 'poolstress', tree / 'usr/bin/poolstress')
