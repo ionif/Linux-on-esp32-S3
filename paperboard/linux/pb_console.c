@@ -166,7 +166,7 @@ static uint32_t* eP;                   // pixel mode: staging plane (row mode) o
 // Non-flashing tidy-up against ghosting: once the window has been still for e_tidy_ms, push every
 // pixel the opposite way and then toward its current color, e_tidy_frames frames in all
 // (ESC]pbtidy=MS, 0 disables).
-static int e_tidy_ms=1500, e_tidy_frames=4;   // 2 opposite + 2 toward (see e_frame)
+static int e_tidy_ms=600, e_tidy_frames=4;   // 2 opposite + 2 toward (see e_frame)
 static volatile bool e_keep_on;       // ESC]pbkeepon=1: never power down while idle
 static volatile int e_settle_frames;  // ESC]pbsettle=N: neutral frames after drawing, before power-down
 static int e_settle_left;
@@ -701,7 +701,15 @@ static bool e_frame(void) {   // returns whether any row carried a real change
     unsigned rows=0;int k=0;bool changed=false;
     e_frame_start();
     for(int r=0;r<E_WROWS;++r) {
-        if(e_dirty[r]){e_dirty[r]=0;e_rowcnt[r]=e_pix?1:(uint8_t)(e_gfx?e_gfx_push_frames:e_push_frames);e_tidycnt[r]=0;}   // (re)start the push
+        if(e_dirty[r]) {
+            // A tidy pass part-way through (its first half pushes the opposite way) must not be cut off:
+            // rows stopped after the opposite half kept a net opposite push and showed as grey bands.
+            // Give the row as many toward frames as it had opposite ones, then start the new push
+            // (at most half the tidy, ~2 frames, later).
+            int tc=e_tidycnt[r], tn=e_tidy_frames;
+            if(e_balance>0 && tc>0 && tc<tn) {if(tc>(tn+1)/2)e_tidycnt[r]=(uint8_t)(tn-tc);}
+            else {e_dirty[r]=0;e_rowcnt[r]=e_pix?1:(uint8_t)(e_gfx?e_gfx_push_frames:e_push_frames);e_tidycnt[r]=0;}   // (re)start the push
+        }
         int px=(e_rot&1)?(E_WROWS-1-r):r;
         bool kb=kb_row_active(px);
         if(!e_rowcnt[r] && !e_tidycnt[r] && !kb){e_send(e_zero);continue;}
@@ -1376,10 +1384,7 @@ static void console_task(void* arg) {
         last=xTaskGetTickCount();pending=false;
     }
 }
-void pb_console_write(const uint8_t* data,size_t len) {
-    if(!queue)return;
-    if(pb_pixels(data,len))return;
-    if(pb_control(data,len)){if(e_task)xTaskNotifyGive(e_task);return;}
+static void pb_queue_text(const uint8_t* data,size_t len) {
     while(len) {
         struct chunk c={.len=len>128?128:len};
         memcpy(c.bytes,data,c.len);
@@ -1388,6 +1393,27 @@ void pb_console_write(const uint8_t* data,size_t len) {
         if(xQueueSend(queue,&c,pdMS_TO_TICKS(10))!=pdTRUE)++dropped_chunks;
         data+=c.len;len-=c.len;
     }
+}
+void pb_console_write(const uint8_t* data,size_t len) {
+    if(!queue)return;
+    if(pb_pixels(data,len))return;
+    // Control sequences (ESC ] pb ... BEL) are taken wherever they are in the packet: epd-shell
+    // forwards what one read of the PTY returns, so a sequence often shares a packet with the text
+    // around it (printf '...'; echo x). Only a whole packet used to count, and those were dropped.
+    const uint8_t* text=data;
+    bool ctl=false;
+    for(size_t i=0;i+4<len;) {
+        if(data[i]==0x1b && data[i+1]==']' && data[i+2]=='p' && data[i+3]=='b') {
+            const uint8_t* bel=memchr(data+i+4,0x07,len-i-4);
+            if(bel && pb_control(data+i,(size_t)(bel-(data+i))+1)) {
+                pb_queue_text(text,(size_t)(data+i-text));
+                ctl=true;i=(size_t)(bel-data)+1;text=data+i;continue;
+            }
+        }
+        ++i;
+    }
+    pb_queue_text(text,(size_t)(data+len-text));
+    if(ctl && e_task)xTaskNotifyGive(e_task);
 }
 // ---- GT911 touch test (PaperS3) -------------------------------------------------------------
 // Adapted from PaperBoyS3 main/touch.c by Wenting Zhang (MIT, as the rest of PaperBoy): pins,
