@@ -55,7 +55,8 @@ void pb_console_write(const uint8_t* data,size_t len);
 //   ESC ] pbeng=N BEL   0 keeps the epdiy renderer (only before the engine has started)
 //   ESC ] pbcols=N BEL  terminal width 77 (7-px cells) or 90 (6-px cells, 5x7 font); see termwidth
 //   ESC ] pbpoweroff BEL  finish drawing, power the panel down, pulse the PaperS3 power-hold pin
-//   ESC ] pbgfx=N BEL   engine: 1 = pixel mode (ESC _ px packets draw the window), 0 = terminal
+//   ESC ] pbgfx=N BEL   engine: 1 = pixel mode (ESC _ px packets draw the 480x432 window), 2 = pixel
+//                       mode 540x432 (whole width), 0 = terminal
 //   ESC ] pbsync BEL    engine, pixel mode: end of frame; shown once the previous frame has settled
 //   ESC ] pbgfxframes=N BEL  engine, pixel mode: pushes per change (default 6; terminal uses pbframes)
 //   ESC ] pbgfxpix=N BEL  engine, pixel mode: 2 = per-pixel push counters, a pixel turns round at
@@ -136,9 +137,10 @@ static const int e_data_pins[8]={6,14,7,12,9,11,8,10};
 // again onto two more rows (two streaks through the prompt, whose '#' is on that edge).
 #define E_PRE 0
 #define E_POST 2
-// Pixel mode keeps PaperBoy's 480-px window, centered, so programs drawing 480 px wide are unchanged.
+// Pixel mode: pbgfx=1 keeps PaperBoy's 480-px window, centered, so programs drawing 480 px wide are
+// unchanged; pbgfx=2 takes all 540 px (same planes, no extra memory).
 #define GFX_W 480
-#define GFX_X0 ((E_WROWS-GFX_W)/2)
+static int gfx_w=GFX_W, gfx_x0=(E_WROWS-GFX_W)/2;
 #define E_WCOLS 432                    // window: 432 panel columns (portrait height); col 0 = top edge with USB down
 #define E_SW 14                        // plane words per row (432 bits -> 54 bytes, padded to 56)
 #define E_PLANE (E_WROWS*E_SW)
@@ -1042,11 +1044,11 @@ static bool pb_pixels(const uint8_t* d,size_t n) {
     if(!e_on || !e_gfx){++gfx_bad;return true;}
     unsigned x0=d[4]|(unsigned)d[5]<<8, yb=d[6], nb=d[7], nc=d[8]|(unsigned)d[9]<<8;
     const uint8_t* p=d+10;
-    if(!nb || n-10<(size_t)nc*nb || (yb+nb)*8>E_WCOLS || x0+nc>GFX_W){++gfx_bad;return true;}
+    if(!nb || n-10<(size_t)nc*nb || (yb+nb)*8>E_WCOLS || x0+nc>(unsigned)gfx_w){++gfx_bad;return true;}
     bool direct=!eP||gfx_pix;   // per-pixel drive (or no SRAM for staging): straight into eT
     uint32_t* plane=direct?eT:eP;
     for(unsigned i=0;i<nc;++i,p+=nb) {
-        int px=GFX_X0+(int)(x0+i), r=(e_rot&1)?(E_WROWS-1-px):px;
+        int px=gfx_x0+(int)(x0+i), r=(e_rot&1)?(E_WROWS-1-px):px;
         uint8_t* row=(uint8_t*)plane+r*E_SW*4;
         if(!(e_rot&2)) {
             if(!memcmp(row+yb,p,nb))continue;
@@ -1107,8 +1109,10 @@ static void kb_slices(void) {
     kb_drv=(uint8_t(*)[KB_HB])(b+sizeof(kb_bmp));memset(kb_drv,0,sizeof(kb_bmp));
     kb_shown=(uint8_t(*)[KB_HB])b;kb_shown_valid=false;
 }
-static void pb_gfx(bool on) {   // IPC task: same task as the pixel packets, so ordering holds
+static void pb_gfx(int mode) {   // IPC task: same task as the pixel packets, so ordering holds
+    bool on=mode!=0;
     if(!e_on || on==e_gfx)return;
+    if(on){gfx_w=mode==2?E_WROWS:GFX_W;gfx_x0=(E_WROWS-gfx_w)/2;}
     if(!on){req_pad=0;gfx_ack=false;}   // the pad and acks belong to pixel mode
     if(on) {
         // Staging plane: allocated on first use and kept (freeing it could race the engine).
@@ -1299,7 +1303,7 @@ static bool pb_control(const uint8_t* d,size_t n) {
     else if(m>11 && !memcmp(p,"tidyframes=",11)){int v=pb_num(d,15,n-1);if(v>=1&&v<=30)e_tidy_frames=v;}
     else if(m>5 && !memcmp(p,"fast=",5)){e_fast=pb_num(d,9,n-1)&3;}
     else if(m>7 && !memcmp(p,"keepon=",7)){e_keep_on=pb_num(d,11,n-1)!=0;if(!e_keep_on && e_task)xTaskNotifyGive(e_task);}
-    else if(m>4 && !memcmp(p,"gfx=",4))pb_gfx(pb_num(d,8,n-1)!=0);
+    else if(m>4 && !memcmp(p,"gfx=",4))pb_gfx(pb_num(d,8,n-1));
     else if(m==4 && !memcmp(p,"sync",4))pb_gfx_sync();
     else if(m>7 && !memcmp(p,"gfxpix=",7))e_pix_wanted=pb_num(d,11,n-1);
     else if(m>7 && !memcmp(p,"gfxack=",7)){if(e_gfx)gfx_ack=pb_num(d,11,n-1)!=0;}
