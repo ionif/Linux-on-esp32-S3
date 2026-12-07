@@ -1,6 +1,9 @@
 // pbfilm - play a PBF film (paperboard/film/make-film.sh) in the PaperS3's pixel mode.
-//   pbfilm [-r FPS] [FILE]     FILE or "-" (default): stdin, e.g. streamed from another machine:
+//   pbfilm [-r FPS] [-b KB] [-v] [FILE]   FILE or "-" (default): stdin, e.g. streamed from another machine:
 //   wget -q -O - http://HOST:8000/film.pbf | pbfilm
+//   -b KB: read-ahead buffer (default 1024, about 8 s of a full-screen film; half is filled before
+//   playing). Wi-Fi delivers in bursts with pauses; without it every pause froze the picture.
+//   -v: every 5 s, how long playback waited for data and how long the panel writes took (stderr).
 //   PBFILM_DEV=path writes the panel packets to a file (host tests).
 //   Keys (from /dev/tty): q or Ctrl-C quits, space pauses. Prints shown/skipped frames at the end.
 // Frames are XOR deltas in column order (see pbf-encode.c). Each one is applied to fb, and the
@@ -77,14 +80,63 @@ static int key(void) {   // next key from the terminal, -1 if none
     struct pollfd p={.fd=tty,.events=POLLIN};char c;
     return poll(&p,1,0)>0 && read(tty,&c,1)==1 ? (unsigned char)c : -1;
 }
+// Read-ahead FIFO in 64 KB chunks (one large block may not exist on this NOMMU system).
+#define CH 65536
+static uint8_t** fq;static size_t fqn,fq_head,fq_tail;static int fq_eof,in_fd;
+static double wait_s;static unsigned stalls;
+static size_t fq_len(void){return fq_tail-fq_head;}
+static int fq_fill(void) {   // take what the input has now, without blocking; -1 on error
+    while(fq_len()<fqn*CH && !fq_eof) {
+        size_t off=fq_tail%CH, room=CH-off, space=fqn*CH-fq_len();
+        if(room>space)room=space;
+        ssize_t r=read(in_fd,fq[(fq_tail/CH)%fqn]+off,room);
+        if(r>0){fq_tail+=(size_t)r;continue;}
+        if(r==0){fq_eof=1;break;}
+        if(errno==EAGAIN||errno==EWOULDBLOCK)break;
+        if(errno==EINTR&&!stop)continue;
+        return -1;
+    }
+    return 0;
+}
+static int fq_get(void* dst,size_t n) {   // 1 = got n bytes, 0 = clean end, -1 = error or cut short
+    double t=0;
+    while(fq_len()<n) {
+        if(fq_fill())return -1;
+        if(fq_len()>=n)break;
+        if(fq_eof)return fq_len()==0?0:-1;
+        if(stop)return -1;
+        if(!t)t=now();
+        struct pollfd p={.fd=in_fd,.events=POLLIN};poll(&p,1,100);
+    }
+    if(t){double d=now()-t;wait_s+=d;if(d>0.05)++stalls;}
+    for(size_t got=0;got<n;) {
+        size_t off=fq_head%CH, k=CH-off;if(k>n-got)k=n-got;
+        memcpy((uint8_t*)dst+got,fq[(fq_head/CH)%fqn]+off,k);got+=k;fq_head+=k;
+    }
+    return 1;
+}
+static void idle_until(double t) {   // sleep until t, reading ahead meanwhile
+    for(;;) {
+        fq_fill();
+        double d=t-now();
+        if(d<=0)return;
+        if(fq_eof||fq_len()>=fqn*CH){nap(d);return;}
+        struct pollfd p={.fd=in_fd,.events=POLLIN};poll(&p,1,(int)(d*1000)+1);
+    }
+}
 static size_t varint(const uint8_t* b,size_t n,size_t* i,int* bad) {
     size_t v=0;unsigned s=0;
     for(;;){if(*i>=n||s>28){*bad=1;return 0;}uint8_t c=b[(*i)++];v|=(size_t)(c&0x7f)<<s;s+=7;if(!(c&0x80))return v;}
 }
 int main(int argc,char** argv) {
-    double fps=0;int a=1;
-    if(a+1<argc && !strcmp(argv[a],"-r")){fps=atof(argv[a+1]);a+=2;}
-    if(a+1<argc || (a<argc && argv[a][0]=='-' && argv[a][1])){fprintf(stderr,"usage: pbfilm [-r FPS] [FILE|-]\n");return 2;}
+    double fps=0;int a=1,verbose=0;long bufkb=1024;
+    for(;a<argc;++a) {
+        if(a+1<argc && !strcmp(argv[a],"-r"))fps=atof(argv[++a]);
+        else if(a+1<argc && !strcmp(argv[a],"-b"))bufkb=atol(argv[++a]);
+        else if(!strcmp(argv[a],"-v"))verbose=1;
+        else break;
+    }
+    if(a+1<argc || (a<argc && argv[a][0]=='-' && argv[a][1]) || bufkb<64){fprintf(stderr,"usage: pbfilm [-r FPS] [-b KB] [-v] [FILE|-]\n");return 2;}
     int in=a<argc && strcmp(argv[a],"-") ? open(argv[a],O_RDONLY) : STDIN_FILENO;
     if(in<0){perror(argv[a]);return 1;}
     uint8_t hdr[16];
@@ -99,6 +151,15 @@ int main(int argc,char** argv) {
     uint8_t* buf=malloc(cap);
     fbm=calloc((size_t)WW*WNB,1);shownm=calloc((size_t)WW*WNB,1);
     if(!buf||!fbm||!shownm){fprintf(stderr,"pbfilm: out of memory\n");return 1;}
+    fqn=(size_t)(bufkb+63)/64;fq=calloc(fqn,sizeof(*fq));
+    for(size_t c=0;fq&&c<fqn;++c)if(!(fq[c]=malloc(CH))){fqn=c;break;}   // as much as there is
+    if(!fq||fqn<1){fprintf(stderr,"pbfilm: out of memory\n");return 1;}
+    in_fd=in;fcntl(in,F_SETFL,fcntl(in,F_GETFL)|O_NONBLOCK);
+    signal(SIGINT,on_sig);
+    while(!stop && !fq_eof && fq_len()<fqn*CH/2){   // fill half the buffer first
+        if(fq_fill()){perror("pbfilm: read");return 1;}
+        struct pollfd p={.fd=in,.events=POLLIN};poll(&p,1,100);
+    }
     const char* dev=getenv("PBFILM_DEV");   // testing: write the packets to a file instead
     if(!dev)dev="/dev/epd";
     epd=open(dev,O_WRONLY|O_CREAT|O_TRUNC,0644);
@@ -111,17 +172,17 @@ int main(int argc,char** argv) {
     signal(SIGINT,on_sig);signal(SIGTERM,on_sig);signal(SIGHUP,on_sig);signal(SIGPIPE,SIG_IGN);
     ctl(full?"\033]pbgfx=3\007":gw>480?"\033]pbgfx=2\007":"\033]pbgfx=1\007");   // starts white; shown matches
     unsigned frames=0,sent=0,skipped=0,run=0;int err=0;
-    double t0=now(),paused_at=0;
+    double t0=now(),paused_at=0,next_report=t0+5,flush_s=0;unsigned rep_skip=0;
     while(!stop) {
         int k=key();
         if(k=='q'||k==3)break;
-        if(k==' '){paused_at=now();while(!stop){k=key();if(k==' '||k=='q'||k==3)break;nap(0.05);}
+        if(k==' '){paused_at=now();while(!stop){k=key();if(k==' '||k=='q'||k==3)break;idle_until(now()+0.05);}
             if(k=='q'||k==3)break;t0+=now()-paused_at;}
         uint8_t n4[4];
-        int r=readn(in,n4,4);
+        int r=fq_get(n4,4);
         if(r==0)break;
         size_t n=(size_t)n4[0]|(size_t)n4[1]<<8|(size_t)n4[2]<<16|(size_t)n4[3]<<24;
-        if(r<0||n>cap||readn(in,buf,n)!=1){if(!stop)fprintf(stderr,"pbfilm: film cut short at frame %u\n",frames);err=1;break;}
+        if(r<0||n>cap||fq_get(buf,n)!=1){if(!stop)fprintf(stderr,"pbfilm: film cut short at frame %u\n",frames);err=1;break;}
         size_t i=0,pos=0;int bad=0;
         while(i<n && !bad) {
             pos+=varint(buf,n,&i,&bad);size_t c=varint(buf,n,&i,&bad);
@@ -134,10 +195,17 @@ int main(int argc,char** argv) {
         double due=t0+frames/fps, late=now()-due;
         if(late>0 && run<3){++skipped;++run;continue;}   // behind: catch up before sending
         run=0;
+        double tf=now();
         if(flush(ox,ox+w)){perror("write /dev/epd");err=1;break;}
         ctl("\033]pbsync\007");
+        flush_s+=now()-tf;
         ++sent;
-        nap(due-now());
+        if(verbose && now()>=next_report) {
+            fprintf(stderr,"pbfilm: %4.0f s  buffer %4zu KB  waited %5.0f ms (%u stalls)  panel writes %5.0f ms  skipped %u\n",
+                    now()-t0,fq_len()/1024,wait_s*1000,stalls,flush_s*1000,skipped-rep_skip);
+            wait_s=0;stalls=0;flush_s=0;rep_skip=skipped;next_report+=5;
+        }
+        idle_until(due);
     }
     if(run && !stop && !err && !flush(ox,ox+w)){ctl("\033]pbsync\007");++sent;}   // frames skipped at the end
     double dt=now()-t0;
