@@ -190,7 +190,7 @@ static volatile uint8_t e_dirty[E_WROWS];
 static uint8_t e_rowcnt[E_WROWS];      // frames of pushing left per row
 static uint16_t e_lutb[256], e_lutw[256];
 static bool e_on, e_tried, e_powered;
-static int e_col0=0, e_rot=1, e_swap=0, e_clk=24, e_dc=-2;   // rot=1: un-mirrors text on the PaperS3 (user, first boot)
+static int e_col0=0, e_rot=1, e_swap=0, e_clk=12, e_dc=-2;   // rot=1: un-mirrors text on the PaperS3 (user, first boot)
 static TaskHandle_t e_task;
 static unsigned e_frames, e_rows_last;
 static int64_t e_frame_us;
