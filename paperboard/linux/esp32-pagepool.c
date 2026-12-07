@@ -567,7 +567,8 @@ static int pp_probe(struct platform_device *pdev)
 		struct reserved_mem *r0 = c0 ? of_reserved_mem_lookup(c0) : NULL;
 
 		of_node_put(c0);
-		pp->cmd->flags = r0 && r0->base == 0x3dff0000 && r0->size >= 0x10000 ? PP_FLAG_CORE0MEM : 0;
+		pp->cmd->flags = r0 && r0->base <= 0x3dff0000 && r0->base + r0->size == 0x3e000000 ?
+			PP_FLAG_CORE0MEM | (r0->base <= 0x3dfc0000 ? 8u /* 256 KB: full-screen pixel mode */ : 0) : 0;
 	}
 	ret = pp_io(pp);
 	if (ret || !pp->cmd->window) {

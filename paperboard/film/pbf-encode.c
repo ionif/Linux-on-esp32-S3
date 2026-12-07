@@ -1,7 +1,8 @@
 // pbf-encode - turn 8-bit grey frames (ffmpeg -f rawvideo -pix_fmt gray) into a PBF film for pbfilm.
 // Runs on the host (macOS/Linux): cc -O2 -o pbf-encode pbf-encode.c
 //   ffmpeg ... -f rawvideo -pix_fmt gray - | pbf-encode W H FPS > film.pbf
-// W <= 540 (portrait columns), H a multiple of 8, <= 432. make-film.sh does the ffmpeg part.
+// W <= 540 (portrait columns), H a multiple of 8, <= 960 (over 432 plays full screen, pbgfx=3).
+// make-film.sh does the ffmpeg part.
 //
 // Dithering is ordered (8x8 Bayer): a still area gives the same pattern frame after frame, so only
 // what moves changes. Error diffusion (as Doom uses) makes the whole picture shimmer, and on
@@ -26,7 +27,7 @@ static size_t varint(uint8_t* p,size_t v){size_t n=0;do{uint8_t b=v&0x7f;v>>=7;p
 int main(int argc,char** argv) {
     if(argc!=4){fprintf(stderr,"usage: pbf-encode W H FPS < gray frames > film.pbf\n");return 2;}
     int w=atoi(argv[1]),h=atoi(argv[2]);double fps=atof(argv[3]);
-    if(w<1||w>540||h<8||h>432||h%8||fps<=0||fps>60){fprintf(stderr,"pbf-encode: bad size or fps\n");return 2;}
+    if(w<1||w>540||h<8||h>960||h%8||fps<=0||fps>60){fprintf(stderr,"pbf-encode: bad size or fps\n");return 2;}
     size_t nb=(size_t)h/8, fsz=(size_t)w*nb;
     uint8_t *grey=malloc((size_t)w*h),*cur=calloc(fsz,1),*prev=calloc(fsz,1),*out=malloc(fsz*3+16);
     if(!grey||!cur||!prev||!out)return 1;

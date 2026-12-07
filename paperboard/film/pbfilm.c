@@ -7,7 +7,8 @@
 // columns that differ from what the panel was last sent go out as "ESC _ p x" packets (as gfxdemo),
 // then ESC]pbsync. Paced by the clock: when behind (slow network, busy CPU), frames are applied
 // without being sent, at most 3 in a row, so the picture catches up instead of drifting late.
-// Films wider than 480 px use the whole-width window (ESC]pbgfx=2), centered either way.
+// Films wider than 480 px use the whole-width window (ESC]pbgfx=2), taller than 432 full screen
+// (ESC]pbgfx=3, 540x960, no keyboard: a tap on the panel types q), centered either way.
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
@@ -20,12 +21,14 @@
 #include <termios.h>
 #include <time.h>
 #include <unistd.h>
-#define WW 540            // widest window (pbgfx=2)
-#define WH 432
-#define WNB (WH/8)
+#define WW 540            // widest window (pbgfx=2, 3)
+#define WH 960            // tallest (pbgfx=3); 432 otherwise
 #define MAXPKT 512        // /dev/epd write limit
 #define HDR 10
-static unsigned char fb[WW][WNB], shown[WW][WNB];
+static int WNB;           // bytes per window column: 54, or 120 full screen
+static unsigned char *fbm, *shownm;   // [x*WNB + byte]
+#define fb(x) (fbm+(size_t)(x)*WNB)
+#define shown(x) (shownm+(size_t)(x)*WNB)
 static int epd=-1, tty=-1, raw;
 static struct termios saved;
 static volatile sig_atomic_t stop;
@@ -43,17 +46,17 @@ static int readn(int fd,void* p,size_t n) {   // 1 = got n bytes, 0 = end of fil
     return 1;
 }
 static unsigned long sent_bytes;
-// Send the columns x0..x1-1 that differ from shown[], in runs trimmed to the changed bytes.
+// Send the columns x0..x1-1 that differ from shown, in runs trimmed to the changed bytes.
 static int flush(int x0,int x1) {
     unsigned char pkt[MAXPKT];
     int x=x0;
     while(x<x1) {
-        if(!memcmp(fb[x],shown[x],WNB)){++x;continue;}
+        if(!memcmp(fb(x),shown(x),WNB)){++x;continue;}
         int lo=WNB,hi=-1,xe=x;
-        while(xe<x1 && memcmp(fb[xe],shown[xe],WNB)) {
+        while(xe<x1 && memcmp(fb(xe),shown(xe),WNB)) {
             int l=0,h=WNB-1;
-            while(fb[xe][l]==shown[xe][l])++l;
-            while(fb[xe][h]==shown[xe][h])--h;
+            while(fb(xe)[l]==shown(xe)[l])++l;
+            while(fb(xe)[h]==shown(xe)[h])--h;
             int nlo=l<lo?l:lo, nhi=h>hi?h:hi;
             if((xe-x+1)*(nhi-nlo+1)>MAXPKT-HDR)break;
             lo=nlo;hi=nhi;++xe;
@@ -62,7 +65,7 @@ static int flush(int x0,int x1) {
         pkt[0]=0x1b;pkt[1]='_';pkt[2]='p';pkt[3]='x';
         pkt[4]=(unsigned char)x;pkt[5]=(unsigned char)(x>>8);pkt[6]=(unsigned char)lo;pkt[7]=(unsigned char)nb;
         pkt[8]=(unsigned char)nc;pkt[9]=(unsigned char)(nc>>8);
-        for(int i=0;i<nc;++i){memcpy(pkt+HDR+i*nb,fb[x+i]+lo,nb);memcpy(shown[x+i]+lo,fb[x+i]+lo,nb);}
+        for(int i=0;i<nc;++i){memcpy(pkt+HDR+i*nb,fb(x+i)+lo,nb);memcpy(shown(x+i)+lo,fb(x+i)+lo,nb);}
         if(put(pkt,HDR+(size_t)nc*nb))return -1;
         sent_bytes+=HDR+(size_t)nc*nb;
         x=xe;
@@ -89,10 +92,13 @@ int main(int argc,char** argv) {
     int w=hdr[4]|hdr[5]<<8, h=hdr[6]|hdr[7]<<8;
     if(fps<=0)fps=(hdr[8]|hdr[9]<<8)/100.0;
     if(w<1||w>WW||h<8||h>WH||h%8||fps<=0){fprintf(stderr,"pbfilm: bad film size %dx%d or rate\n",w,h);return 1;}
-    int nb=h/8, gw=w>480?WW:480, ox=(gw-w)/2, oyb=(WNB-nb)/2;
+    int full=h>432;
+    WNB=full?WH/8:432/8;
+    int nb=h/8, gw=full||w>480?WW:480, ox=(gw-w)/2, oyb=(WNB-nb)/2;
     size_t fsz=(size_t)w*nb, cap=fsz*2+64;
     uint8_t* buf=malloc(cap);
-    if(!buf){fprintf(stderr,"pbfilm: out of memory\n");return 1;}
+    fbm=calloc((size_t)WW*WNB,1);shownm=calloc((size_t)WW*WNB,1);
+    if(!buf||!fbm||!shownm){fprintf(stderr,"pbfilm: out of memory\n");return 1;}
     const char* dev=getenv("PBFILM_DEV");   // testing: write the packets to a file instead
     if(!dev)dev="/dev/epd";
     epd=open(dev,O_WRONLY|O_CREAT|O_TRUNC,0644);
@@ -103,7 +109,7 @@ int main(int argc,char** argv) {
         raw=!tcsetattr(tty,TCSANOW,&t);
     }
     signal(SIGINT,on_sig);signal(SIGTERM,on_sig);signal(SIGHUP,on_sig);signal(SIGPIPE,SIG_IGN);
-    ctl(gw>480?"\033]pbgfx=2\007":"\033]pbgfx=1\007");   // the window starts white; shown[] matches
+    ctl(full?"\033]pbgfx=3\007":gw>480?"\033]pbgfx=2\007":"\033]pbgfx=1\007");   // starts white; shown matches
     unsigned frames=0,sent=0,skipped=0,run=0;int err=0;
     double t0=now(),paused_at=0;
     while(!stop) {
@@ -120,7 +126,7 @@ int main(int argc,char** argv) {
         while(i<n && !bad) {
             pos+=varint(buf,n,&i,&bad);size_t c=varint(buf,n,&i,&bad);
             if(bad||c>n-i||pos+c>fsz){bad=1;break;}
-            for(size_t m=0;m<c;++m,++pos)fb[ox+(int)(pos/(size_t)nb)][oyb+(int)(pos%(size_t)nb)]^=buf[i+m];
+            for(size_t m=0;m<c;++m,++pos)fb(ox+(int)(pos/(size_t)nb))[oyb+(int)(pos%(size_t)nb)]^=buf[i+m];
             i+=c;
         }
         if(bad){fprintf(stderr,"pbfilm: bad frame %u\n",frames);err=1;break;}
@@ -133,6 +139,7 @@ int main(int argc,char** argv) {
         ++sent;
         nap(due-now());
     }
+    if(run && !stop && !err && !flush(ox,ox+w)){ctl("\033]pbsync\007");++sent;}   // frames skipped at the end
     double dt=now()-t0;
     if(!stop && !err)nap(1.0);   // let the last frame settle
     ctl("\033]pbgfx=0\007");

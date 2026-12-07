@@ -56,7 +56,8 @@ void pb_console_write(const uint8_t* data,size_t len);
 //   ESC ] pbcols=N BEL  terminal width 77 (7-px cells) or 90 (6-px cells, 5x7 font); see termwidth
 //   ESC ] pbpoweroff BEL  finish drawing, power the panel down, pulse the PaperS3 power-hold pin
 //   ESC ] pbgfx=N BEL   engine: 1 = pixel mode (ESC _ px packets draw the 480x432 window), 2 = pixel
-//                       mode 540x432 (whole width), 0 = terminal
+//                       mode 540x432 (whole width), 3 = full screen 540x960 (no keyboard; a tap types
+//                       q; needs a kernel reserving 256 KB core0-mem, else as 2), 0 = terminal
 //   ESC ] pbsync BEL    engine, pixel mode: end of frame; shown once the previous frame has settled
 //   ESC ] pbgfxframes=N BEL  engine, pixel mode: pushes per change (default 6; terminal uses pbframes)
 //   ESC ] pbgfxpix=N BEL  engine, pixel mode: 2 = per-pixel push counters, a pixel turns round at
@@ -182,6 +183,27 @@ static bool e_untidy;
 static int64_t e_last_change;
 static unsigned e_tidies;
 static uint32_t *eT,*eC,*eM;           // target, image the panel holds (1 = black), pixels in motion
+// Full-screen pixel mode (ESC]pbgfx=3): 540x960 portrait, the keyboard area too. Its four planes
+// (4 x 64,800 B) fill the 256 KB core0-mem slice that newer kernels reserve (flag from linux_mmu.c);
+// they overlap eP and the keyboard copies, which full screen doesn't use (both are reset on the way back).
+#define F_WCOLS 960
+#define F_SW 30
+#define F_PLANE (E_WROWS*F_SW)
+#define CORE0_FULL_BASE 0x3dfc0000u
+#define CORE0_FULL_SIZE 0x40000u
+_Static_assert(4*F_PLANE*4<=CORE0_FULL_SIZE,"full-screen planes must fit in core0-mem");
+extern bool g_linux_core0_full;
+// The planes and row geometry the engine draws from: eT/eC/eM/eP and the 432-column window normally,
+// the full-screen planes while pbgfx=3 is on. Only the engine task switches them, between frames;
+// the terminal keeps drawing into eT (with E_SW) either way.
+static uint32_t *pT,*pC,*pM,*pP;
+static int p_sw=E_SW, p_wcols=E_WCOLS;
+static volatile bool e_full;            // engine: full-screen planes in use
+static volatile int req_full=-1;        // pb_gfx -> engine: 1 = to full screen, 0 = back
+static volatile bool full_tap;          // touch -> engine: a tap in full screen (typed as 'q')
+static bool e_clear_wide;               // the next W/B/W clean covers all 960 columns
+static bool kb_saved_enabled;
+static void e_planes_normal(void){pT=eT;pC=eC;pM=eM;pP=eP;p_sw=E_SW;p_wcols=E_WCOLS;}
 static uint8_t *e_buf[2], *e_zero;
 static volatile bool e_dma_done=true;
 static esp_lcd_i80_bus_handle_t e_bus;
@@ -343,15 +365,16 @@ static esp_err_t e_bus_init(void) {
 // eM keeps a pixel moving for the rest of its row's push even if its target flips back to what the
 // panel held (type-then-delete): without it such pixels stopped half-way and left gray marks.
 static void e_row(int r,uint8_t* out,bool last,bool full,bool kick) {
-    uint32_t *t=eT+r*E_SW,*c=eC+r*E_SW,*m=eM+r*E_SW;
-    for(int w=0;w<E_SW;++w) {
+    const int sw=p_sw, lastb=p_wcols-32*(sw-1);   // valid bits in the last word (16 or 32)
+    uint32_t *t=pT+r*sw,*c=pC+r*sw,*m=pM+r*sw;
+    for(int w=0;w<sw;++w) {
         uint32_t tv=t[w], drv;
-        if(full) drv=(w==E_SW-1)?0x0000ffffu:0xffffffffu;
+        if(full) drv=(w==sw-1 && lastb<32)?(1u<<lastb)-1u:0xffffffffu;
         else {drv=m[w]|(tv^c[w]);m[w]=last?0:drv;}
         uint32_t blk=drv&tv, wht=drv&~tv;
         if(kick){uint32_t x=blk;blk=wht;wht=x;}   // balance: opposite first
         if(last)c[w]=tv;
-        int nbytes=(w==E_SW-1)?2:4;
+        int nbytes=(w==sw-1)?lastb/8:4;
         for(int j=0;j<nbytes;++j) {
             uint16_t v=e_lutb[(blk>>(8*j))&255]|e_lutw[(wht>>(8*j))&255];
             *out++=(uint8_t)v;*out++=(uint8_t)(v>>8);
@@ -360,11 +383,12 @@ static void e_row(int r,uint8_t* out,bool last,bool full,bool kick) {
 }
 // Per-pixel drive of one window row; returns whether any pixel of the row is moving or waiting.
 static bool e_row_pix(int r,uint8_t* out,bool even) {
-    uint32_t *t=eT+r*E_SW,*c=eC+r*E_SW,*q0=eM+r*E_SW,*q1=eP+r*E_SW;
+    const int sw=p_sw, lastb=p_wcols-32*(sw-1);
+    uint32_t *t=pT+r*sw,*c=pC+r*sw,*q0=pM+r*sw,*q1=pP+r*sw;
     int k=(e_gfx_push_frames+1)/2;k=k<1?1:k>3?3:k;
     const bool turn=e_pix_wanted==2;
     uint32_t left=0;
-    for(int w=0;w<E_SW;++w) {
+    for(int w=0;w<sw;++w) {
         uint32_t a0=q0[w],a1=q1[w],act=a0|a1,st=0;
         if(even) {   // idle (or turning round) and wrong: start toward the target with count k
             st=(turn?~0u:~act)&(t[w]^c[w]);
@@ -383,7 +407,7 @@ static bool e_row_pix(int r,uint8_t* out,bool even) {
         if(!even){uint32_t b1=act&~a0;a0^=act;a1^=b1;}   // after an odd push: count - 1
         q0[w]=a0;q1[w]=a1;
         left|=a0|a1|(t[w]^c[w]);
-        int nbytes=(w==E_SW-1)?2:4;
+        int nbytes=(w==sw-1)?lastb/8:4;
         for(int j=0;j<nbytes;++j) {
             uint16_t v=e_lutb[(blk>>(8*j))&255]|e_lutw[(wht>>(8*j))&255];
             *out++=(uint8_t)v;*out++=(uint8_t)(v>>8);
@@ -675,6 +699,7 @@ static void pad_service(void) {   // engine task: report held-button changes and
     }
 }
 static void kb_service(void) {    // engine task: apply presses and end highlights
+    if(full_tap){full_tap=false;kb_emit("q",1);}
     if(req_pad>=0) {
         bool want=req_pad!=0;req_pad=-1;
         if(want!=kb_pad) {
@@ -727,7 +752,7 @@ static bool e_frame(void) {   // returns whether any row carried a real change
             int rem=--e_tidycnt[r];
             e_row(r,b+e_col0/4,false,true,e_balance>0 && rem>=(e_tidy_frames+1)/2);
         }
-        else memset(b+e_col0/4,0,E_WCOLS/4);
+        else memset(b+e_col0/4,0,(size_t)p_wcols/4);
         if(kb_enabled) {if(kb)kb_row(px,b+E_WCOLS/4);else memset(b+E_WCOLS/4,0,KB_H/4);}
         e_send(b);k^=1;++rows;
     }
@@ -742,14 +767,15 @@ static bool e_frame(void) {   // returns whether any row carried a real change
     return changed;
 }
 // Push the whole window to one color for n frames (code 0x55 black, 0xAA white).
-static void e_push(uint8_t code,int n) {
-    for(int i=0;i<2;++i){memset(e_buf[i],0,E_ROW_BYTES);memset(e_buf[i]+e_col0/4,code,E_WCOLS/4);}
+static void e_push(uint8_t code,int n) {   // with e_clear_wide: all 960 columns (full screen in or out)
+    for(int i=0;i<2;++i){memset(e_buf[i],0,E_ROW_BYTES);memset(e_buf[i]+(e_clear_wide?0:e_col0/4),code,e_clear_wide?F_WCOLS/4:E_WCOLS/4);}
     for(int f=0;f<n;++f){e_frame_start();for(int r=0;r<E_WROWS;++r)e_send(e_buf[r&1]);e_frame_end();}
     for(int i=0;i<2;++i)memset(e_buf[i],0,E_ROW_BYTES);
 }
 static void e_state_white(void) {   // panel window is white and settled
-    memset(eC,0,E_PLANE*4);memset(eM,0,E_PLANE*4);
-    if(e_pix)memset(eP,0,E_PLANE*4);   // counter bit 1
+    const size_t ps=(size_t)E_WROWS*p_sw*4;
+    memset(pC,0,ps);memset(pM,0,ps);
+    if(e_pix && pP)memset(pP,0,ps);   // counter bit 1
     memset(e_rowcnt,0,sizeof(e_rowcnt));memset(e_tidycnt,0,sizeof(e_tidycnt));for(int r=0;r<E_WROWS;++r)e_dirty[r]=1;
 }
 static void e_gfx_apply(void);   // pixel mode, below
@@ -765,6 +791,26 @@ static void e_task_fn(void* arg) {
             if(e_io_init()!=ESP_OK){e_clk=12;e_io_init();}
             cur_clk=e_clk;
         }
+        if(req_full>=0) {   // full screen on/off (pb_gfx waits for e_full to follow)
+            bool want=req_full!=0;req_full=-1;
+            if(want!=e_full) {
+                if(want) {
+                    uint32_t* f=(uint32_t*)CORE0_FULL_BASE;
+                    memset(f,0,4*F_PLANE*4);
+                    pT=f;pC=f+F_PLANE;pM=f+2*F_PLANE;pP=f+3*F_PLANE;p_sw=F_SW;p_wcols=F_WCOLS;
+                    kb_saved_enabled=kb_enabled;kb_enabled=false;kb_hl=-1;
+                } else {
+                    // eP and the keyboard copies shared the slice: reset them.
+                    e_planes_normal();
+                    if(eP)memset(eP,0,E_PLANE*4);
+                    memset(eM,0,E_PLANE*4);
+                    if(kb_drv)memset(kb_drv,0,sizeof(kb_bmp));
+                    kb_shown_valid=false;kb_enabled=kb_saved_enabled;
+                }
+                for(int r=0;r<E_WROWS;++r){e_rowcnt[r]=0;e_tidycnt[r]=0;e_dirty[r]=1;}
+                e_full=want;e_clear_wide=true;req_clear=true;   // clean the whole panel, both ways
+            }
+        }
         if(req_win>=0 && !e_powered) {
             e_col0=req_win;req_win=-1;for(int i=0;i<2;++i)memset(e_buf[i],0,E_ROW_BYTES);e_state_white();
             kb_enabled=e_col0==0;if(kb_enabled)kb_draw_all(true);   // the keyboard needs the window at the top
@@ -772,7 +818,7 @@ static void e_task_fn(void* arg) {
         if(req_clear) {
             req_clear=false;e_power(true);
             const uint8_t B=(e_swap&1)?0xAA:0x55, W=(e_swap&1)?0x55:0xAA;
-            e_push(W,8);e_push(B,8);e_push(W,8);e_state_white();
+            e_push(W,8);e_push(B,8);e_push(W,8);e_clear_wide=false;e_state_white();
             if(kb_enabled)kb_draw_all(true);
             idle_since=esp_timer_get_time();
         }
@@ -781,7 +827,7 @@ static void e_task_fn(void* arg) {
             // from scratch; at worst a pixel caught mid-push is left a little gray, once.
             bool want=e_gfx && gfx_pix;
             if(want!=e_pix) {
-                memset(eM,0,E_PLANE*4);memset(eP,0,E_PLANE*4);
+                memset(pM,0,(size_t)E_WROWS*p_sw*4);if(pP)memset(pP,0,(size_t)E_WROWS*p_sw*4);
                 for(int r=0;r<E_WROWS;++r){e_rowcnt[r]=0;e_dirty[r]=1;}
                 e_pix=want;
             }
@@ -1036,7 +1082,7 @@ static int64_t gfx_sync_at, gfx_wait_us, gfx_wait_max;   // finished frame -> sh
 // can time its next frame to arrive as this one settles. Off again with pbgfx=0.
 static volatile bool gfx_ack;
 static void e_px_in(uint32_t* plane,int r,int c,int on) {
-    uint8_t* p=(uint8_t*)plane+r*E_SW*4+(c>>3);uint8_t m=(uint8_t)(1u<<(c&7));
+    uint8_t* p=(uint8_t*)plane+r*p_sw*4+(c>>3);uint8_t m=(uint8_t)(1u<<(c&7));
     if(on)*p|=m;else *p&=(uint8_t)~m;
 }
 static bool pb_pixels(const uint8_t* d,size_t n) {
@@ -1044,17 +1090,17 @@ static bool pb_pixels(const uint8_t* d,size_t n) {
     if(!e_on || !e_gfx){++gfx_bad;return true;}
     unsigned x0=d[4]|(unsigned)d[5]<<8, yb=d[6], nb=d[7], nc=d[8]|(unsigned)d[9]<<8;
     const uint8_t* p=d+10;
-    if(!nb || n-10<(size_t)nc*nb || (yb+nb)*8>E_WCOLS || x0+nc>(unsigned)gfx_w){++gfx_bad;return true;}
+    if(!nb || n-10<(size_t)nc*nb || (int)(yb+nb)*8>p_wcols || x0+nc>(unsigned)gfx_w){++gfx_bad;return true;}
     bool direct=!eP||gfx_pix;   // per-pixel drive (or no SRAM for staging): straight into eT
-    uint32_t* plane=direct?eT:eP;
+    uint32_t* plane=direct?pT:eP;   // full screen is always direct (per-pixel drive)
     for(unsigned i=0;i<nc;++i,p+=nb) {
         int px=gfx_x0+(int)(x0+i), r=(e_rot&1)?(E_WROWS-1-px):px;
-        uint8_t* row=(uint8_t*)plane+r*E_SW*4;
+        uint8_t* row=(uint8_t*)plane+r*p_sw*4;
         if(!(e_rot&2)) {
             if(!memcmp(row+yb,p,nb))continue;
             memcpy(row+yb,p,nb);
         } else {
-            for(unsigned b=0;b<nb*8;++b)e_px_in(plane,r,E_WCOLS-1-(int)(yb*8+b),(p[b>>3]>>(b&7))&1);
+            for(unsigned b=0;b<nb*8;++b)e_px_in(plane,r,p_wcols-1-(int)(yb*8+b),(p[b>>3]>>(b&7))&1);
         }
         if(direct)e_dirty[r]=1;
         ++gfx_cols;
@@ -1109,20 +1155,32 @@ static void kb_slices(void) {
     kb_drv=(uint8_t(*)[KB_HB])(b+sizeof(kb_bmp));memset(kb_drv,0,sizeof(kb_bmp));
     kb_shown=(uint8_t(*)[KB_HB])b;kb_shown_valid=false;
 }
+// Full screen on/off: the engine task swaps the planes between frames; wait for it (up to 2 s).
+static bool e_full_switch(bool on) {
+    req_full=on;
+    if(e_task)xTaskNotifyGive(e_task);
+    for(int i=0;i<400 && e_full!=on;++i)vTaskDelay(pdMS_TO_TICKS(5));
+    return e_full==on;
+}
 static void pb_gfx(int mode) {   // IPC task: same task as the pixel packets, so ordering holds
     bool on=mode!=0;
     if(!e_on || on==e_gfx)return;
-    if(on){gfx_w=mode==2?E_WROWS:GFX_W;gfx_x0=(E_WROWS-gfx_w)/2;}
     if(!on){req_pad=0;gfx_ack=false;}   // the pad and acks belong to pixel mode
     if(on) {
         // Staging plane: allocated on first use and kept (freeing it could race the engine).
         if(!eP)eP=e_core0_slice();   // Linux's reserved PSRAM slice, else internal SRAM
         if(!eP)eP=heap_caps_aligned_calloc(4,1,E_PLANE*4,MALLOC_CAP_INTERNAL|MALLOC_CAP_8BIT);
         if(eP)memset(eP,0,E_PLANE*4);
+        pP=eP;   // not in full screen here (e_gfx was off)
         gfx_commit=false;
         gfx_pix=e_pix_wanted && eP;
-        memset(eT,0,E_PLANE*4);for(int r=0;r<E_WROWS;++r)e_dirty[r]=1;
+        // pbgfx=3: full screen needs per-pixel drive, the window at the top and the 256 KB slice;
+        // otherwise it falls back to the 540x432 window.
+        bool full=mode==3 && gfx_pix && e_col0==0 && g_linux_core0_full && eP==(uint32_t*)CORE0_MEM_BASE && e_full_switch(true);
+        gfx_w=(full||mode>=2)?E_WROWS:GFX_W;gfx_x0=(E_WROWS-gfx_w)/2;
+        if(!full){memset(eT,0,E_PLANE*4);for(int r=0;r<E_WROWS;++r)e_dirty[r]=1;}
     }
+    if(!on && e_full)e_full_switch(false);
     e_gfx=on;
     // Back to the terminal: a full clean first (white, black, white). Pixel mode's fast-changing
     // dither leaves the window gray, which the terminal's 4-push redraw does not clear.
@@ -1157,7 +1215,7 @@ static bool e_start(char* msg,size_t n,bool clean) {
                  (unsigned)heap_caps_get_free_size(caps));
         e_crumb_magic=0;return false;
     }
-    memset(eT,0,E_PLANE*4);e_state_white();
+    e_planes_normal();memset(eT,0,E_PLANE*4);e_state_white();
     kb_layout();kb_enabled=e_col0==0;if(kb_enabled)kb_draw_all(true);
     e_crumb(5);e_build_luts();cur_clk=e_clk;e_shown_valid=false;
     if(xTaskCreatePinnedToCore(e_task_fn,"epd-engine",4096,NULL,1,&e_task,0)!=pdPASS) {
@@ -1462,6 +1520,11 @@ static void touch_task(void* arg) {
         uint8_t p[40]={0};
         if(n && tp_read(TP_REG_POINT1,p,8*n)!=ESP_OK){tp_write(TP_REG_STATUS,0);continue;}
         tp_write(TP_REG_STATUS,0);
+        if(e_full) {   // full screen: no keyboard; a new touch types 'q' (pbfilm and gfxdemo quit on it)
+            if(n && !down && e_task){full_tap=true;xTaskNotifyGive(e_task);}
+            down=n>0;held=-1;
+            continue;
+        }
         if(kb_pad) {   // every finger counts while it stays down
             uint32_t m=0;
             for(unsigned j=0;j<n;++j) {

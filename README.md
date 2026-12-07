@@ -166,10 +166,13 @@ What was changed:
   it stopped half-way and left a grey mark.
 - **Pixel mode** for full-screen programs (Doom, `gfxdemo`, `pbfilm`): per-pixel push counters, so a
   pixel can turn round at once, 6 frames per change, and an acknowledgement for each frame shown.
-  `ESC ] pbgfx=1 BEL` gives PaperBoy's centered 480×432 window; `pbgfx=2` the whole 540×432.
+  `ESC ] pbgfx=1 BEL` gives PaperBoy's centered 480×432 window; `pbgfx=2` the whole 540×432;
+  `pbgfx=3` the full 540×960 screen, keyboard area included (a tap types `q`). Its four 65 KB
+  planes live in a 256 KB PSRAM slice the kernel reserves for core 0 (`core0-mem`).
 - **Films.** `paperboard/film/make-film.sh` (on a Mac or PC, with ffmpeg) turns a video into a
   `.pbf` film: ordered dithering, so still areas don't shimmer, and only the bytes that change
-  are stored. `pbfilm` plays one from a file or a stream, for example
+  are stored; `PBF_SIDEWAYS=1` makes a full-screen film for the PaperS3 held sideways (up to
+  960×540). `pbfilm` plays one from a file or a stream, for example
   `wget -q -O - http://HOST:8000/film.pbf | pbfilm` with `python3 -m http.server` on the other
   machine. q quits, space pauses.
 - **DC pin.** The i80 bus wants a DC pin that the panel doesn't have. PaperBoy passes GPIO 49,
