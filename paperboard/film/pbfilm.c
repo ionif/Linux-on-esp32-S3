@@ -1,10 +1,11 @@
 // pbfilm - play a PBF film (paperboard/film/make-film.sh) in the PaperS3's pixel mode.
-//   pbfilm [-r FPS] [-b KB] [-c S] [-v] [FILE]   FILE or "-" (default): stdin, e.g. streamed from another machine:
+//   pbfilm [-r FPS] [-b KB] [-c S] [-f] [-v] [FILE]   FILE or "-" (default): stdin, e.g. streamed from another machine:
 //   wget -q -O - http://HOST:8000/film.pbf | pbfilm
 //   -b KB: read-ahead buffer (default 1024, about 8 s of a full-screen film; half is filled before
 //   playing). Wi-Fi delivers in bursts with pauses; without it every pause froze the picture.
-//   -c S: at most one clean (short white/black/white flash) every S seconds at the film's scene cuts
-//   (default 3; 0 = never). Fast partial updates leave ghosts that only a clean removes.
+//   -c S: at most one refresh every S seconds at the film's scene cuts (default 3; 0 = never): every
+//   pixel is pushed toward its colour once, which clears most ghosts fast partial updates leave,
+//   without a flash. -f: a flashing white/black/white clean there instead (cleaner, interrupts).
 //   -v: every 5 s, how long playback waited for data and how long the panel writes took (stderr).
 //   PBFILM_DEV=path writes the panel packets to a file (host tests).
 //   Keys (from /dev/tty): q or Ctrl-C quits, space pauses. Prints shown/skipped frames at the end.
@@ -131,15 +132,16 @@ static size_t varint(const uint8_t* b,size_t n,size_t* i,int* bad) {
     for(;;){if(*i>=n||s>28){*bad=1;return 0;}uint8_t c=b[(*i)++];v|=(size_t)(c&0x7f)<<s;s+=7;if(!(c&0x80))return v;}
 }
 int main(int argc,char** argv) {
-    double fps=0,clean_gap=3;int a=1,verbose=0;long bufkb=1024;
+    double fps=0,clean_gap=3;int a=1,verbose=0,flash=0;long bufkb=1024;
     for(;a<argc;++a) {
         if(a+1<argc && !strcmp(argv[a],"-r"))fps=atof(argv[++a]);
         else if(a+1<argc && !strcmp(argv[a],"-b"))bufkb=atol(argv[++a]);
         else if(a+1<argc && !strcmp(argv[a],"-c"))clean_gap=atof(argv[++a]);
         else if(!strcmp(argv[a],"-v"))verbose=1;
+        else if(!strcmp(argv[a],"-f"))flash=1;
         else break;
     }
-    if(a+1<argc || (a<argc && argv[a][0]=='-' && argv[a][1]) || bufkb<64){fprintf(stderr,"usage: pbfilm [-r FPS] [-b KB] [-c S] [-v] [FILE|-]\n");return 2;}
+    if(a+1<argc || (a<argc && argv[a][0]=='-' && argv[a][1]) || bufkb<64){fprintf(stderr,"usage: pbfilm [-r FPS] [-b KB] [-c S] [-f] [-v] [FILE|-]\n");return 2;}
     int in=a<argc && strcmp(argv[a],"-") ? open(argv[a],O_RDONLY) : STDIN_FILENO;
     if(in<0){perror(argv[a]);return 1;}
     uint8_t hdr[16];
@@ -199,7 +201,7 @@ int main(int argc,char** argv) {
         double due=t0+frames/fps, late=now()-due;
         if(late>0 && run<3){++skipped;++run;continue;}   // behind: catch up before sending
         run=0;
-        if(pending_cut && clean_gap>0 && now()-last_clean>=clean_gap){ctl("\033]pbclear=3\007");last_clean=now();++cleans;}
+        if(pending_cut && clean_gap>0 && now()-last_clean>=clean_gap){ctl(flash?"\033]pbclear=3\007":"\033]pbrefresh\007");last_clean=now();++cleans;}
         pending_cut=0;
         double tf=now();
         if(flush(ox,ox+w)){perror("write /dev/epd");err=1;break;}

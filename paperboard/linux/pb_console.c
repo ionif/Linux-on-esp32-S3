@@ -52,7 +52,9 @@ void pb_console_write(const uint8_t* data,size_t len);
 //   ESC ] pbwin=N BEL   engine: window start column on the panel (multiple of 8, 0..528)
 //   ESC ] pbswap=N BEL  engine: bit0 swaps black/white push codes, bit1 reverses pixel order in a byte
 //   ESC ] pbclear BEL   engine: flashing clean refresh of the window, then redraw
-//   ESC ] pbclear=N BEL  the same, N frames per phase (1..8; films at scene cuts), keyboard left alone
+//   ESC ] pbclear=N BEL  the same, N frames per phase (1..8), keyboard left alone
+//   ESC ] pbrefresh BEL  pixel mode: one full push of every pixel toward its colour, changed or not -
+//                       clears most ghosting without a flash (films at scene cuts)
 //   ESC ] pbeng=N BEL   0 keeps the epdiy renderer (only before the engine has started)
 //   ESC ] pbcols=N BEL  terminal width 77 (7-px cells) or 90 (6-px cells, 5x7 font); see termwidth
 //   ESC ] pbpoweroff BEL  finish drawing, power the panel down, pulse the PaperS3 power-hold pin
@@ -204,6 +206,7 @@ static volatile int req_full=-1;        // pb_gfx -> engine: 1 = to full screen,
 static volatile bool full_tap;          // touch -> engine: a tap in full screen (typed as 'q')
 static bool e_clear_wide;               // the next W/B/W clean covers all 960 columns
 static volatile int e_clear_frames;     // pbclear=N: the next clean is N frames per phase (0 = 8)
+static volatile bool req_refresh;       // pbrefresh: drive every pixel toward its colour once (pixel mode)
 static volatile int e_clear_cycles;     // black/white cycles in the next clean (0 = 1)
 static int64_t gfx_since;               // pixel mode entered (long sessions get a longer clean)
 static bool kb_saved_enabled;
@@ -386,6 +389,7 @@ static void e_row(int r,uint8_t* out,bool last,bool full,bool kick) {
     }
 }
 // Per-pixel drive of one window row; returns whether any pixel of the row is moving or waiting.
+static bool e_pix_all;   // this frame starts every idle pixel toward its colour (pbrefresh)
 static bool e_row_pix(int r,uint8_t* out,bool even) {
     const int sw=p_sw, lastb=p_wcols-32*(sw-1);
     uint32_t *t=pT+r*sw,*c=pC+r*sw,*q0=pM+r*sw,*q1=pP+r*sw;
@@ -395,7 +399,7 @@ static bool e_row_pix(int r,uint8_t* out,bool even) {
     for(int w=0;w<sw;++w) {
         uint32_t a0=q0[w],a1=q1[w],act=a0|a1,st=0;
         if(even) {   // idle (or turning round) and wrong: start toward the target with count k
-            st=(turn?~0u:~act)&(t[w]^c[w]);
+            st=(turn?~0u:~act)&(e_pix_all?~0u:(t[w]^c[w]));
             c[w]=(c[w]&~st)|(t[w]&st);
             a0&=~st;a1&=~st;act&=~st;
             if(k&1)a0|=st;
@@ -730,6 +734,11 @@ static int kb_hit(int tx,int ty) {   // touch (portrait) coordinates -> key inde
 static bool e_frame(void) {   // returns whether any row carried a real change
     int64_t t0=esp_timer_get_time();
     unsigned rows=0;int k=0;bool changed=false;
+    e_pix_all=false;
+    if(req_refresh && (!e_pix || e_pix_even)) {   // pbrefresh: a full push of every pixel, no flash
+        req_refresh=false;
+        if(e_pix){e_pix_all=true;for(int r=0;r<E_WROWS;++r)e_rowcnt[r]=1;}
+    }
     e_frame_start();
     for(int r=0;r<E_WROWS;++r) {
         if(e_dirty[r]) {
@@ -843,7 +852,7 @@ static void e_task_fn(void* arg) {
         }
         kb_service();
         e_gfx_apply();
-        bool any=kb_flash>0||kb_full_frames>0||kb_rect_frames>0;
+        bool any=kb_flash>0||kb_full_frames>0||kb_rect_frames>0||req_refresh;
         for(int r=0;r<E_WROWS && !any;++r)any=e_dirty[r]||e_rowcnt[r]||e_tidycnt[r];
         if(req_download){e_power(false);pb_download_reset();}   // panel high voltage off first
         if(req_poweroff && (!any || esp_timer_get_time()-req_poweroff_at>3000000)) {
@@ -1361,6 +1370,7 @@ static bool pb_control(const uint8_t* d,size_t n) {
     else if(m>4 && !memcmp(p,"win=",4)){int v=pb_num(d,8,n-1)&~7;req_win=v>960-E_WCOLS?960-E_WCOLS:v;}
     else if(m>5 && !memcmp(p,"swap=",5))req_swap=pb_num(d,9,n-1)&3;
     else if(m==5 && !memcmp(p,"clear",5))req_clear=true;
+    else if(m==7 && !memcmp(p,"refresh",7))req_refresh=true;
     else if(m>6 && !memcmp(p,"clear=",6)){int v=pb_num(d,10,n-1);e_clear_frames=v<1?1:v>8?8:v;req_clear=true;}
     else if(m==8 && !memcmp(p,"download",8)){req_download=true;if(e_task)xTaskNotifyGive(e_task);}
     else if(m==8 && !memcmp(p,"poweroff",8)){req_poweroff_at=esp_timer_get_time();req_poweroff=true;}
