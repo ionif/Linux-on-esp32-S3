@@ -52,6 +52,7 @@ void pb_console_write(const uint8_t* data,size_t len);
 //   ESC ] pbwin=N BEL   engine: window start column on the panel (multiple of 8, 0..528)
 //   ESC ] pbswap=N BEL  engine: bit0 swaps black/white push codes, bit1 reverses pixel order in a byte
 //   ESC ] pbclear BEL   engine: flashing clean refresh of the window, then redraw
+//   ESC ] pbclear=N BEL  the same, N frames per phase (1..8; films at scene cuts), keyboard left alone
 //   ESC ] pbeng=N BEL   0 keeps the epdiy renderer (only before the engine has started)
 //   ESC ] pbcols=N BEL  terminal width 77 (7-px cells) or 90 (6-px cells, 5x7 font); see termwidth
 //   ESC ] pbpoweroff BEL  finish drawing, power the panel down, pulse the PaperS3 power-hold pin
@@ -202,6 +203,9 @@ static volatile bool e_full;            // engine: full-screen planes in use
 static volatile int req_full=-1;        // pb_gfx -> engine: 1 = to full screen, 0 = back
 static volatile bool full_tap;          // touch -> engine: a tap in full screen (typed as 'q')
 static bool e_clear_wide;               // the next W/B/W clean covers all 960 columns
+static volatile int e_clear_frames;     // pbclear=N: the next clean is N frames per phase (0 = 8)
+static volatile int e_clear_cycles;     // black/white cycles in the next clean (0 = 1)
+static int64_t gfx_since;               // pixel mode entered (long sessions get a longer clean)
 static bool kb_saved_enabled;
 static void e_planes_normal(void){pT=eT;pC=eC;pM=eM;pP=eP;p_sw=E_SW;p_wcols=E_WCOLS;}
 static uint8_t *e_buf[2], *e_zero;
@@ -767,8 +771,9 @@ static bool e_frame(void) {   // returns whether any row carried a real change
     return changed;
 }
 // Push the whole window to one color for n frames (code 0x55 black, 0xAA white).
-static void e_push(uint8_t code,int n) {   // with e_clear_wide: all 960 columns (full screen in or out)
-    for(int i=0;i<2;++i){memset(e_buf[i],0,E_ROW_BYTES);memset(e_buf[i]+(e_clear_wide?0:e_col0/4),code,e_clear_wide?F_WCOLS/4:E_WCOLS/4);}
+static void e_push(uint8_t code,int n) {   // all 960 columns in full screen or switching in/out of it
+    const bool wide=e_clear_wide||e_full;
+    for(int i=0;i<2;++i){memset(e_buf[i],0,E_ROW_BYTES);memset(e_buf[i]+(wide?0:e_col0/4),code,wide?F_WCOLS/4:E_WCOLS/4);}
     for(int f=0;f<n;++f){e_frame_start();for(int r=0;r<E_WROWS;++r)e_send(e_buf[r&1]);e_frame_end();}
     for(int i=0;i<2;++i)memset(e_buf[i],0,E_ROW_BYTES);
 }
@@ -818,8 +823,12 @@ static void e_task_fn(void* arg) {
         if(req_clear) {
             req_clear=false;e_power(true);
             const uint8_t B=(e_swap&1)?0xAA:0x55, W=(e_swap&1)?0x55:0xAA;
-            e_push(W,8);e_push(B,8);e_push(W,8);e_clear_wide=false;e_state_white();
-            if(kb_enabled)kb_draw_all(true);
+            int nf=e_clear_frames?e_clear_frames:8;   // pbclear=N (films, at scene cuts): N per phase
+            int cycles=e_clear_cycles>1?e_clear_cycles:1;e_clear_cycles=0;
+            for(int c=0;c<cycles;++c){e_push(W,nf);e_push(B,nf);}
+            e_push(W,nf);e_clear_wide=false;e_state_white();
+            if(kb_enabled && !e_clear_frames)kb_draw_all(true);   // a short clean leaves the keyboard alone
+            e_clear_frames=0;
             idle_since=esp_timer_get_time();
         }
         {   // per-pixel drive on/off. Switch at once: waiting for every row to finish its push never
@@ -1180,6 +1189,9 @@ static void pb_gfx(int mode) {   // IPC task: same task as the pixel packets, so
         gfx_w=(full||mode>=2)?E_WROWS:GFX_W;gfx_x0=(E_WROWS-gfx_w)/2;
         if(!full){memset(eT,0,E_PLANE*4);for(int r=0;r<E_WROWS;++r)e_dirty[r]=1;}
     }
+    if(on)gfx_since=esp_timer_get_time();
+    // A long pixel-mode session (a film) leaves ghosts one W/B/W doesn't clear (user: three did).
+    if(!on && esp_timer_get_time()-gfx_since>60000000)e_clear_cycles=3;
     if(!on && e_full)e_full_switch(false);
     e_gfx=on;
     // Back to the terminal: a full clean first (white, black, white). Pixel mode's fast-changing
@@ -1349,6 +1361,7 @@ static bool pb_control(const uint8_t* d,size_t n) {
     else if(m>4 && !memcmp(p,"win=",4)){int v=pb_num(d,8,n-1)&~7;req_win=v>960-E_WCOLS?960-E_WCOLS:v;}
     else if(m>5 && !memcmp(p,"swap=",5))req_swap=pb_num(d,9,n-1)&3;
     else if(m==5 && !memcmp(p,"clear",5))req_clear=true;
+    else if(m>6 && !memcmp(p,"clear=",6)){int v=pb_num(d,10,n-1);e_clear_frames=v<1?1:v>8?8:v;req_clear=true;}
     else if(m==8 && !memcmp(p,"download",8)){req_download=true;if(e_task)xTaskNotifyGive(e_task);}
     else if(m==8 && !memcmp(p,"poweroff",8)){req_poweroff_at=esp_timer_get_time();req_poweroff=true;}
     else if(m>5 && !memcmp(p,"cols=",5)){int v=pb_num(d,9,n-1);if(v==PB_COLS||v==PB_MAX_COLS)req_cols=v;}

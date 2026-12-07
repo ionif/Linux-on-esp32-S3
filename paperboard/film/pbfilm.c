@@ -1,8 +1,10 @@
 // pbfilm - play a PBF film (paperboard/film/make-film.sh) in the PaperS3's pixel mode.
-//   pbfilm [-r FPS] [-b KB] [-v] [FILE]   FILE or "-" (default): stdin, e.g. streamed from another machine:
+//   pbfilm [-r FPS] [-b KB] [-c S] [-v] [FILE]   FILE or "-" (default): stdin, e.g. streamed from another machine:
 //   wget -q -O - http://HOST:8000/film.pbf | pbfilm
 //   -b KB: read-ahead buffer (default 1024, about 8 s of a full-screen film; half is filled before
 //   playing). Wi-Fi delivers in bursts with pauses; without it every pause froze the picture.
+//   -c S: at most one clean (short white/black/white flash) every S seconds at the film's scene cuts
+//   (default 3; 0 = never). Fast partial updates leave ghosts that only a clean removes.
 //   -v: every 5 s, how long playback waited for data and how long the panel writes took (stderr).
 //   PBFILM_DEV=path writes the panel packets to a file (host tests).
 //   Keys (from /dev/tty): q or Ctrl-C quits, space pauses. Prints shown/skipped frames at the end.
@@ -129,14 +131,15 @@ static size_t varint(const uint8_t* b,size_t n,size_t* i,int* bad) {
     for(;;){if(*i>=n||s>28){*bad=1;return 0;}uint8_t c=b[(*i)++];v|=(size_t)(c&0x7f)<<s;s+=7;if(!(c&0x80))return v;}
 }
 int main(int argc,char** argv) {
-    double fps=0;int a=1,verbose=0;long bufkb=1024;
+    double fps=0,clean_gap=3;int a=1,verbose=0;long bufkb=1024;
     for(;a<argc;++a) {
         if(a+1<argc && !strcmp(argv[a],"-r"))fps=atof(argv[++a]);
         else if(a+1<argc && !strcmp(argv[a],"-b"))bufkb=atol(argv[++a]);
+        else if(a+1<argc && !strcmp(argv[a],"-c"))clean_gap=atof(argv[++a]);
         else if(!strcmp(argv[a],"-v"))verbose=1;
         else break;
     }
-    if(a+1<argc || (a<argc && argv[a][0]=='-' && argv[a][1]) || bufkb<64){fprintf(stderr,"usage: pbfilm [-r FPS] [-b KB] [-v] [FILE|-]\n");return 2;}
+    if(a+1<argc || (a<argc && argv[a][0]=='-' && argv[a][1]) || bufkb<64){fprintf(stderr,"usage: pbfilm [-r FPS] [-b KB] [-c S] [-v] [FILE|-]\n");return 2;}
     int in=a<argc && strcmp(argv[a],"-") ? open(argv[a],O_RDONLY) : STDIN_FILENO;
     if(in<0){perror(argv[a]);return 1;}
     uint8_t hdr[16];
@@ -171,8 +174,8 @@ int main(int argc,char** argv) {
     }
     signal(SIGINT,on_sig);signal(SIGTERM,on_sig);signal(SIGHUP,on_sig);signal(SIGPIPE,SIG_IGN);
     ctl(full?"\033]pbgfx=3\007":gw>480?"\033]pbgfx=2\007":"\033]pbgfx=1\007");   // starts white; shown matches
-    unsigned frames=0,sent=0,skipped=0,run=0;int err=0;
-    double t0=now(),paused_at=0,next_report=t0+5,flush_s=0;unsigned rep_skip=0;
+    unsigned frames=0,sent=0,skipped=0,run=0;int err=0,pending_cut=0;
+    double t0=now(),paused_at=0,next_report=t0+5,flush_s=0,last_clean=t0;unsigned rep_skip=0,cleans=0;
     while(!stop) {
         int k=key();
         if(k=='q'||k==3)break;
@@ -181,7 +184,8 @@ int main(int argc,char** argv) {
         uint8_t n4[4];
         int r=fq_get(n4,4);
         if(r==0)break;
-        size_t n=(size_t)n4[0]|(size_t)n4[1]<<8|(size_t)n4[2]<<16|(size_t)n4[3]<<24;
+        size_t n=(size_t)n4[0]|(size_t)n4[1]<<8|(size_t)n4[2]<<16|(size_t)(n4[3]&0x7f)<<24;
+        pending_cut|=n4[3]>>7;   // kept until a frame is sent (skipped frames don't lose it)
         if(r<0||n>cap||fq_get(buf,n)!=1){if(!stop)fprintf(stderr,"pbfilm: film cut short at frame %u\n",frames);err=1;break;}
         size_t i=0,pos=0;int bad=0;
         while(i<n && !bad) {
@@ -195,6 +199,8 @@ int main(int argc,char** argv) {
         double due=t0+frames/fps, late=now()-due;
         if(late>0 && run<3){++skipped;++run;continue;}   // behind: catch up before sending
         run=0;
+        if(pending_cut && clean_gap>0 && now()-last_clean>=clean_gap){ctl("\033]pbclear=3\007");last_clean=now();++cleans;}
+        pending_cut=0;
         double tf=now();
         if(flush(ox,ox+w)){perror("write /dev/epd");err=1;break;}
         ctl("\033]pbsync\007");
@@ -212,7 +218,7 @@ int main(int argc,char** argv) {
     if(!stop && !err)nap(1.0);   // let the last frame settle
     ctl("\033]pbgfx=0\007");
     if(raw)tcsetattr(tty,TCSANOW,&saved);
-    printf("pbfilm: %u frames in %.1f s (%.1f/s), %u sent, %u skipped, %.1f KB/s to the panel\n",
-           frames,dt,dt>0?frames/dt:0,sent,skipped,dt>0?sent_bytes/1024.0/dt:0);
+    printf("pbfilm: %u frames in %.1f s (%.1f/s), %u sent, %u skipped, %u cleans, %.1f KB/s to the panel\n",
+           frames,dt,dt>0?frames/dt:0,sent,skipped,cleans,dt>0?sent_bytes/1024.0/dt:0);
     return err;
 }
