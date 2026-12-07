@@ -1,6 +1,9 @@
 // pbf-encode - turn 8-bit grey frames (ffmpeg -f rawvideo -pix_fmt gray) into a PBF film for pbfilm.
 // Runs on the host (macOS/Linux): cc -O2 -o pbf-encode pbf-encode.c
-//   ffmpeg ... -f rawvideo -pix_fmt gray - | pbf-encode W H FPS > film.pbf
+//   ffmpeg ... -f rawvideo -pix_fmt gray - | pbf-encode W H FPS [HYST] > film.pbf
+// HYST (grey levels, default 0): a pixel only changes when its grey crosses its dither threshold by
+// more than this. Film grain near a threshold otherwise flips pixels every frame; on e-paper each flip
+// costs drive time and stream bandwidth, while real motion moves well past the threshold.
 // W <= 540 (portrait columns), H a multiple of 8, <= 960 (over 432 plays full screen, pbgfx=3).
 // make-film.sh does the ffmpeg part.
 //
@@ -25,8 +28,8 @@ static void u16(uint8_t* p,unsigned v){p[0]=(uint8_t)v;p[1]=(uint8_t)(v>>8);}
 static void u32(uint8_t* p,uint32_t v){for(int i=0;i<4;++i)p[i]=(uint8_t)(v>>(8*i));}
 static size_t varint(uint8_t* p,size_t v){size_t n=0;do{uint8_t b=v&0x7f;v>>=7;p[n++]=b|(v?0x80:0);}while(v);return n;}
 int main(int argc,char** argv) {
-    if(argc!=4){fprintf(stderr,"usage: pbf-encode W H FPS < gray frames > film.pbf\n");return 2;}
-    int w=atoi(argv[1]),h=atoi(argv[2]);double fps=atof(argv[3]);
+    if(argc!=4 && argc!=5){fprintf(stderr,"usage: pbf-encode W H FPS [HYST] < gray frames > film.pbf\n");return 2;}
+    int w=atoi(argv[1]),h=atoi(argv[2]);double fps=atof(argv[3]);int hy=argc>4?atoi(argv[4]):0;
     if(w<1||w>540||h<8||h>960||h%8||fps<=0||fps>60){fprintf(stderr,"pbf-encode: bad size or fps\n");return 2;}
     size_t nb=(size_t)h/8, fsz=(size_t)w*nb;
     uint8_t *grey=malloc((size_t)w*h),*cur=calloc(fsz,1),*prev=calloc(fsz,1),*out=malloc(fsz*3+16);
@@ -36,9 +39,12 @@ int main(int argc,char** argv) {
     uint32_t frames=0;uint64_t total=0;size_t biggest=0;
     while(fread(grey,1,(size_t)w*h,stdin)==(size_t)w*h) {
         memset(cur,0,fsz);
-        for(int y=0;y<h;++y)for(int x=0;x<w;++x)
-            if(grey[(size_t)y*w+x]*64<(bayer[y&7][x&7]*2+1)*128)   // v/256 < (b+0.5)/64
-                cur[(size_t)x*nb+(size_t)(y>>3)]|=(uint8_t)(1u<<(y&7));
+        for(int y=0;y<h;++y)for(int x=0;x<w;++x) {
+            int t=bayer[y&7][x&7]*4+2, v=grey[(size_t)y*w+x];   // black if v < t (v/256 < (b+0.5)/64)
+            size_t i=(size_t)x*nb+(size_t)(y>>3);uint8_t m=(uint8_t)(1u<<(y&7));
+            if(frames && hy)t+=(prev[i]&m)?hy:-hy;   // was black: stays black until clearly lighter
+            if(v<t)cur[i]|=m;
+        }
         // Ops: runs of changed bytes; gaps of 3 or fewer unchanged bytes are taken into the run.
         size_t n=4,i=0,last=0;
         while(i<fsz) {
