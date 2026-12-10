@@ -20,7 +20,8 @@ and I just tested ideas on the board. Expect rough edges, and read the code befo
 - The USB console and the panel are the same shell: what you type on either shows on both.
 - Wi-Fi (`wifi`), NTP and HTTPS.
 - Booting from the side button on battery, and turning off with `off`.
-- `doom`: Doom dithered for the panel, with a touch game pad. The game data isn't included: put
+- `doom`: Doom dithered for the panel, full screen with the PaperS3 held sideways, touch buttons
+  along the top. The game data isn't included: put
   the shareware `doom1.wad` at `/home/doom/doom1.wad`.
 - `browse`: a small reader-mode web browser (text, numbered links, DuckDuckGo search).
 - Large programs get their memory from a pool of 64 KB pages, so they can restart without a reboot

@@ -720,6 +720,7 @@ static void pad_service(void) {   // engine task: report held-button changes and
     }
     kb_emit(out,n);
     pad_held=now;
+    if(e_full)return;   // full screen: the program draws its own buttons
     for(int i=0;i<kb_nkeys;++i) {
         const KbKey* k=&kb_keys[i];
         if(k->kind<K_PAD || !(diff>>(k->kind-K_PAD)&1))continue;
@@ -1554,6 +1555,18 @@ static bool kb_repeats(int key) {
     int kind=kb_keys[key].kind;
     return kind==K_CHAR||kind==K_BKSP||kind==K_SPACE||(kind>=K_LEFT&&kind<=K_RIGHT);
 }
+// Game pad in full screen (pbgfx=3 + pbpad=1): a row of buttons along the top of the screen with
+// the PaperS3 held sideways (960 x 540). The program draws them; here they are only touch areas,
+// reported with the same ids as the pad below the window. Landscape x = portrait y, landscape
+// y = 539 - portrait x. paperboard/doom/doomgeneric_papers3.c has the same table.
+#define FULLPAD_H 110                  // touch depth; the drawn buttons are 88 px high
+static int fullpad_hit(int tx,int ty) {
+    static const struct { int16_t x1; uint8_t id; } btn[]={
+        {84,2},{168,0},{252,1},{336,3},{416,9},{496,10},{560,12},{640,11},{720,13},{816,5},{960,4}};
+    if(539-tx>=FULLPAD_H)return -1;
+    for(unsigned i=0;i<sizeof(btn)/sizeof(btn[0]);++i)if(ty<btn[i].x1)return btn[i].id;
+    return -1;
+}
 static void touch_task(void* arg) {
     (void)arg;
     bool down=false;
@@ -1568,6 +1581,17 @@ static void touch_task(void* arg) {
         uint8_t p[40]={0};
         if(n && tp_read(TP_REG_POINT1,p,8*n)!=ESP_OK){tp_write(TP_REG_STATUS,0);continue;}
         tp_write(TP_REG_STATUS,0);
+        if(e_full && kb_pad) {   // full screen with the pad: every finger on the top row counts
+            uint32_t m=0;
+            for(unsigned j=0;j<n;++j) {
+                const uint8_t* q=p+8*j;
+                int id=fullpad_hit(q[1]|((q[2]&0x0F)<<8),q[3]|((q[4]&0x0F)<<8));
+                if(id>=0)m|=1u<<id;
+            }
+            if(m!=pad_touch){pad_touch=m;if(e_task)xTaskNotifyGive(e_task);}
+            down=n>0;held=-1;
+            continue;
+        }
         if(e_full) {   // full screen: no keyboard; a new touch types 'q' (pbfilm and gfxdemo quit on it)
             if(n && !down && e_task){full_tap=true;xTaskNotifyGive(e_task);}
             down=n>0;held=-1;

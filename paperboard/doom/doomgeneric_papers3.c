@@ -3,7 +3,8 @@
 // Video: doomgeneric renders 320x200 palette indices (CMAP256). Each shown frame goes through the
 // method that won the comparison in dithering/README.md (row 6): palette -> luma, levels stretched
 // so the frame's 2nd-98th percentile spans black..white (smoothed across frames), gamma, a 3x3
-// unsharp mask at source resolution, bilinear 1.5x to 480x300, Atkinson error diffusion. Sent to
+// unsharp mask at source resolution, bilinear 1.5x to 480x300, Atkinson error diffusion, every
+// pixel doubled to 2x2 and the top 60 rows cropped: 960x540, the whole screen held sideways. Sent to
 // the core-0 engine in pixel mode: "ESC _ p x" column packets for the columns that changed, then
 // ESC]pbsync (the engine shows the newest finished frame once the previous one has settled, about
 // 6 frames/s at the default 6 pushes). Pacing (ESC]pbgfxack=1): core 0 reports each frame it starts
@@ -13,10 +14,10 @@
 // When the reports say the panel takes frames at once (ESC G ., per-pixel drive) every rendered
 // frame is converted. Without reports (older firmware) frames are converted every DOOM_FRAME_MS (default 120), and at
 // once after a key or pad event.
-// The picture sits at portrait y 64..363 of the 480x432 window.
+// A row of touch buttons is drawn over the top of the picture.
 //
 // Input: stdin (the epd-shell PTY when started from the panel, or the USB console). Doom turns the
-// keyboard area into a game pad (ESC]pbpad=1): held buttons, press and release reported by core 0
+// top row into a game pad (ESC]pbpad=1): held buttons, press and release reported by core 0
 // as ESC G <'a'+id> / ESC G <'A'+id>, several at once. Plain keys (USB console, or the keyboard if
 // the pad is off) are still accepted; each is held for DOOM_HOLD_MS (default 180) and released.
 //   arrows move/turn  f fire  space use/open  , . strafe  Enter menu select  Esc menu  Tab map
@@ -44,23 +45,23 @@
 #include "i_video.h"
 #include "m_controls.h"
 
-#define W 480                // window, portrait
-#define H 432
-#define NB (H/8)
-#define PIC_Y0 64            // picture rows 64..363 (byte aligned)
+#define W 480                // conversion width and height (1.5x Doom's 320x200)
 #define PIC_H 300
-#define YB0 (PIC_Y0/8)
-#define YB1 ((PIC_Y0+PIC_H+7)/8)
+#define CROP 30              // converted rows dropped at the top: 270 left, doubled to 540
+#define LH (PIC_H-CROP)      // picture rows, half resolution
+#define LWORDS (2*W/32)      // a screen row: 960 pixels
+#define LBYTES (4*LWORDS)
+#define BAR_H 44             // button row, half resolution (88 px on screen)
 #define MAXPKT 512
 #define HDR 10
 
 static int epd=-1;
 static struct termios saved;
 static int raw;
-// Byte-row major: fb[byte][x] bit j = pixel (x, 8*byte+j). Packing and comparing walk memory in
-// order; packets (column-major) are gathered per packet, a few cache lines at a time. The earlier
-// column-major fb[x][byte] made every packed byte a store to a different cache line (14.7 ms a frame).
-static unsigned char fb[NB][W] __attribute__((aligned(4))), shown[NB][W] __attribute__((aligned(4)));
+// The screen held sideways, at half the rows: fb[y] is screen rows 2y and 2y+1, bit x = pixel x of
+// 960, 1 = black. A screen row is one portrait column of the panel with its bits in the same order,
+// so packets need no bit transposing.
+static uint32_t fb[LH][LWORDS], shown[LH][LWORDS];
 static unsigned char luma[256];          // palette index -> gray 0..255 (255 = white)
 static unsigned char tone[256];          // palette index -> gray after levels + gamma, this frame
 static int luma_valid, lv_lo=-1, lv_hi;  // levels, smoothed (x16)
@@ -133,9 +134,9 @@ void DG_Init(void) {
     }
     atexit(restore);
     signal(SIGINT,on_signal);signal(SIGTERM,on_signal);signal(SIGHUP,on_signal);
-    ctl("\033]pbgfx=1\007");   // the window starts white; shown[] matches
+    ctl("\033]pbgfx=3\007");   // full screen, starts white; shown[] matches
     ctl("\033]pbpad=1\007");
-    ctl("\033]pbgfxack=1\007");   // frame reports for pacing (ignored by older firmware)   // game pad in the keyboard area (pbgfx=0 at exit restores the keyboard)
+    ctl("\033]pbgfxack=1\007");   // frame reports for pacing (ignored by older firmware)   // game pad along the top (pbgfx=0 at exit restores the keyboard)
 }
 
 static void build_luma(void) {
@@ -146,39 +147,36 @@ static void build_luma(void) {
     luma_valid=1;
 }
 
+// Changed rows go out as panel columns: row y is portrait columns 538-2y and 539-2y. Neighbouring
+// rows share a packet while it fits.
 static void flush(void) {
     unsigned char pkt[MAXPKT];
-    static signed char lo_of[W], hi_of[W];   // per column: first and last changed byte (-1: none)
-    for(int x=0;x<W;++x){lo_of[x]=NB;hi_of[x]=-1;}
-    for(int b=YB0;b<YB1;++b) {
-        const uint32_t *f=(const uint32_t*)fb[b], *s=(const uint32_t*)shown[b];
-        for(int w=0;w<W/4;++w) {
-            if(f[w]==s[w])continue;
-            for(int x=4*w;x<4*w+4;++x)
-                if(fb[b][x]!=shown[b][x]){if(hi_of[x]<0)lo_of[x]=(signed char)b;hi_of[x]=(signed char)b;}
+    int y=0;
+    while(y<LH) {
+        if(!memcmp(fb[y],shown[y],LBYTES)){++y;continue;}
+        int lo=LBYTES,hi=-1,y1=y;
+        while(y1<LH && memcmp(fb[y1],shown[y1],LBYTES)) {
+            const unsigned char *f=(const unsigned char*)fb[y1], *o=(const unsigned char*)shown[y1];
+            int l=0,h=LBYTES-1;
+            while(f[l]==o[l])++l;
+            while(f[h]==o[h])--h;
+            int nlo=l<lo?l:lo, nhi=h>hi?h:hi;
+            if(2*(y1-y+1)*(nhi-nlo+1)>MAXPKT-HDR)break;
+            lo=nlo;hi=nhi;++y1;
         }
-    }
-    int x=0;
-    while(x<W) {
-        if(hi_of[x]<0){++x;continue;}
-        int lo=NB,hi=-1,x1=x;
-        while(x1<W && hi_of[x1]>=0) {
-            int nlo=lo_of[x1]<lo?lo_of[x1]:lo, nhi=hi_of[x1]>hi?hi_of[x1]:hi;
-            if((x1-x+1)*(nhi-nlo+1)>MAXPKT-HDR)break;
-            lo=nlo;hi=nhi;++x1;
-        }
-        int nb=hi-lo+1,nc=x1-x;
+        int nb=hi-lo+1,nr=y1-y,nc=2*nr,x0=540-2*y1;
         pkt[0]=0x1b;pkt[1]='_';pkt[2]='p';pkt[3]='x';
-        pkt[4]=(unsigned char)x;pkt[5]=(unsigned char)(x>>8);pkt[6]=(unsigned char)lo;pkt[7]=(unsigned char)nb;
+        pkt[4]=(unsigned char)x0;pkt[5]=(unsigned char)(x0>>8);pkt[6]=(unsigned char)lo;pkt[7]=(unsigned char)nb;
         pkt[8]=(unsigned char)nc;pkt[9]=(unsigned char)(nc>>8);
-        for(int j=0;j<nb;++j) {   // packet column i, byte j = fb[lo+j][x+i]
-            const unsigned char* f=fb[lo+j]+x;unsigned char* p=pkt+HDR+j;
-            for(int i=0;i<nc;++i)p[i*nb]=f[i];
-            memcpy(shown[lo+j]+x,f,(size_t)nc);
+        unsigned char* p=pkt+HDR;
+        for(int r=y1-1;r>=y;--r) {   // ascending columns = descending rows
+            const unsigned char* f=(const unsigned char*)fb[r]+lo;
+            memcpy(p,f,(size_t)nb);memcpy(p+nb,f,(size_t)nb);p+=2*nb;
+            memcpy(shown[r],fb[r],LBYTES);
         }
         put(pkt,HDR+(size_t)nc*nb);
         st_bytes+=HDR+(size_t)nc*nb;
-        x=x1;
+        y=y1;
     }
     ctl("\033]pbsync\007");
 }
@@ -257,7 +255,7 @@ static void hz_row(const uint8_t* src,int r,int16_t* out) {
 //   (zero on entry, gets q from x). Same sums as adding q into six cells per pixel.
 // Branch-free inner loop (taken branches are expensive on this in-order core): black/white is a
 // 0/-1 mask, and e1[-1] is a padding cell so the left edge needs no test. The row's bits collect in
-// a register, 32 pixels per word (bit i = pixel 32c+i, 1 = black), for pack_rows().
+// a register, 32 pixels per word (bit i = pixel 32c+i, 1 = black), for put_row().
 static inline __attribute__((always_inline)) void atk_row(const int16_t* P,int kp,const int16_t* Q,
         int kq,const int16_t* e0,int16_t* e1,int16_t* e2,uint32_t* bits) {
     int r1=0,r2=0,qm1=0,qm2=0;
@@ -279,34 +277,63 @@ static inline __attribute__((always_inline)) void atk_row(const int16_t* P,int k
     }
     e1[-1]=(int16_t)(e1[-1]+qm2+qm1);   // e1 now points one past the row: cell W-1
 }
-// Up to 8 output rows of bits (rows[j][c], j = row py&7) into fb's byte row for those rows:
-// fb[byte][x] bit j = pixel (x, row j), 8 columns per transpose stored as two words. 8x8 bit transposes (Hacker's Delight, transpose8),
-// with rows and columns reversed to match its MSB-first layout.
-static void pack_rows(uint32_t rows[8][W/32],int byte) {
-    for(int c=0;c<W/32;++c) {
-        for(int k=0;k<4;++k) {
-            int sh=8*k;
-            uint32_t a0=(rows[0][c]>>sh)&255,a1=(rows[1][c]>>sh)&255,a2=(rows[2][c]>>sh)&255,
-                     a3=(rows[3][c]>>sh)&255,a4=(rows[4][c]>>sh)&255,a5=(rows[5][c]>>sh)&255,
-                     a6=(rows[6][c]>>sh)&255,a7=(rows[7][c]>>sh)&255;
-            uint32_t x=a7<<24|a6<<16|a5<<8|a4, y=a3<<24|a2<<16|a1<<8|a0, t;
-            t=(x^(x>>7))&0x00AA00AAu;x=x^t^(t<<7);
-            t=(y^(y>>7))&0x00AA00AAu;y=y^t^(t<<7);
-            t=(x^(x>>14))&0x0000CCCCu;x=x^t^(t<<14);
-            t=(y^(y>>14))&0x0000CCCCu;y=y^t^(t<<14);
-            t=(x&0xF0F0F0F0u)|((y>>4)&0x0F0F0F0Fu);
-            y=((x<<4)&0xF0F0F0F0u)|(y&0x0F0F0F0Fu);
-            x=t;
-            uint32_t* d=(uint32_t*)(fb[byte]+32*c+8*k);   // little endian: byte i = column x0+i
-            d[0]=y;d[1]=x;
+// 16 pixels -> 32, each doubled.
+static inline uint32_t widen(uint32_t x) {
+    x=(x|(x<<8))&0x00FF00FFu;x=(x|(x<<4))&0x0F0F0F0Fu;
+    x=(x|(x<<2))&0x33333333u;x=(x|(x<<1))&0x55555555u;
+    return x*3;
+}
+static void put_row(const uint32_t* bits,int y) {
+    uint32_t* d=fb[y];
+    for(int c=0;c<W/32;++c){d[2*c]=widen(bits[c]&0xFFFF);d[2*c+1]=widen(bits[c]>>16);}
+}
+// The button row over the top of the picture. Right edges in screen pixels and pad ids as in
+// pb_console.c fullpad_hit(); a held button is drawn inverted.
+static const struct { short x1; unsigned char id; const char* label; } buttons[]={
+    {84,2,"<"},{168,0,"^"},{252,1,"v"},{336,3,">"},{416,9,"ESC"},{496,10,"ENT"},{560,12,"Y"},
+    {640,11,"MAP"},{720,13,"WPN"},{816,5,"USE"},{960,4,"FIRE"}};
+static unsigned pad_down;                // held pad ids
+static const struct { char c; unsigned char col[5]; } font[]={   // 5x7, bit 0 = top
+    {'<',{0x08,0x14,0x22,0x41,0x00}},{'>',{0x00,0x41,0x22,0x14,0x08}},
+    {'^',{0x04,0x02,0x7f,0x02,0x04}},{'v',{0x10,0x20,0x7f,0x20,0x10}},
+    {'A',{0x7e,0x11,0x11,0x11,0x7e}},{'C',{0x3e,0x41,0x41,0x41,0x22}},{'E',{0x7f,0x49,0x49,0x49,0x41}},
+    {'F',{0x7f,0x09,0x09,0x09,0x01}},{'I',{0x00,0x41,0x7f,0x41,0x00}},{'M',{0x7f,0x02,0x0c,0x02,0x7f}},
+    {'N',{0x7f,0x04,0x08,0x10,0x7f}},{'P',{0x7f,0x09,0x09,0x09,0x06}},{'R',{0x7f,0x09,0x19,0x29,0x46}},
+    {'S',{0x46,0x49,0x49,0x49,0x31}},{'T',{0x01,0x01,0x7f,0x01,0x01}},{'U',{0x3f,0x40,0x40,0x40,0x3f}},
+    {'W',{0x3f,0x40,0x38,0x40,0x3f}},{'Y',{0x07,0x08,0x70,0x08,0x07}}};
+static void bar_px(uint32_t* bits,int x,int on) {
+    if(x<0||x>=W)return;
+    if(on)bits[x>>5]|=1u<<(x&31);else bits[x>>5]&=~(1u<<(x&31));
+}
+static void draw_bar(void) {
+    static unsigned drawn=~0u;
+    static uint32_t bar[BAR_H][W/32];
+    if(drawn!=pad_down) {
+        drawn=pad_down;
+        memset(bar,0,sizeof(bar));
+        int x0=0;
+        for(unsigned i=0;i<sizeof(buttons)/sizeof(buttons[0]);++i) {
+            int x1=buttons[i].x1/2, held=(pad_down>>buttons[i].id)&1;
+            for(int y=0;y<BAR_H;++y)for(int x=x0;x<x1;++x)
+                bar_px(bar[y],x,y<2||y>=BAR_H-2||x<x0+1||x>=x1-1?1:held);
+            int len=(int)strlen(buttons[i].label), sc=len>1?2:3;
+            int tx=x0+(x1-x0-(6*len-1)*sc)/2, ty=(BAR_H-7*sc)/2;
+            for(int k=0;k<len;++k)for(unsigned f=0;f<sizeof(font)/sizeof(font[0]);++f) {
+                if(font[f].c!=buttons[i].label[k])continue;
+                for(int cx=0;cx<5;++cx)for(int cy=0;cy<7;++cy)if(font[f].col[cx]>>cy&1)
+                    for(int a=0;a<sc;++a)for(int b=0;b<sc;++b)bar_px(bar[ty+cy*sc+b],tx+(6*k+cx)*sc+a,!held);
+            }
+            x0=x1;
         }
     }
+    for(int y=0;y<BAR_H;++y)put_row(bar[y],y);
 }
+
 // Profiling (DOOM_PROFILE=1): time per conversion stage, in game and, at exit, for the last frame
 // converted 20 more times in a row (warm caches): if that is much faster, Doom's own rendering
 // evicts the conversion's data; if not, the code itself is slow on this core.
 enum {P_TONE,P_HZ,P_VERT,P_ATK,P_PACK,P_N};
-static const char* const prof_names[P_N]={"tone table","sharpen+scale across","(in Atkinson)","scale down+Atkinson","pack bits"};
+static const char* const prof_names[P_N]={"tone table","sharpen+scale across","(in Atkinson)","scale down+Atkinson","double pixels"};
 static unsigned long long prof_us[P_N], prof_last, prof_cpu_us, prof_frames;
 #define PROF_START() do{if(prof)prof_last=now_us();}while(0)
 #define PROF(i) do{if(prof){unsigned long long t_=now_us();prof_us[i]+=t_-prof_last;prof_last=t_;}}while(0)
@@ -325,12 +352,12 @@ static void convert(void) {
     // weights (3,0) (1,2) (2,1), in both directions. Each sharpened source row is scaled across once
     // (hz_row, x3); output rows mix two of those (x3 again, inside atk_row), so values are 0..2295
     // (x9) and the Atkinson threshold and error work in the same units - no division per pixel.
-    // Output bits collect 8 rows at a time in rows[] and then go into fb's byte rows.
+    // Each output row of bits is doubled into fb as it comes; the cropped rows and those under the
+    // buttons are converted (the dither error flows through them) but not shown.
     static int16_t hz[3][W];
     static int16_t err_buf[3][W+1];   // [0] of each row: padding for e1[-1]
-    static uint32_t rows[8][W/32];   // bits of the current 8 output rows
+    static uint32_t bits[W/32];      // bits of the current output row
     memset(err_buf,0,sizeof(err_buf));
-    memset(rows,0,sizeof(rows));
     for(int i=0;i<4;++i)trow_tag[i]=-1;
     int sb_same=sb_valid && !memcmp(src+SB_SRC*SW,sb_src,sizeof(sb_src)) && !memcmp(tone,sb_tone,sizeof(sb_tone));
     if(sb_same)++st_sb_reused;
@@ -339,8 +366,6 @@ static void convert(void) {
     int have=0;        // hz[0] holds source row 2k
     for(int oy=0;oy<PIC_H;++oy) {
         int k=oy/3, ph=oy%3;
-        int py=PIC_Y0+oy;
-        uint32_t* bits=rows[py&7];
         if(oy>=SB_OUT && sb_same) {   // status bar unchanged: last frame's bits
             memcpy(bits,sb_bits[oy-SB_OUT],sizeof(sb_bits[0]));
             goto packed;
@@ -360,12 +385,9 @@ static void convert(void) {
         if(oy>=SB_OUT)memcpy(sb_bits[oy-SB_OUT],bits,sizeof(sb_bits[0]));
         PROF(P_ATK);
     packed:
-        if((py&7)==7||oy==PIC_H-1) {
-            pack_rows(rows,py>>3);
-            memset(rows,0,sizeof(rows));   // a partial last group leaves its other rows white
-            PROF(P_PACK);
-        }
+        if(oy>=CROP+BAR_H){put_row(bits,oy-CROP);PROF(P_PACK);}
     }
+    draw_bar();
     if(!sb_same){memcpy(sb_src,src+SB_SRC*SW,sizeof(sb_src));memcpy(sb_tone,tone,sizeof(sb_tone));sb_valid=1;}
     if(prof){prof_cpu_us+=cpu_us()-c0;++prof_frames;}
 }
@@ -461,6 +483,7 @@ static const unsigned char pad_keys[14]={KEY_UPARROW,KEY_DOWNARROW,KEY_LEFTARROW
 static void pad_event(unsigned char c) {
     int down=c>='a'&&c<'a'+14, id=down?c-'a':c-'A';
     if(id<0||id>=14)return;
+    if(down)pad_down|=1u<<id;else pad_down&=~(1u<<id);
     if(id==13)key_nextweapon=']';   // vanilla leaves next-weapon unbound; bind it on first use
     push(down,pad_keys[id]);
 }
