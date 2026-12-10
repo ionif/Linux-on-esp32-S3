@@ -335,6 +335,17 @@ static esp_err_t e_io_init(void) {
     };
     return esp_lcd_new_panel_io_i80(e_bus,&ic,&e_io);
 }
+// Change the pixel clock in place: the 80 MHz LCD clock divided by an integer, as esp_lcd does
+// (12 -> 13.3 MHz, 16 -> 16, 20 -> 20, 24 -> 26.7). Don't delete and re-create the panel IO for
+// this: ESP-IDF 5.1 keeps the bus's pointer to the deleted IO, so a new one at the same address
+// never gets its CS pin or clock set up, and the panel stops updating.
+static void e_set_pclk(int mhz) {
+    int n=80/mhz;
+    n=n<2?2:n>64?64:n;
+    LCD_CAM.lcd_clock.lcd_clk_equ_sysclk=0;
+    LCD_CAM.lcd_clock.lcd_clkcnt_n=n-1;
+    LCD_CAM.lcd_user.lcd_update=1;
+}
 static esp_err_t e_bus_init(void) {
     gpio_config_t cfg={.mode=GPIO_MODE_OUTPUT,
         .pin_bit_mask=(1ULL<<E_PWR)|(1ULL<<E_BST)|(1ULL<<E_SDCE)|(1ULL<<E_SDLE)|(1ULL<<E_SDCK)|
@@ -800,9 +811,7 @@ static void e_task_fn(void* arg) {
     for(;;) {
         if(req_clk && !e_powered) {
             int v=req_clk;req_clk=0;
-            if(v<1||v>40)v=e_clk;
-            esp_lcd_panel_io_del(e_io);e_clk=v;
-            if(e_io_init()!=ESP_OK){e_clk=12;e_io_init();}
+            if(v>=2&&v<=40){e_clk=v;e_set_pclk(v);}
             cur_clk=e_clk;
         }
         if(req_full>=0) {   // full screen on/off (pb_gfx waits for e_full to follow)
