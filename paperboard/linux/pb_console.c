@@ -1555,16 +1555,19 @@ static bool kb_repeats(int key) {
     int kind=kb_keys[key].kind;
     return kind==K_CHAR||kind==K_BKSP||kind==K_SPACE||(kind>=K_LEFT&&kind<=K_RIGHT);
 }
-// Game pad in full screen (pbgfx=3 + pbpad=1): a row of buttons along the top of the screen with
-// the PaperS3 held sideways (960 x 540). The program draws them; here they are only touch areas,
-// reported with the same ids as the pad below the window. Landscape x = portrait y, landscape
-// y = 539 - portrait x. paperboard/doom/doomgeneric_papers3.c has the same table.
-#define FULLPAD_H 110                  // touch depth; the drawn buttons are 88 px high
+// Game pad in full screen (pbgfx=3 + pbpad=1), with the PaperS3 held sideways (960 x 540): a row
+// of buttons along the top and an arrow cross at the bottom left. The program draws them; here they
+// are only touch areas, reported with the same ids as the pad below the window. Landscape x =
+// portrait y, landscape y = 539 - portrait x. paperboard/doom/doomgeneric_papers3.c has the same
+// table (the top row's touch areas reach a little lower than the drawn buttons).
 static int fullpad_hit(int tx,int ty) {
-    static const struct { int16_t x1; uint8_t id; } btn[]={
-        {84,2},{168,0},{252,1},{336,3},{416,9},{496,10},{560,12},{640,11},{720,13},{816,5},{960,4}};
-    if(539-tx>=FULLPAD_H)return -1;
-    for(unsigned i=0;i<sizeof(btn)/sizeof(btn[0]);++i)if(ty<btn[i].x1)return btn[i].id;
+    static const struct { int16_t x0,y0,x1,y1; uint8_t id; } btn[]={
+        {0,0,112,110,9},{112,0,224,110,10},{224,0,320,110,12},{320,0,432,110,11},{432,0,544,110,13},
+        {544,0,720,110,5},{720,0,960,110,4},
+        {98,174,188,264,0},{8,264,98,354,2},{188,264,278,354,3},{98,354,188,444,1}};
+    const int x=ty, y=539-tx;
+    for(unsigned i=0;i<sizeof(btn)/sizeof(btn[0]);++i)
+        if(x>=btn[i].x0&&x<btn[i].x1&&y>=btn[i].y0&&y<btn[i].y1)return btn[i].id;
     return -1;
 }
 static void touch_task(void* arg) {
@@ -1581,7 +1584,7 @@ static void touch_task(void* arg) {
         uint8_t p[40]={0};
         if(n && tp_read(TP_REG_POINT1,p,8*n)!=ESP_OK){tp_write(TP_REG_STATUS,0);continue;}
         tp_write(TP_REG_STATUS,0);
-        if(e_full && kb_pad) {   // full screen with the pad: every finger on the top row counts
+        if(e_full && kb_pad) {   // full screen with the pad: every finger on a button counts
             uint32_t m=0;
             for(unsigned j=0;j<n;++j) {
                 const uint8_t* q=p+8*j;

@@ -14,7 +14,7 @@
 // When the reports say the panel takes frames at once (ESC G ., per-pixel drive) every rendered
 // frame is converted. Without reports (older firmware) frames are converted every DOOM_FRAME_MS (default 120), and at
 // once after a key or pad event.
-// A row of touch buttons is drawn over the top of the picture.
+// Touch buttons are drawn over it: a row at the top and an arrow cross at the bottom left.
 //
 // Input: stdin (the epd-shell PTY when started from the panel, or the USB console). Doom turns the
 // top row into a game pad (ESC]pbpad=1): held buttons, press and release reported by core 0
@@ -51,7 +51,6 @@
 #define LH (PIC_H-CROP)      // picture rows, half resolution
 #define LWORDS (2*W/32)      // a screen row: 960 pixels
 #define LBYTES (4*LWORDS)
-#define BAR_H 44             // button row, half resolution (88 px on screen)
 #define MAXPKT 512
 #define HDR 10
 
@@ -287,11 +286,13 @@ static void put_row(const uint32_t* bits,int y) {
     uint32_t* d=fb[y];
     for(int c=0;c<W/32;++c){d[2*c]=widen(bits[c]&0xFFFF);d[2*c+1]=widen(bits[c]>>16);}
 }
-// The button row over the top of the picture. Right edges in screen pixels and pad ids as in
-// pb_console.c fullpad_hit(); a held button is drawn inverted.
-static const struct { short x1; unsigned char id; const char* label; } buttons[]={
-    {84,2,"<"},{168,0,"^"},{252,1,"v"},{336,3,">"},{416,9,"ESC"},{496,10,"ENT"},{560,12,"Y"},
-    {640,11,"MAP"},{720,13,"WPN"},{816,5,"USE"},{960,4,"FIRE"}};
+// Buttons over the picture: a row along the top and an arrow cross at the bottom left, above the
+// status bar. Screen pixels and pad ids as in pb_console.c fullpad_hit(); a held button is drawn
+// inverted.
+static const struct { short x0,y0,x1,y1; unsigned char id; const char* label; } buttons[]={
+    {0,0,112,88,9,"ESC"},{112,0,224,88,10,"ENT"},{224,0,320,88,12,"Y"},{320,0,432,88,11,"MAP"},
+    {432,0,544,88,13,"WPN"},{544,0,720,88,5,"USE"},{720,0,960,88,4,"FIRE"},
+    {98,174,188,264,0,"^"},{8,264,98,354,2,"<"},{188,264,278,354,3,">"},{98,354,188,444,1,"v"}};
 static unsigned pad_down;                // held pad ids
 static const struct { char c; unsigned char col[5]; } font[]={   // 5x7, bit 0 = top
     {'<',{0x08,0x14,0x22,0x41,0x00}},{'>',{0x00,0x41,0x22,0x14,0x08}},
@@ -301,32 +302,37 @@ static const struct { char c; unsigned char col[5]; } font[]={   // 5x7, bit 0 =
     {'N',{0x7f,0x04,0x08,0x10,0x7f}},{'P',{0x7f,0x09,0x09,0x09,0x06}},{'R',{0x7f,0x09,0x19,0x29,0x46}},
     {'S',{0x46,0x49,0x49,0x49,0x31}},{'T',{0x01,0x01,0x7f,0x01,0x01}},{'U',{0x3f,0x40,0x40,0x40,0x3f}},
     {'W',{0x3f,0x40,0x38,0x40,0x3f}},{'Y',{0x07,0x08,0x70,0x08,0x07}}};
-static void bar_px(uint32_t* bits,int x,int on) {
-    if(x<0||x>=W)return;
-    if(on)bits[x>>5]|=1u<<(x&31);else bits[x>>5]&=~(1u<<(x&31));
+// The buttons at half resolution: ovl = their pixels, ovl_mask = where they cover the picture.
+static uint32_t ovl[LH][W/32], ovl_mask[LH][W/32];
+static void ovl_px(int x,int y,int on) {
+    if(x<0||x>=W||y<0||y>=LH)return;
+    uint32_t m=1u<<(x&31);
+    ovl_mask[y][x>>5]|=m;
+    if(on)ovl[y][x>>5]|=m;else ovl[y][x>>5]&=~m;
 }
-static void draw_bar(void) {
+static void update_overlay(void) {
     static unsigned drawn=~0u;
-    static uint32_t bar[BAR_H][W/32];
-    if(drawn!=pad_down) {
-        drawn=pad_down;
-        memset(bar,0,sizeof(bar));
-        int x0=0;
-        for(unsigned i=0;i<sizeof(buttons)/sizeof(buttons[0]);++i) {
-            int x1=buttons[i].x1/2, held=(pad_down>>buttons[i].id)&1;
-            for(int y=0;y<BAR_H;++y)for(int x=x0;x<x1;++x)
-                bar_px(bar[y],x,y<2||y>=BAR_H-2||x<x0+1||x>=x1-1?1:held);
-            int len=(int)strlen(buttons[i].label), sc=len>1?2:3;
-            int tx=x0+(x1-x0-(6*len-1)*sc)/2, ty=(BAR_H-7*sc)/2;
-            for(int k=0;k<len;++k)for(unsigned f=0;f<sizeof(font)/sizeof(font[0]);++f) {
-                if(font[f].c!=buttons[i].label[k])continue;
-                for(int cx=0;cx<5;++cx)for(int cy=0;cy<7;++cy)if(font[f].col[cx]>>cy&1)
-                    for(int a=0;a<sc;++a)for(int b=0;b<sc;++b)bar_px(bar[ty+cy*sc+b],tx+(6*k+cx)*sc+a,!held);
-            }
-            x0=x1;
+    if(drawn==pad_down)return;
+    drawn=pad_down;
+    for(unsigned i=0;i<sizeof(buttons)/sizeof(buttons[0]);++i) {
+        int x0=buttons[i].x0/2,y0=buttons[i].y0/2,x1=buttons[i].x1/2,y1=buttons[i].y1/2;
+        int held=(pad_down>>buttons[i].id)&1;
+        for(int y=y0;y<y1;++y)for(int x=x0;x<x1;++x)
+            ovl_px(x,y,y<y0+2||y>=y1-2||x<x0+1||x>=x1-1?1:held);
+        int len=(int)strlen(buttons[i].label), sc=len>1?2:3;
+        int tx=x0+(x1-x0-(6*len-1)*sc)/2, ty=y0+(y1-y0-7*sc)/2;
+        for(int k=0;k<len;++k)for(unsigned f=0;f<sizeof(font)/sizeof(font[0]);++f) {
+            if(font[f].c!=buttons[i].label[k])continue;
+            for(int cx=0;cx<5;++cx)for(int cy=0;cy<7;++cy)if(font[f].col[cx]>>cy&1)
+                for(int a=0;a<sc;++a)for(int b=0;b<sc;++b)ovl_px(tx+(6*k+cx)*sc+a,ty+cy*sc+b,!held);
         }
     }
-    for(int y=0;y<BAR_H;++y)put_row(bar[y],y);
+}
+// One picture row with the buttons over it, doubled into fb.
+static void put_picture_row(const uint32_t* bits,int y) {
+    uint32_t row[W/32];
+    for(int c=0;c<W/32;++c)row[c]=(bits[c]&~ovl_mask[y][c])|ovl[y][c];
+    put_row(row,y);
 }
 
 // Profiling (DOOM_PROFILE=1): time per conversion stage, in game and, at exit, for the last frame
@@ -352,8 +358,9 @@ static void convert(void) {
     // weights (3,0) (1,2) (2,1), in both directions. Each sharpened source row is scaled across once
     // (hz_row, x3); output rows mix two of those (x3 again, inside atk_row), so values are 0..2295
     // (x9) and the Atkinson threshold and error work in the same units - no division per pixel.
-    // Each output row of bits is doubled into fb as it comes; the cropped rows and those under the
-    // buttons are converted (the dither error flows through them) but not shown.
+    // Each output row of bits gets the buttons laid over it and is doubled into fb; the cropped rows
+    // are converted (the dither error flows through them) but not shown.
+    update_overlay();
     static int16_t hz[3][W];
     static int16_t err_buf[3][W+1];   // [0] of each row: padding for e1[-1]
     static uint32_t bits[W/32];      // bits of the current output row
@@ -385,9 +392,8 @@ static void convert(void) {
         if(oy>=SB_OUT)memcpy(sb_bits[oy-SB_OUT],bits,sizeof(sb_bits[0]));
         PROF(P_ATK);
     packed:
-        if(oy>=CROP+BAR_H){put_row(bits,oy-CROP);PROF(P_PACK);}
+        if(oy>=CROP){put_picture_row(bits,oy-CROP);PROF(P_PACK);}
     }
-    draw_bar();
     if(!sb_same){memcpy(sb_src,src+SB_SRC*SW,sizeof(sb_src));memcpy(sb_tone,tone,sizeof(sb_tone));sb_valid=1;}
     if(prof){prof_cpu_us+=cpu_us()-c0;++prof_frames;}
 }
