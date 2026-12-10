@@ -1206,6 +1206,10 @@ static void pb_gfx(int mode) {   // IPC task: same task as the pixel packets, so
     // Back to the terminal: a full clean first (white, black, white). Pixel mode's fast-changing
     // dither leaves the window gray, which the terminal's 4-push redraw does not clear.
     if(!on){req_term_redraw=true;req_clear=true;}
+    // Into a window: clean it too. Otherwise the terminal text is only overdrawn by the per-pixel
+    // push, which with fast rows (pbfast=1) is too short to erase it. Full screen cleans in
+    // e_full_switch.
+    else if(!e_full){req_clear=true;if(e_task)xTaskNotifyGive(e_task);}
 }
 static void pb_gfx_sync(void) {
     if(!e_on || !e_gfx)return;
