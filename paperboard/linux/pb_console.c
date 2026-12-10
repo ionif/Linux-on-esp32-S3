@@ -180,6 +180,10 @@ static volatile bool e_scan_idle;     // ESC]pbscan=1: neutral frames all the ti
 static unsigned e_neutral_frames;
 static volatile int e_balance=2;      // ESC]pbbalance=N: opposite frames at the start of a change
 // Opposite frames for an n-frame push: e_balance, but always fewer than half of n.
+// ESC]pbgfxbalance=N: the same for per-pixel drive (pixel mode), off by default. With the kick,
+// moving pictures ghosted (only 4 of a pixel's 6 scans went toward the new colour). Pixels there
+// keep flipping both ways, so they get about equal drive each way without it.
+static volatile int e_gfx_balance=0;
 static int e_kick_frames(int n){int b=e_balance;while(b>0&&n<2*b+1)--b;return b;}
 static uint8_t e_tidycnt[E_WROWS];
 static bool e_untidy;
@@ -419,8 +423,8 @@ static bool e_row_pix(int r,uint8_t* out,bool even) {
         // Balance (pbbalance): just-started pixels are kicked the opposite way first - on the start
         // (even) frame, and with 2 also on the odd frame after it, where the counter still holds k.
         uint32_t kick=0;
-        if(e_balance>=1 && even)kick=st;
-        else if(e_balance>=2 && !even && k>=2)kick=act&((k&1)?a0:~a0)&((k&2)?a1:~a1);
+        if(e_gfx_balance>=1 && even)kick=st;
+        else if(e_gfx_balance>=2 && !even && k>=2)kick=act&((k&1)?a0:~a0)&((k&2)?a1:~a1);
         uint32_t drv=act|st, blk=drv&c[w], wht=drv&~c[w];
         if(kick){blk=(blk&~kick)|(kick&~c[w]);wht=(wht&~kick)|(kick&c[w]);}
         if(!even){uint32_t b1=act&~a0;a0^=act;a1^=b1;}   // after an odd push: count - 1
@@ -1391,6 +1395,7 @@ static bool pb_control(const uint8_t* d,size_t n) {
     else if(m>7 && !memcmp(p,"frames=",7)){int v=pb_num(d,11,n-1);if(v>=1&&v<=15)e_push_frames=v;}
     else if(m>10 && !memcmp(p,"gfxframes=",10)){int v=pb_num(d,14,n-1);if(v>=1&&v<=15)e_gfx_push_frames=v;}
     else if(m>5 && !memcmp(p,"tidy=",5)){int v=pb_num(d,9,n-1);e_tidy_ms=v>60000?60000:v;}
+    else if(m>11 && !memcmp(p,"gfxbalance=",11)){int v=pb_num(d,15,n-1);e_gfx_balance=v<0?0:v>2?2:v;}
     else if(m>8 && !memcmp(p,"balance=",8)){int v=pb_num(d,12,n-1);e_balance=v<0?0:v>2?2:v;}
     else if(m>7 && !memcmp(p,"settle=",7)){int v=pb_num(d,11,n-1);e_settle_frames=v<0?0:v>1000?1000:v;}
     else if(m>5 && !memcmp(p,"scan=",5)){e_scan_idle=pb_num(d,9,n-1)!=0;if(e_task)xTaskNotifyGive(e_task);}
