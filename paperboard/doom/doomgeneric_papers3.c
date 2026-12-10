@@ -23,7 +23,11 @@
 //   arrows move/turn  f fire  space use/open  , . strafe  Enter menu select  Esc menu  Tab map
 //   1-7 weapons  y n menu answers; any other printable key goes through as itself.
 //
-// Environment: DOOM_GAMMA (default 0.8, after the levels stretch; lower = brighter), DOOM_FRAME_MS,
+// While a movement button is held (and DOOM_SETTLE_MS, 400, after) frames are dithered against a
+// fixed blue-noise pattern instead, which is much quicker; standing still gets the sharp error
+// diffusion again. DOOM_DITHER=sharp or fast keeps to one.
+//
+// Environment: DOOM_SECONDS (quit after that many, for timing), DOOM_GAMMA (default 0.8, after the levels stretch; lower = brighter), DOOM_FRAME_MS,
 // DOOM_DRIVE_MS, DOOM_HOLD_MS, DOOM_PROFILE (1: per-stage conversion times at exit). At exit Doom prints frame and timing counts to stderr and /tmp/doom.stats.
 // Defaults: without -iwad Doom runs in /home/doom (DOOMWADDIR) and finds the IWAD there; the zone is
 // 2048 KiB in all unless -kb or -mb is given (no MMU: -kb takes it in chunks of up to 1 MB; see
@@ -44,6 +48,7 @@
 #include "doomkeys.h"
 #include "i_video.h"
 #include "m_controls.h"
+#include "blue_noise.h"
 
 #define W 960                // the screen held sideways
 #define H 540
@@ -69,6 +74,10 @@ static double gam=0.8;
 #define GAMMA_STEPS 1024
 static unsigned char gamma_lut[GAMMA_STEPS+1];   // t in 0..1 (x GAMMA_STEPS) -> pow(t,gam)*255
 static unsigned frame_ms=120, hold_ms=180, last_frame;
+static unsigned settle_ms=400, run_seconds;
+static int dither_mode;                  // 0 auto, 1 always sharp, 2 always fast
+static uint32_t moved_at;                // last time a movement button was down
+static int ever_moved;
 static struct timespec t_start;
 static int prof;                         // DOOM_PROFILE: per-stage conversion times
 static int kick;                         // an input event arrived: convert the next frame at once
@@ -80,6 +89,7 @@ static int free_run;   // the panel takes frames at once (ESC G .: per-pixel dri
 static uint32_t ready_at, sent_at, lead_ms=80, drive_ms=125;
 // Stats (printed at exit): converted frames, conversion and flush time, bytes sent, and the time
 // from an input event to the end of the next frame's flush.
+static unsigned st_fast;
 static unsigned st_frames, st_kicked, st_events, st_lag_n, st_sb_reused;
 static unsigned long long st_conv_us, st_flush_us, st_bytes, st_lag_us, st_lag_max;
 static unsigned long long ev_at;         // time of the oldest input event not yet in a sent frame
@@ -93,6 +103,7 @@ static void print_stats(FILE* f) {
     fprintf(f,"doom: %u frames converted in %.1f s (%.1f/s), %u right after input\n",st_frames,secs,st_frames/secs,st_kicked);
     fprintf(f,"doom: convert %.1f ms, send %.1f ms, %.1f KB per frame (averages); status bar reused in %u\n",
             st_conv_us/1000.0/n,st_flush_us/1000.0/n,st_bytes/1024.0/n,st_sb_reused);
+    fprintf(f,"doom: %u of them with the quick dithering\n",st_fast);
     if(st_lag_n)fprintf(f,"doom: input event -> frame sent: %.0f ms average, %.0f ms worst (%u events)\n",
             st_lag_us/1000.0/st_lag_n,st_lag_max/1000.0,st_events);
 }
@@ -123,6 +134,9 @@ void DG_Init(void) {
     if((e=getenv("DOOM_HOLD_MS")))hold_ms=(unsigned)atoi(e);
     if((e=getenv("DOOM_DRIVE_MS")))drive_ms=(unsigned)atoi(e);
     if((e=getenv("DOOM_PROFILE")))prof=atoi(e)!=0;
+    if((e=getenv("DOOM_SETTLE_MS")))settle_ms=(unsigned)atoi(e);
+    if((e=getenv("DOOM_SECONDS")))run_seconds=(unsigned)atoi(e);
+    if((e=getenv("DOOM_DITHER")))dither_mode=!strcmp(e,"sharp")?1:!strcmp(e,"fast")?2:0;
     clock_gettime(CLOCK_MONOTONIC,&t_start);
     for(int i=0;i<=GAMMA_STEPS;++i)gamma_lut[i]=(unsigned char)(pow((double)i/GAMMA_STEPS,gam)*255.0+0.5);
     epd=open("/dev/epd",O_WRONLY);
@@ -274,6 +288,22 @@ static inline __attribute__((always_inline)) void atk_row(const int16_t* P,int k
     }
     e1[-1]=(int16_t)(e1[-1]+qm2+qm1);   // e1 now points one past the row: cell W-1
 }
+// The quick alternative to atk_row: each pixel against the blue-noise threshold at its place.
+static inline __attribute__((always_inline)) void noise_row(const int16_t* P,int kp,const int16_t* Q,
+        int kq,const unsigned char* noise,uint32_t* bits) {
+    int16_t th[64];
+    for(int i=0;i<64;++i)th[i]=(int16_t)(noise[i]*9+4);   // in the same x9 units as the values
+    for(int c=0;c<WORDS;++c) {
+        uint32_t acc=0;
+        const int16_t* t=th+(c&1)*32;
+        for(int i=0;i<32;++i) {
+            int v=kp*P[i]+kq*Q[i];
+            acc=(acc>>1)|((uint32_t)(v-t[i]-1)&0x80000000u);   // black if v <= threshold
+        }
+        bits[c]=acc;
+        P+=32;Q+=32;
+    }
+}
 // 16 pixels -> 32, each doubled.
 static inline uint32_t widen(uint32_t x) {
     x=(x|(x<<8))&0x00FF00FFu;x=(x|(x<<4))&0x0F0F0F0Fu;
@@ -364,6 +394,11 @@ static void convert(void) {
     update_overlay();
     memset(err_buf,0,sizeof(err_buf));
     for(int i=0;i<4;++i)trow_tag[i]=-1;
+    int moving=(pad_down&0xCF)!=0 || (ever_moved && DG_GetTicksMs()-moved_at<settle_ms);   // arrows, strafe
+    int fast=dither_mode==2 || (dither_mode==0 && moving);
+    static int was_fast=-1;
+    if(fast!=was_fast){was_fast=fast;sb_valid=0;}   // the status bar's kept bits are the other pattern
+    if(fast)++st_fast;
     int sb_same=sb_valid && !memcmp(src+SB_SRC*SW,sb_src,sizeof(sb_src)) && !memcmp(tone,sb_tone,sizeof(sb_tone));
     if(sb_same)++st_sb_reused;
     for(int oy=CROP;oy<PIC_H;++oy) {
@@ -382,8 +417,11 @@ static void convert(void) {
         if(hz_tag[b%3]!=b){hz_row(src,b,hz[b%3]);hz_tag[b%3]=b;}
         PROF(P_HZ);
         int16_t *e0=err_buf[oy%3]+1,*e1=err_buf[(oy+1)%3]+1,*e2=err_buf[(oy+2)%3]+1;
-        atk_row(hz[a%3],ka,hz[b%3],kb,e0,e1,e2,bits);
-        memset(e0-1,0,sizeof(err_buf[0]));   // becomes the row two ahead
+        if(fast)noise_row(hz[a%3],ka,hz[b%3],kb,blue_noise[(oy-CROP)&63],bits);
+        else {
+            atk_row(hz[a%3],ka,hz[b%3],kb,e0,e1,e2,bits);
+            memset(e0-1,0,sizeof(err_buf[0]));   // becomes the row two ahead
+        }
         if(oy>=SB_OUT)memcpy(sb_bits[oy-SB_OUT],bits,sizeof(sb_bits[0]));
         PROF(P_ATK);
         put_picture_row(bits,oy-CROP);
@@ -423,6 +461,7 @@ static void read_input(void);
 void DG_DrawFrame(void) {
     read_input();   // pick up the panel's latest report
     uint32_t now=DG_GetTicksMs();
+    if(run_seconds && now>run_seconds*1000)exit(0);
     if(free_run) {
         // Per-pixel drive takes every frame at once: no waiting for reports. A report that says the
         // panel is busy again (row mode, ESC G !) switches pacing back on.
@@ -484,6 +523,7 @@ static const unsigned char pad_keys[14]={KEY_UPARROW,KEY_DOWNARROW,KEY_LEFTARROW
 static void pad_event(unsigned char c) {
     int down=c>='a'&&c<'a'+14, id=down?c-'a':c-'A';
     if(id<0||id>=14)return;
+    if((1u<<id)&0xCF){moved_at=DG_GetTicksMs();ever_moved=1;}   // press or release of a movement button
     if(down)pad_down|=1u<<id;else pad_down&=~(1u<<id);
     if(id==13)key_nextweapon=']';   // vanilla leaves next-weapon unbound; bind it on first use
     push(down,pad_keys[id]);
