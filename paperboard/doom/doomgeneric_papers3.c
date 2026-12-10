@@ -23,9 +23,9 @@
 //   arrows move/turn  f fire  space use/open  , . strafe  Enter menu select  Esc menu  Tab map
 //   1-7 weapons  y n menu answers; any other printable key goes through as itself.
 //
-// While a movement button is held (and DOOM_SETTLE_MS, 400, after) frames are dithered against a
-// fixed blue-noise pattern instead, which is much quicker; standing still gets the sharp error
-// diffusion again. DOOM_DITHER=sharp or fast keeps to one.
+// While a movement button is held (and DOOM_SETTLE_MS, 400, after) frames are converted at half
+// resolution against a fixed blue-noise pattern instead, which is much quicker; standing still gets
+// the sharp error diffusion again. DOOM_DITHER=sharp or fast keeps to one.
 //
 // Environment: DOOM_SECONDS (quit after that many, for timing), DOOM_GAMMA (default 0.8, after the levels stretch; lower = brighter), DOOM_FRAME_MS,
 // DOOM_DRIVE_MS, DOOM_HOLD_MS, DOOM_PROFILE (1: per-stage conversion times at exit). At exit Doom prints frame and timing counts to stderr and /tmp/doom.stats.
@@ -288,22 +288,6 @@ static inline __attribute__((always_inline)) void atk_row(const int16_t* P,int k
     }
     e1[-1]=(int16_t)(e1[-1]+qm2+qm1);   // e1 now points one past the row: cell W-1
 }
-// The quick alternative to atk_row: each pixel against the blue-noise threshold at its place.
-static inline __attribute__((always_inline)) void noise_row(const int16_t* P,int kp,const int16_t* Q,
-        int kq,const unsigned char* noise,uint32_t* bits) {
-    int16_t th[64];
-    for(int i=0;i<64;++i)th[i]=(int16_t)(noise[i]*9+4);   // in the same x9 units as the values
-    for(int c=0;c<WORDS;++c) {
-        uint32_t acc=0;
-        const int16_t* t=th+(c&1)*32;
-        for(int i=0;i<32;++i) {
-            int v=kp*P[i]+kq*Q[i];
-            acc=(acc>>1)|((uint32_t)(v-t[i]-1)&0x80000000u);   // black if v <= threshold
-        }
-        bits[c]=acc;
-        P+=32;Q+=32;
-    }
-}
 // 16 pixels -> 32, each doubled.
 static inline uint32_t widen(uint32_t x) {
     x=(x|(x<<8))&0x00FF00FFu;x=(x|(x<<4))&0x0F0F0F0Fu;
@@ -363,6 +347,30 @@ static void put_picture_row(const uint32_t* bits,int y) {
     }
 }
 
+// The quick conversion of the view above the status bar, used while moving: half resolution (every
+// pixel shown 2x2), no sharpening or smoothing, each pixel against the blue-noise threshold at its
+// place. A quarter of the pixels of the sharp one and much less work for each.
+static void quick_convert(const uint8_t* src) {
+    for(int y=0;y<(SB_OUT-CROP)/2;++y) {
+        const uint8_t* s=src+((CROP+2*y+1)/3)*SW;
+        const unsigned char* n=blue_noise[y&63];
+        uint8_t v[OW];
+        for(int i=0;i<SW/2;++i) {   // 2 source pixels -> 3
+            int a=tone[s[2*i]], b=tone[s[2*i+1]];
+            v[3*i]=(uint8_t)a;v[3*i+1]=(uint8_t)((a+b)>>1);v[3*i+2]=(uint8_t)b;
+        }
+        uint32_t row[WORDS];
+        for(int c=0;c<OW/32;++c) {
+            uint32_t acc=0;
+            const unsigned char* t=n+(c&1)*32;
+            for(int i=0;i<32;++i)
+                acc=(acc>>1)|((uint32_t)(v[32*c+i]-t[i]-1)&0x80000000u);   // black if v <= threshold
+            row[2*c]=widen(acc&0xFFFF);row[2*c+1]=widen(acc>>16);
+        }
+        put_picture_row(row,2*y);
+        put_picture_row(row,2*y+1);
+    }
+}
 // Profiling (DOOM_PROFILE=1): time per conversion stage, in game and, at exit, for the last frame
 // converted 20 more times in a row (warm caches): if that is much faster, Doom's own rendering
 // evicts the conversion's data; if not, the code itself is slow on this core.
@@ -396,12 +404,12 @@ static void convert(void) {
     for(int i=0;i<4;++i)trow_tag[i]=-1;
     int moving=(pad_down&0xCF)!=0 || (ever_moved && DG_GetTicksMs()-moved_at<settle_ms);   // arrows, strafe
     int fast=dither_mode==2 || (dither_mode==0 && moving);
-    static int was_fast=-1;
-    if(fast!=was_fast){was_fast=fast;sb_valid=0;}   // the status bar's kept bits are the other pattern
-    if(fast)++st_fast;
-    int sb_same=sb_valid && !memcmp(src+SB_SRC*SW,sb_src,sizeof(sb_src)) && !memcmp(tone,sb_tone,sizeof(sb_tone));
+    // The status bar is always converted the sharp way (its numbers are unreadable otherwise). While
+    // moving it is redone only when its picture changes, not for the small tone changes each frame.
+    int sb_same=sb_valid && !memcmp(src+SB_SRC*SW,sb_src,sizeof(sb_src)) && (fast || !memcmp(tone,sb_tone,sizeof(sb_tone)));
     if(sb_same)++st_sb_reused;
-    for(int oy=CROP;oy<PIC_H;++oy) {
+    if(fast){++st_fast;quick_convert(src);}
+    for(int oy=fast?SB_OUT:CROP;oy<PIC_H;++oy) {
         int j=oy/3, ph=oy%3;
         if(oy>=SB_OUT && sb_same) {   // status bar unchanged: last frame's bits
             put_picture_row(sb_bits[oy-SB_OUT],oy-CROP);
@@ -417,11 +425,8 @@ static void convert(void) {
         if(hz_tag[b%3]!=b){hz_row(src,b,hz[b%3]);hz_tag[b%3]=b;}
         PROF(P_HZ);
         int16_t *e0=err_buf[oy%3]+1,*e1=err_buf[(oy+1)%3]+1,*e2=err_buf[(oy+2)%3]+1;
-        if(fast)noise_row(hz[a%3],ka,hz[b%3],kb,blue_noise[(oy-CROP)&63],bits);
-        else {
-            atk_row(hz[a%3],ka,hz[b%3],kb,e0,e1,e2,bits);
-            memset(e0-1,0,sizeof(err_buf[0]));   // becomes the row two ahead
-        }
+        atk_row(hz[a%3],ka,hz[b%3],kb,e0,e1,e2,bits);
+        memset(e0-1,0,sizeof(err_buf[0]));   // becomes the row two ahead
         if(oy>=SB_OUT)memcpy(sb_bits[oy-SB_OUT],bits,sizeof(sb_bits[0]));
         PROF(P_ATK);
         put_picture_row(bits,oy-CROP);
