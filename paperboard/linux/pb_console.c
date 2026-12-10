@@ -184,6 +184,11 @@ static volatile int e_balance=2;      // ESC]pbbalance=N: opposite frames at the
 // moving pictures ghosted (only 4 of a pixel's 6 scans went toward the new colour). Pixels there
 // keep flipping both ways, so they get about equal drive each way without it.
 static volatile int e_gfx_balance=0;
+// ESC]pbgfxhold=N: the per-pixel counters count down on every Nth push pair only, so a change gets
+// up to 6*N scans. With fast rows 6 scans are ~40 ms, too short: trails stayed behind moving things.
+// (pbgfxbalance=2's second kick frame needs N=1.)
+static volatile int e_gfx_hold=3;
+static int e_pix_pair;                 // engine task: push pairs since the last count-down
 static int e_kick_frames(int n){int b=e_balance;while(b>0&&n<2*b+1)--b;return b;}
 static uint8_t e_tidycnt[E_WROWS];
 static bool e_untidy;
@@ -424,10 +429,10 @@ static bool e_row_pix(int r,uint8_t* out,bool even) {
         // (even) frame, and with 2 also on the odd frame after it, where the counter still holds k.
         uint32_t kick=0;
         if(e_gfx_balance>=1 && even)kick=st;
-        else if(e_gfx_balance>=2 && !even && k>=2)kick=act&((k&1)?a0:~a0)&((k&2)?a1:~a1);
+        else if(e_gfx_balance>=2 && e_gfx_hold==1 && !even && k>=2)kick=act&((k&1)?a0:~a0)&((k&2)?a1:~a1);
         uint32_t drv=act|st, blk=drv&c[w], wht=drv&~c[w];
         if(kick){blk=(blk&~kick)|(kick&~c[w]);wht=(wht&~kick)|(kick&c[w]);}
-        if(!even){uint32_t b1=act&~a0;a0^=act;a1^=b1;}   // after an odd push: count - 1
+        if(!even && !e_pix_pair){uint32_t b1=act&~a0;a0^=act;a1^=b1;}   // after an odd push: count - 1
         q0[w]=a0;q1[w]=a1;
         left|=a0|a1|(t[w]^c[w]);
         int nbytes=(w==sw-1)?lastb/8:4;
@@ -785,6 +790,7 @@ static bool e_frame(void) {   // returns whether any row carried a real change
         e_send(b);k^=1;++rows;
     }
     e_frame_end();
+    if(!e_pix_even && ++e_pix_pair>=e_gfx_hold)e_pix_pair=0;
     e_pix_even=!e_pix_even;
     if(kb_flash>0)--kb_flash;
     else {
@@ -1395,6 +1401,7 @@ static bool pb_control(const uint8_t* d,size_t n) {
     else if(m>7 && !memcmp(p,"frames=",7)){int v=pb_num(d,11,n-1);if(v>=1&&v<=15)e_push_frames=v;}
     else if(m>10 && !memcmp(p,"gfxframes=",10)){int v=pb_num(d,14,n-1);if(v>=1&&v<=15)e_gfx_push_frames=v;}
     else if(m>5 && !memcmp(p,"tidy=",5)){int v=pb_num(d,9,n-1);e_tidy_ms=v>60000?60000:v;}
+    else if(m>8 && !memcmp(p,"gfxhold=",8)){int v=pb_num(d,12,n-1);if(v>=1&&v<=15)e_gfx_hold=v;}
     else if(m>11 && !memcmp(p,"gfxbalance=",11)){int v=pb_num(d,15,n-1);e_gfx_balance=v<0?0:v>2?2:v;}
     else if(m>8 && !memcmp(p,"balance=",8)){int v=pb_num(d,12,n-1);e_balance=v<0?0:v>2?2:v;}
     else if(m>7 && !memcmp(p,"settle=",7)){int v=pb_num(d,11,n-1);e_settle_frames=v<0?0:v>1000?1000:v;}
