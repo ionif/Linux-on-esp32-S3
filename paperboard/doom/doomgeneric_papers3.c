@@ -27,7 +27,7 @@
 // regular 4x4 pattern instead, which is much quicker; standing still gets the sharp error
 // diffusion again. DOOM_DITHER=sharp or fast keeps to one.
 //
-// Environment: DOOM_SECONDS (quit after that many, for timing), DOOM_GAMMA (default 0.8, after the levels stretch; lower = brighter), DOOM_FRAME_MS,
+// Environment: DOOM_DETAIL=low, DOOM_SECONDS (quit after that many, for timing), DOOM_GAMMA (default 0.8, after the levels stretch; lower = brighter), DOOM_FRAME_MS,
 // DOOM_DRIVE_MS, DOOM_HOLD_MS, DOOM_PROFILE (1: per-stage conversion times at exit). At exit Doom prints frame and timing counts to stderr and /tmp/doom.stats.
 // Defaults: without -iwad Doom runs in /home/doom (DOOMWADDIR) and finds the IWAD there; the zone is
 // 2048 KiB in all unless -kb or -mb is given (no MMU: -kb takes it in chunks of up to 1 MB; see
@@ -607,5 +607,12 @@ int main(int argc,char** argv) {
     if(!has_zone){args[n++]="-kb";args[n++]="2048";}
     args[n]=NULL;
     doomgeneric_Create(n,args);
+    // DOOM_DETAIL=low: Doom's low-detail renderer (half as many columns). Not saved in its config.
+    const char* detail=getenv("DOOM_DETAIL");
+    if(detail && !strcmp(detail,"low")) {
+        extern int screenblocks;
+        void R_SetViewSize(int blocks,int detail);
+        R_SetViewSize(screenblocks,1);
+    }
     for(;;)doomgeneric_Tick();
 }

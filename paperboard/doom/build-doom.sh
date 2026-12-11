@@ -27,10 +27,10 @@ flags="$CFLAGS -DNORMALUNIX -DLINUX -D_DEFAULT_SOURCE -DCMAP256 -DDOOMGENERIC_RE
 obj=$(mktemp -d)
 trap 'rm -rf "$obj"' EXIT
 export CC flags d obj
-# -O2 (speed) instead of the size-first -Os for the hot code: the frame conversion. (Doom's
-# column/span drawers at -O2 pushed the rootfs past its partition; their gain was never measured.)
+# -O2 (speed) instead of the size-first -Os for the hot code: the frame conversion and Doom's 3D
+# renderer.
 # -Os turns divisions by constants into divide instructions.
-fast=""
+fast="r_draw r_plane r_segs r_bsp r_main r_things m_fixed"
 export fast
 printf '%s\n' $objs | xargs -P "${JOBS:-8}" -I{} sh -c 'o=; case " $fast " in *" {} "*) o=-O2;; esac; "$CC" $flags $o -c "$d/{}.c" -o "$obj/{}.o"'
 "$CC" $flags -O2 -Wall -Wextra -I"$d" -c "$here/doomgeneric_papers3.c" -o "$obj/doomgeneric_papers3.o"
