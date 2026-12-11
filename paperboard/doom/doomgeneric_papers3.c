@@ -23,9 +23,9 @@
 //   arrows move/turn  f fire  space use/open  , . strafe  Enter menu select  Esc menu  Tab map
 //   1-7 weapons  y n menu answers; any other printable key goes through as itself.
 //
-// While a movement button is held (and DOOM_SETTLE_MS, 400, after) frames are converted at half
-// resolution against a fixed blue-noise pattern instead, which is much quicker; standing still gets
-// the sharp error diffusion again. DOOM_DITHER=sharp or fast keeps to one.
+// While a movement button is held (and DOOM_SETTLE_MS, 400, after) frames are dithered against a
+// fixed blue-noise pattern instead, which is much quicker; standing still gets the sharp error
+// diffusion again. DOOM_DITHER=sharp or fast keeps to one.
 //
 // Environment: DOOM_SECONDS (quit after that many, for timing), DOOM_GAMMA (default 0.8, after the levels stretch; lower = brighter), DOOM_FRAME_MS,
 // DOOM_DRIVE_MS, DOOM_HOLD_MS, DOOM_PROFILE (1: per-stage conversion times at exit). At exit Doom prints frame and timing counts to stderr and /tmp/doom.stats.
@@ -347,28 +347,34 @@ static void put_picture_row(const uint32_t* bits,int y) {
     }
 }
 
-// The quick conversion of the view above the status bar, used while moving: half resolution (every
-// pixel shown 2x2), no sharpening or smoothing, each pixel against the blue-noise threshold at its
-// place. A quarter of the pixels of the sharp one and much less work for each.
+// The quick conversion of the view above the status bar, used while moving: full resolution, but no
+// sharpening or error diffusion, each pixel against the blue-noise threshold at its place. Each
+// source row is scaled across once and serves the three output rows it covers.
 static void quick_convert(const uint8_t* src) {
-    for(int y=0;y<(SB_OUT-CROP)/2;++y) {
-        const uint8_t* s=src+((CROP+2*y+1)/3)*SW;
-        const unsigned char* n=blue_noise[y&63];
-        uint8_t v[OW];
-        for(int i=0;i<SW/2;++i) {   // 2 source pixels -> 3
-            int a=tone[s[2*i]], b=tone[s[2*i+1]];
-            v[3*i]=(uint8_t)a;v[3*i+1]=(uint8_t)((a+b)>>1);v[3*i+2]=(uint8_t)b;
+    uint8_t v[W];
+    int have=-1;
+    for(int y=0;y<SB_OUT-CROP;++y) {
+        int j=(CROP+y)/3;
+        if(j!=have) {
+            const uint8_t* s=src+j*SW;
+            int a=tone[s[0]];
+            for(int i=0;i<SW;++i) {   // 1 source pixel -> 3, the last halfway to the next
+                int b=tone[s[i<SW-1?i+1:i]];
+                v[3*i]=(uint8_t)a;v[3*i+1]=(uint8_t)a;v[3*i+2]=(uint8_t)((a+b)>>1);
+                a=b;
+            }
+            have=j;
         }
+        const unsigned char* n=blue_noise[y&63];
         uint32_t row[WORDS];
-        for(int c=0;c<OW/32;++c) {
+        for(int c=0;c<WORDS;++c) {
             uint32_t acc=0;
             const unsigned char* t=n+(c&1)*32;
             for(int i=0;i<32;++i)
                 acc=(acc>>1)|((uint32_t)(v[32*c+i]-t[i]-1)&0x80000000u);   // black if v <= threshold
-            row[2*c]=widen(acc&0xFFFF);row[2*c+1]=widen(acc>>16);
+            row[c]=acc;
         }
-        put_picture_row(row,2*y);
-        put_picture_row(row,2*y+1);
+        put_picture_row(row,y);
     }
 }
 // Profiling (DOOM_PROFILE=1): time per conversion stage, in game and, at exit, for the last frame
