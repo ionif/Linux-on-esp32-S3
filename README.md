@@ -21,7 +21,8 @@ and I just tested ideas on the board. Expect rough edges, and read the code befo
 - Wi-Fi (`wifi`), NTP and HTTPS.
 - Booting from the side button on battery, and turning off with `off`.
 - `sand`: a falling-sand toy. Draw sand, water, fire, lava, seeds, explosives and more with a
-  finger; a second page of materials has pause and save/load. Which way things fall is meant to
+  finger; MORE turns to two further pages (with wind, fireworks, fish and ants, pause and
+  save/load). Which way things fall is meant to
   follow the tilt of the device: that needs the motion sensor's configuration file from Bosch
   (see `paperboard/linux/make-bmi270-config.py`); without it, the GRAV button turns gravity.
 - `doom`: Doom dithered for the panel, full screen with the PaperS3 held sideways, touch buttons
