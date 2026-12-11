@@ -23,8 +23,8 @@
 //   arrows move/turn  f fire  space use/open  , . strafe  Enter menu select  Esc menu  Tab map
 //   1-7 weapons  y n menu answers; any other printable key goes through as itself.
 //
-// While a movement button is held (and DOOM_SETTLE_MS, 400, after) frames are dithered against a
-// fixed blue-noise pattern instead, which is much quicker; standing still gets the sharp error
+// While a movement button is held (and DOOM_SETTLE_MS, 400, after) frames are dithered with a
+// regular 4x4 pattern instead, which is much quicker; standing still gets the sharp error
 // diffusion again. DOOM_DITHER=sharp or fast keeps to one.
 //
 // Environment: DOOM_SECONDS (quit after that many, for timing), DOOM_GAMMA (default 0.8, after the levels stretch; lower = brighter), DOOM_FRAME_MS,
@@ -48,7 +48,6 @@
 #include "doomkeys.h"
 #include "i_video.h"
 #include "m_controls.h"
-#include "blue_noise.h"
 
 #define W 960                // the screen held sideways
 #define H 540
@@ -347,32 +346,37 @@ static void put_picture_row(const uint32_t* bits,int y) {
     }
 }
 
-// The quick conversion of the view above the status bar, used while moving: full resolution, but no
-// sharpening or error diffusion, each pixel against the blue-noise threshold at its place. Each
-// source row is scaled across once and serves the three output rows it covers.
+// The quick conversion of the view above the status bar, used while moving: a 4x4 ordered (Bayer)
+// pattern at full resolution. A table gives, for each palette index, 32 pixels of its pattern, so a
+// source pixel (3 output pixels wide) costs one lookup and a mask rather than 3 comparisons.
+static uint32_t quick_lut[4][256];   // [output row & 3][palette index]: bit set = black
 static void quick_convert(const uint8_t* src) {
-    uint8_t v[W];
-    int have=-1;
-    for(int y=0;y<SB_OUT-CROP;++y) {
-        int j=(CROP+y)/3;
-        if(j!=have) {
-            const uint8_t* s=src+j*SW;
-            int a=tone[s[0]];
-            for(int i=0;i<SW;++i) {   // 1 source pixel -> 3, the last halfway to the next
-                int b=tone[s[i<SW-1?i+1:i]];
-                v[3*i]=(uint8_t)a;v[3*i+1]=(uint8_t)a;v[3*i+2]=(uint8_t)((a+b)>>1);
-                a=b;
-            }
-            have=j;
+    static const uint8_t bayer[4][4]={{0,8,2,10},{12,4,14,6},{3,11,1,9},{15,7,13,5}};
+    uint32_t pat[4][17];   // [row][how many of 16 pixels are white]
+    for(int r=0;r<4;++r)
+        for(int level=0;level<17;++level) {
+            uint32_t m=0;
+            for(int x=0;x<4;++x)if(bayer[r][x]>=level)m|=1u<<x;
+            pat[r][level]=m*0x11111111u;
         }
-        const unsigned char* n=blue_noise[y&63];
+    for(int c=0;c<256;++c) {
+        int level=(tone[c]*16+127)/255;
+        for(int r=0;r<4;++r)quick_lut[r][c]=pat[r][level];
+    }
+    for(int y=0;y<SB_OUT-CROP;++y) {
+        const uint8_t* s=src+((CROP+y)/3)*SW;
+        const uint32_t* L=quick_lut[y&3];
         uint32_t row[WORDS];
-        for(int c=0;c<WORDS;++c) {
-            uint32_t acc=0;
-            const unsigned char* t=n+(c&1)*32;
-            for(int i=0;i<32;++i)
-                acc=(acc>>1)|((uint32_t)(v[32*c+i]-t[i]-1)&0x80000000u);   // black if v <= threshold
-            row[c]=acc;
+        for(int g=0;g<WORDS/3;++g,s+=32) {
+            row[3*g+0]=(L[s[0]]&0x00000007u)|(L[s[1]]&0x00000038u)|(L[s[2]]&0x000001C0u)|(L[s[3]]&0x00000E00u)
+                |(L[s[4]]&0x00007000u)|(L[s[5]]&0x00038000u)|(L[s[6]]&0x001C0000u)|(L[s[7]]&0x00E00000u)
+                |(L[s[8]]&0x07000000u)|(L[s[9]]&0x38000000u)|(L[s[10]]&0xC0000000u);
+            row[3*g+1]=(L[s[10]]&0x00000001u)|(L[s[11]]&0x0000000Eu)|(L[s[12]]&0x00000070u)|(L[s[13]]&0x00000380u)
+                |(L[s[14]]&0x00001C00u)|(L[s[15]]&0x0000E000u)|(L[s[16]]&0x00070000u)|(L[s[17]]&0x00380000u)
+                |(L[s[18]]&0x01C00000u)|(L[s[19]]&0x0E000000u)|(L[s[20]]&0x70000000u)|(L[s[21]]&0x80000000u);
+            row[3*g+2]=(L[s[21]]&0x00000003u)|(L[s[22]]&0x0000001Cu)|(L[s[23]]&0x000000E0u)|(L[s[24]]&0x00000700u)
+                |(L[s[25]]&0x00003800u)|(L[s[26]]&0x0001C000u)|(L[s[27]]&0x000E0000u)|(L[s[28]]&0x00700000u)
+                |(L[s[29]]&0x03800000u)|(L[s[30]]&0x1C000000u)|(L[s[31]]&0xE0000000u);
         }
         put_picture_row(row,y);
     }
