@@ -1119,6 +1119,10 @@ static int64_t gfx_sync_at, gfx_wait_us, gfx_wait_max;   // finished frame -> sh
 // changed: the panel is busy for gfxframes frames) or ESC G . (nothing changed: ready now), so it
 // can time its next frame to arrive as this one settles. Off again with pbgfx=0.
 static volatile bool gfx_ack;
+// ESC ] pbtouch=1 BEL (pixel mode, full screen): send the program where the fingers are, and
+// ESC ] pbtilt=1 BEL: send it accelerometer readings. Both off again with pbgfx=0. See touch_task.
+static volatile bool tp_raw, tp_tilt;
+static char imu_state[96]="not started";
 static void e_px_in(uint32_t* plane,int r,int c,int on) {
     uint8_t* p=(uint8_t*)plane+r*p_sw*4+(c>>3);uint8_t m=(uint8_t)(1u<<(c&7));
     if(on)*p|=m;else *p&=(uint8_t)~m;
@@ -1203,7 +1207,7 @@ static bool e_full_switch(bool on) {
 static void pb_gfx(int mode) {   // IPC task: same task as the pixel packets, so ordering holds
     bool on=mode!=0;
     if(!e_on || on==e_gfx)return;
-    if(!on){req_pad=0;gfx_ack=false;}   // the pad and acks belong to pixel mode
+    if(!on){req_pad=0;gfx_ack=false;tp_raw=false;tp_tilt=false;}   // the pad, acks, touch and tilt belong to pixel mode
     if(on) {
         // Staging plane: allocated on first use and kept (freeing it could race the engine).
         if(!eP)eP=e_core0_slice();   // Linux's reserved PSRAM slice, else internal SRAM
@@ -1352,6 +1356,11 @@ static void pb_mem_line(char* out,size_t n) {
         if(l2<0||(size_t)(len+l2)>=n)return;
         len+=l2;
     }
+    {
+        int l3=snprintf(out+len,n-len,"[imu] %s\r\n",imu_state);
+        if(l3<0||(size_t)(len+l3)>=n)return;
+        len+=l3;
+    }
     if(e_on){uint32_t tpu=esp_rom_get_cpu_ticks_per_us();if(!tpu)tpu=240;   // cycle count -> us
         snprintf(out+len,n-len,"[eng] clk=%dMHz frames=%u last %u rows %u us push=%d tidy=%dms/%u rot=%d win=%d dropped=%u keys-dropped=%u\r\n"
                      "[gfx] mode=%d pix=%d push=%d staged=%d packets=%u columns=%u rejected=%u frames %u sent %u shown, wait %u ms avg %u max\r\n"
@@ -1415,6 +1424,8 @@ static bool pb_control(const uint8_t* d,size_t n) {
     else if(m>7 && !memcmp(p,"gfxpix=",7))e_pix_wanted=pb_num(d,11,n-1);
     else if(m>7 && !memcmp(p,"gfxack=",7)){if(e_gfx)gfx_ack=pb_num(d,11,n-1)!=0;}
     else if(m>4 && !memcmp(p,"pad=",4)){if(e_gfx||!pb_num(d,8,n-1))req_pad=pb_num(d,8,n-1)!=0;}
+    else if(m>6 && !memcmp(p,"touch=",6)){if(e_gfx)tp_raw=pb_num(d,10,n-1)!=0;}
+    else if(m>5 && !memcmp(p,"tilt=",5)){if(e_gfx)tp_tilt=pb_num(d,9,n-1)!=0;}
     else if(m>4 && !memcmp(p,"eng=",4)){eng_wanted=pb_num(d,8,n-1)!=0;if(eng_wanted&&!e_on)e_tried=false;}
     return true;
 }
@@ -1570,12 +1581,105 @@ static int fullpad_hit(int tx,int ty) {
         if(x>=btn[i].x0&&x<btn[i].x1&&y>=btn[i].y0&&y<btn[i].y1)return btn[i].id;
     return -1;
 }
+// ---- Motion sensor (BMI270, on the same I2C bus as touch) ---------------------------------------
+// The BMI270 wants an 8 KB configuration file from Bosch loaded after every reset. It is not part of
+// this repository unless bmi270_config.h is present; without it the accelerometer is still switched
+// on, and used only if its readings look like gravity.
+#define IMU_ADDR 0x68
+#if __has_include("bmi270_config.h")
+#include "bmi270_config.h"
+#define IMU_HAVE_CONFIG 1
+#else
+#define IMU_HAVE_CONFIG 0
+#endif
+static bool imu_ok;
+static esp_err_t imu_read(uint8_t reg,uint8_t* out,size_t len) {
+    return i2c_master_write_read_device(TP_PORT,IMU_ADDR,&reg,1,out,len,pdMS_TO_TICKS(100));
+}
+static esp_err_t imu_write(uint8_t reg,uint8_t v) {
+    const uint8_t b[2]={reg,v};
+    return i2c_master_write_to_device(TP_PORT,IMU_ADDR,b,2,pdMS_TO_TICKS(100));
+}
+// Acceleration in 1/250 g.
+static bool imu_accel(int a[3]) {
+    uint8_t d[6];
+    if(imu_read(0x0C,d,6)!=ESP_OK)return false;
+    for(int i=0;i<3;++i)a[i]=(int16_t)(d[2*i]|d[2*i+1]<<8)*250/8192;   // range +-4 g
+    return true;
+}
+static void imu_init(void) {
+    uint8_t id=0,status=0;
+    if(imu_read(0x00,&id,1)!=ESP_OK || id!=0x24) {
+        snprintf(imu_state,sizeof(imu_state),"no BMI270 at 0x68 (id 0x%02X)",id);return;
+    }
+    imu_write(0x7E,0xB6);vTaskDelay(pdMS_TO_TICKS(10));   // soft reset
+    imu_write(0x7C,0x00);vTaskDelay(pdMS_TO_TICKS(10));   // no advanced power save
+#if IMU_HAVE_CONFIG
+    imu_write(0x59,0x00);
+    bool sent=true;
+    for(unsigned off=0;off<sizeof(bmi270_config_file) && sent;off+=32) {
+        uint8_t b[33];b[0]=0x5E;
+        unsigned n=sizeof(bmi270_config_file)-off;if(n>32)n=32;
+        memcpy(b+1,bmi270_config_file+off,n);
+        const uint8_t at[3]={0x5B,(uint8_t)((off/2)&0x0F),(uint8_t)((off/2)>>4)};
+        sent=i2c_master_write_to_device(TP_PORT,IMU_ADDR,at,3,pdMS_TO_TICKS(100))==ESP_OK &&
+             i2c_master_write_to_device(TP_PORT,IMU_ADDR,b,n+1,pdMS_TO_TICKS(100))==ESP_OK;
+    }
+    imu_write(0x59,0x01);vTaskDelay(pdMS_TO_TICKS(150));
+#endif
+    imu_read(0x21,&status,1);
+    imu_write(0x7D,0x04);   // accelerometer on
+    imu_write(0x40,0xA8);   // 100 Hz
+    imu_write(0x41,0x01);   // +-4 g
+    vTaskDelay(pdMS_TO_TICKS(60));
+    int a[3]={0,0,0};
+    bool got=imu_accel(a);
+    int mag=(int)(a[0]*a[0]+a[1]*a[1]+a[2]*a[2]);
+    imu_ok=got && mag>150*150 && mag<400*400;   // about 1 g (the device may be moving)
+    snprintf(imu_state,sizeof(imu_state),"BMI270 config file %s, status 0x%02X, accel %d %d %d (/250 g): %s",
+             IMU_HAVE_CONFIG?"loaded":"absent",status,a[0],a[1],a[2],imu_ok?"working":"no readings");
+}
+// "ESC G g x y z", each value two characters of 6 bits from '0', 2048 = none.
+static void put_two(char* out,int v) {
+    if(v<0)v=0;
+    if(v>4095)v=4095;
+    out[0]=(char)('0'+(v>>6));out[1]=(char)('0'+(v&63));
+}
+static void tilt_poll(void) {   // touch task, every 100 ms: send a reading when it changes (or once a second)
+    static int last[3];static unsigned quiet=100;
+    int a[3];
+    if(!imu_ok || !imu_accel(a))return;
+    if(abs(a[0]-last[0])<8 && abs(a[1]-last[1])<8 && abs(a[2]-last[2])<8 && ++quiet<10)return;
+    quiet=0;
+    char out[9]={0x1b,'G','g'};
+    for(int i=0;i<3;++i){last[i]=a[i];put_two(out+3+2*i,a[i]+2048);}
+    kb_emit(out,sizeof(out));
+}
+// "ESC G T n" then n times x y (portrait coordinates): up to two fingers, whenever they move.
+static void touch_send(const uint8_t* p,unsigned n) {
+    static char last[12];static size_t last_len;
+    char out[12]={0x1b,'G','T'};
+    if(n>2)n=2;
+    out[3]=(char)('0'+n);
+    for(unsigned j=0;j<n;++j) {
+        const uint8_t* q=p+8*j;
+        put_two(out+4+4*j,q[1]|((q[2]&0x0F)<<8));
+        put_two(out+6+4*j,q[3]|((q[4]&0x0F)<<8));
+    }
+    size_t len=4+4*n;
+    if(len==last_len && !memcmp(out,last,len))return;
+    memcpy(last,out,len);last_len=len;
+    kb_emit(out,len);
+}
 static void touch_task(void* arg) {
     (void)arg;
+    imu_init();
+    int64_t next_tilt=0,next_touch=0;
     bool down=false;
     int held=-1;int64_t next_repeat=0;
     for(;;) {
         vTaskDelay(pdMS_TO_TICKS(10));   // the GT911 reports at about 100 Hz
+        if(tp_tilt && esp_timer_get_time()>=next_tilt){next_tilt=esp_timer_get_time()+100000;tilt_poll();}
         if(gpio_get_level(TP_INT)!=0 && !down)continue;   // INT low = new sample pending
         uint8_t st=0;
         if(tp_read(TP_REG_STATUS,&st,1)!=ESP_OK){vTaskDelay(pdMS_TO_TICKS(500));continue;}
@@ -1584,6 +1688,11 @@ static void touch_task(void* arg) {
         uint8_t p[40]={0};
         if(n && tp_read(TP_REG_POINT1,p,8*n)!=ESP_OK){tp_write(TP_REG_STATUS,0);continue;}
         tp_write(TP_REG_STATUS,0);
+        if(e_full && tp_raw) {   // positions for the program; moves at most every 30 ms, lifts at once
+            if(!n || !down || esp_timer_get_time()>=next_touch){next_touch=esp_timer_get_time()+30000;touch_send(p,n);}
+            down=n>0;held=-1;
+            continue;
+        }
         if(e_full && kb_pad) {   // full screen with the pad: every finger on a button counts
             uint32_t m=0;
             for(unsigned j=0;j<n;++j) {
@@ -1643,7 +1752,7 @@ static void touch_test_init(void) {
     if(!tp_addr){tp_say("touch: GT911 not found\r\n");i2c_driver_delete(TP_PORT);return;}
     for(int i=0;i<4;++i)if(id[i]<32||id[i]>126)id[i]=0;
     snprintf(line,sizeof(line),"touch: GT911 @0x%02X id %s\r\n",tp_addr,(char*)id);tp_say(line);
-    configASSERT(xTaskCreatePinnedToCore(touch_task,"touch",3072,NULL,1,NULL,0)==pdPASS);
+    configASSERT(xTaskCreatePinnedToCore(touch_task,"touch",4096,NULL,1,NULL,0)==pdPASS);
 #if CONFIG_HEAP_TASK_TRACKING
     xTaskCreatePinnedToCore(heap_watch_task,"heapwatch",3072,NULL,23,NULL,0);   // diagnostic
 #endif

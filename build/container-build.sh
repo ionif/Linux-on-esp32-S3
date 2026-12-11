@@ -168,6 +168,9 @@ userspace() {
         -Os -Wall -Wextra "$repo/paperboard/linux/gfxdemo.c" -o "$exp/out/programs/gfxdemo"
     "$base/crosstool-NG/builds/xtensa-esp32s3-linux-uclibcfdpic/bin/xtensa-esp32s3-linux-uclibcfdpic-gcc" \
         -Os -Wall -Wextra "$repo/paperboard/film/pbfilm.c" -o "$exp/out/programs/pbfilm"
+    # sand (paperboard/sand): falling-sand toy, full screen.
+    "$base/crosstool-NG/builds/xtensa-esp32s3-linux-uclibcfdpic/bin/xtensa-esp32s3-linux-uclibcfdpic-gcc" \
+        -O2 -Wall -Wextra "$repo/paperboard/sand/sim.c" "$repo/paperboard/sand/sand.c" -o "$exp/out/programs/sand" -lm
     "$base/crosstool-NG/builds/xtensa-esp32s3-linux-uclibcfdpic/bin/xtensa-esp32s3-linux-uclibcfdpic-gcc" \
         -O2 -Wall -Wextra "$repo/paperboard/linux/cpubench.c" -o "$exp/out/programs/cpubench"
     "$base/crosstool-NG/builds/xtensa-esp32s3-linux-uclibcfdpic/bin/xtensa-esp32s3-linux-uclibcfdpic-gcc" \
