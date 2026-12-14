@@ -888,7 +888,11 @@ static void e_task_fn(void* arg) {
                 e_full=want;e_clear_wide=true;req_clear=true;   // clean the whole panel, both ways
             }
         }
-        if(req_grey>=0) {   // pbgrey=N (between frames, so rows never see half-set planes)
+        // pbgrey=N (between frames, so rows never see half-set planes). pbgfx=3 then pbgrey=N arrive
+        // together, before per-pixel drive (switched on further down) has followed: keep the request
+        // until it has, or it is silently dropped (greytest ran in black and white that way).
+        if(req_grey>0 && e_gfx && gfx_pix && !e_pix){if(e_task)xTaskNotifyGive(e_task);}
+        else if(req_grey>=0) {
             int v=req_grey;req_grey=-1;
             if(v && e_full && e_pix && g_linux_core0_grey) {
                 if(!e_grey) {
