@@ -222,8 +222,9 @@ static volatile int req_grey=-1;       // pbgrey=N -> engine task
 static int e_grey;                      // engine: grey push length in scans, 0 = grey off
 // ESC]pbgreyhold=H: scans to wait before a grey push (Caster waits a frame); grey+hold <= 3.
 static volatile int e_grey_hold=1;
-// ESC]pbgreyside=N: scans of the push to white before a grey (1..3); see pb_grey.h.
-static volatile int e_grey_side=3;
+// ESC]pbgreyside=N: scans of the push to white before a grey (1..4 or 6); see pb_grey.h. On the
+// panel (moving square over light grey): 3 left it darker than light grey, 6 almost white.
+static volatile int e_grey_side=4;
 // The planes and row geometry the engine draws from: eT/eC/eM/eP and the 432-column window normally,
 // the full-screen planes while pbgfx=3 is on. Only the engine task switches them, between frames;
 // the terminal keeps drawing into eT (with E_SW) either way.
@@ -479,10 +480,13 @@ static bool e_row_pix_grey(int r,uint8_t* out,bool even) {
     // n*2*pbgfxhold scans. Started at any even scan, a 1-count push lasted 2..6 scans (pbgfxhold 3):
     // a moving square left stripes of different greys behind it.
     const bool start=even && e_pix_pair==(e_gfx_hold>1?1:0);
+    // Push to white before a grey: up to 3 scans counts every scan; 4 or 6 count every odd scan.
+    const int side=e_grey_side, kg=side<=3?side:side/2;
+    const bool kg_tick=side<=3 || !even;
     uint32_t left=0;
     for(int w=0;w<sw;++w) {
         uint32_t blk,wht;
-        pb_grey_word(t[w],gt[w],&c[w],&gc[w],&q0[w],&q1[w],start,turn,e_pix_all,down,k,e_grey_side,e_grey,e_grey_hold,&blk,&wht);
+        pb_grey_word(t[w],gt[w],&c[w],&gc[w],&q0[w],&q1[w],start,turn,e_pix_all,down,k,kg,kg_tick,e_grey,e_grey_hold,&blk,&wht);
         left|=q0[w]|q1[w]|(t[w]^c[w])|(gt[w]^gc[w]);
         int nbytes=(w==sw-1)?lastb/8:4;
         for(int j=0;j<nbytes;++j) {
@@ -1507,7 +1511,7 @@ static bool pb_control(const uint8_t* d,size_t n) {
     else if(m>4 && !memcmp(p,"gfx=",4))pb_gfx(pb_num(d,8,n-1));
     else if(m==4 && !memcmp(p,"sync",4))pb_gfx_sync();
     else if(m>7 && !memcmp(p,"gfxpix=",7))e_pix_wanted=pb_num(d,11,n-1);
-    else if(m>9 && !memcmp(p,"greyside=",9)){int v=pb_num(d,13,n-1);if(v>=1&&v<=3)e_grey_side=v;}
+    else if(m>9 && !memcmp(p,"greyside=",9)){int v=pb_num(d,13,n-1);if(v>=1&&v<=6&&v!=5)e_grey_side=v;}
     else if(m>9 && !memcmp(p,"greyhold=",9)){int v=pb_num(d,13,n-1);if(v>=0&&v<=2)e_grey_hold=v;}
     else if(m>5 && !memcmp(p,"grey=",5)){if(e_gfx){int v=pb_num(d,9,n-1);req_grey=v<0?0:v>3?3:v;if(e_task)xTaskNotifyGive(e_task);
         for(int i=0;i<100 && req_grey>=0;++i)vTaskDelay(pdMS_TO_TICKS(2));}}   // packets after it see the planes
