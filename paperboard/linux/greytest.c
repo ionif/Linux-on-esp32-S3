@@ -1,7 +1,8 @@
 // greytest - try the engine's 4-level grey (ESC]pbgrey=N, full screen) on the PaperS3.
 // Draws four bars (black, dark grey, light grey, white), a gradient dithered to the four levels and
 // a black square sliding over a light-grey band, for SECONDS (default 20) or until q / a tap.
-//   greytest [SECONDS] [N]   N = grey push length 1..3 (default 1); 0 = black and white only
+//   greytest [SECONDS] [N]   N = grey push length in scans 1..3 (default 1); 0 = black and white only
+//   GREY_HOLD=H: scans to wait before each grey push (pbgreyhold, 0..2; N+H <= 3)
 //                            (the same picture dithered to two levels, for comparison)
 #include <fcntl.h>
 #include <poll.h>
@@ -93,6 +94,7 @@ int main(int argc,char** argv) {
     struct termios old,raw;int tty=tcgetattr(0,&old)==0;
     if(tty){raw=old;raw.c_lflag&=~(tcflag_t)(ICANON|ECHO);raw.c_cc[VMIN]=0;raw.c_cc[VTIME]=0;tcsetattr(0,TCSANOW,&raw);}
     ctl("\033]pbgfx=3\007");
+    if(grey_n && getenv("GREY_HOLD")){char b[32];snprintf(b,sizeof(b),"\033]pbgreyhold=%d\007",atoi(getenv("GREY_HOLD")));ctl(b);}
     if(grey_n){char b[32];snprintf(b,sizeof(b),"\033]pbgrey=%d\007",grey_n);ctl(b);}
     memset(sT,0,sizeof(sT));memset(sG,0,sizeof(sG));   // full screen starts white
     background();flush();

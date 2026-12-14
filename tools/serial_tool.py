@@ -66,9 +66,14 @@ def log(seconds, path=None):
 
 
 def wait_boot(seconds=120):
-    end = time.time() + seconds
+    """Return once Linux is up. The boot log is often lost (the USB console drops output while the
+    host is not reading, and the port goes away during the reset), so after 20 s also ask: a Return
+    every 5 s, and a shell prompt in reply means it booted. A Return is harmless to init and to the ROM."""
+    start = time.time()
+    end = start + seconds
     buf = b''
     s = None
+    next_poke = start + 20
     while time.time() < end:
         if s is None:
             s = open_port(end)
@@ -76,10 +81,14 @@ def wait_boot(seconds=120):
                 break
         try:
             buf += s.read(4096)
+            if time.time() >= next_poke:
+                next_poke = time.time() + 5
+                buf = buf[-64:]
+                s.write(b'\r')
         except Exception:
             s = None
             continue
-        if b'Starting cron' in buf:
+        if b'Starting cron' in buf or b'# ' in buf[-64:]:
             time.sleep(3)
             print('booted')
             return 0

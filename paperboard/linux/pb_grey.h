@@ -13,13 +13,17 @@
 //  the other way (count g): dark grey from black, light grey from white. That push is not cut short
 //  except by a side change. A grey pixel whose target is its side's full colour is pushed fully
 //  again. all (pbrefresh): every idle pixel is pushed to its side again, then greyed again.
-//  New pushes start on even scans only; count_down (odd scans, paced by pbgfxhold) counts down.
+//  New pushes start on even scans only; count_down (odd scans, paced by pbgfxhold) counts down the
+//  full pushes. The grey push counts single scans instead (measured on the panel: one pbgfxhold unit,
+//  6 scans, nearly reached the other colour, and even 2 scans was too dark): it waits h scans first
+//  (Caster's hold-off: a pixel reversed right after a full push swings much further), then drives
+//  g scans. g+h is at most 3 (the 2-bit counter).
 #ifndef PB_GREY_H
 #define PB_GREY_H
 #include <stdint.h>
 #include <stdbool.h>
 static inline void pb_grey_word(uint32_t t,uint32_t gt,uint32_t* c,uint32_t* gc,uint32_t* a0,uint32_t* a1,
-                                bool even,bool turn,bool all,bool count_down,int k,int g,
+                                bool even,bool turn,bool all,bool count_down,int k,int g,int h,
                                 uint32_t* blk,uint32_t* wht) {
     uint32_t q0=*a0,q1=*a1,act=q0|q1,cw=*c,gcw=*gc;
     if(even) {
@@ -34,14 +38,19 @@ static inline void pb_grey_word(uint32_t t,uint32_t gt,uint32_t* c,uint32_t* gc,
             q0&=~st;q1&=~st;
             if(k&1)q0|=mono;
             if(k&2)q1|=mono;
-            if(g&1)q0|=grey;
-            if(g&2)q1|=grey;
+            int gh=g+h>3?3:g+h;
+            if(gh&1)q0|=grey;
+            if(gh&2)q1|=grey;
             act=q0|q1;
         }
     }
     uint32_t dir=cw^gcw;   // 1 = push black (a grey push goes away from its side)
-    *blk=act&dir;*wht=act&~dir;
-    if(count_down){uint32_t b1=act&~q0;q0^=act;q1^=b1;}   // count - 1 where nonzero
+    uint32_t gp=act&gcw;   // grey push (or its wait): counts every scan, drives once count <= g
+    uint32_t le=g>=3?~0u:g==2?~(q0&q1):~q1;
+    uint32_t drv=(act&~gcw)|(gp&le);
+    *blk=drv&dir;*wht=drv&~dir;
+    uint32_t dm=(count_down?act:0)|gp;
+    {uint32_t b1=dm&~q0;q0^=dm;q1^=b1;}   // count - 1 where counting
     *a0=q0;*a1=q1;*c=cw;*gc=gcw;
 }
 #endif
