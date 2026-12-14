@@ -475,10 +475,14 @@ static bool e_row_pix_grey(int r,uint8_t* out,bool even) {
     uint32_t *t=pT+r*sw,*c=pC+r*sw,*q0=pM+r*sw,*q1=pP+r*sw,*gt=pGT+r*sw,*gc=pGC+r*sw;
     int k=(e_gfx_push_frames+1)/2;k=k<1?1:k>3?3:k;
     const bool turn=e_pix_wanted==2, down=!even && !e_pix_pair;
+    // Start pushes only on the even scan right after a count-down, so a push of n counts lasts exactly
+    // n*2*pbgfxhold scans. Started at any even scan, a 1-count push lasted 2..6 scans (pbgfxhold 3):
+    // a moving square left stripes of different greys behind it.
+    const bool start=even && e_pix_pair==(e_gfx_hold>1?1:0);
     uint32_t left=0;
     for(int w=0;w<sw;++w) {
         uint32_t blk,wht;
-        pb_grey_word(t[w],gt[w],&c[w],&gc[w],&q0[w],&q1[w],even,turn,e_pix_all,down,k,e_grey_side<k?e_grey_side:k,e_grey,e_grey_hold,&blk,&wht);
+        pb_grey_word(t[w],gt[w],&c[w],&gc[w],&q0[w],&q1[w],start,turn,e_pix_all,down,k,e_grey_side<k?e_grey_side:k,e_grey,e_grey_hold,&blk,&wht);
         left|=q0[w]|q1[w]|(t[w]^c[w])|(gt[w]^gc[w]);
         int nbytes=(w==sw-1)?lastb/8:4;
         for(int j=0;j<nbytes;++j) {
