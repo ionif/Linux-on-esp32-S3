@@ -63,7 +63,10 @@ static inline void pb_grey_word(uint32_t t,uint32_t gt,uint32_t* c,uint32_t* gc,
     uint32_t le=(cw&led)|(~cw&lel);
     uint32_t drv=(act&~gcw)|(gp&le);
     *blk=drv&dir;*wht=drv&~dir;
-    uint32_t dm=(count_down?act:0)|gp;
+    // The wait before a grey push counts in the slow units of the full push (pbgfxhold pairs, ~40 ms):
+    // on the panel, a pixel just pushed black-to-white hardly moved with a 1-scan black push after a
+    // 1-scan wait, while white that had rested gave light grey. The push itself counts single scans.
+    uint32_t dm=(count_down?act:0)|(gp&le);
     {uint32_t b1=dm&~q0;q0^=dm;q1^=b1;}   // count - 1 where counting
     *a0=q0;*a1=q1;*c=cw;*gc=gcw;
 }
