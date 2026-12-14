@@ -11,6 +11,9 @@ clang "${flags[@]}" -DCONFIG_IDF_TARGET_ESP32S3=1 -I tests/stubs -I epdiy/src \
 "$tmp/queue"
 clang -std=c11 -Wall -Wextra -Werror -Wno-deprecated-declarations -fsyntax-only linux/epd-shell.c
 clang -std=c11 -Wall -Wextra -Werror -fsyntax-only linux/gfxdemo.c
+clang -std=c11 -D_POSIX_C_SOURCE=200809L -Wall -Wextra -Werror -fsyntax-only linux/greytest.c
+clang "${flags[@]}" -I linux tests/test_grey.c -o "$tmp/grey"
+"$tmp/grey"
 clang -std=c11 -Wall -Wextra -Werror -fsyntax-only linux/cpubench.c
 clang "${flags[@]}" -I sand tests/test_sand.c sand/sim.c -o "$tmp/sand" -lm
 "$tmp/sand"

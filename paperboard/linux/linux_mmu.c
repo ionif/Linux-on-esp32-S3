@@ -69,11 +69,13 @@ struct esp32_ipc_mmu_cmd {
 #define MMU_FLAG_FAIL 2u   // test (Linux's fail_after): fail this request; a map maps (flags >> 8) pages first
 #define MMU_FLAG_CORE0MEM 4u   // INFO: Linux's DT reserves core0-mem (64 KB at 0x3dff0000) for core 0
 #define MMU_FLAG_CORE0FULL 8u  // INFO: ...and it is 256 KB from 0x3dfc0000 (full-screen pixel mode)
+#define MMU_FLAG_CORE0GREY 16u // INFO: ...and 384 KB from 0x3dfa0000 (two more planes: 4-level grey)
 
 // Set when the running kernel's pool driver says core0-mem is reserved (pb_console.c puts the display
 // engine's pixel-mode plane there). RAM, so false again on every boot.
 bool g_linux_core0_mem;
 bool g_linux_core0_full;   // the 256 KB slice (pb_console.c's full-screen planes)
+bool g_linux_core0_grey;   // the 384 KB slice (pb_console.c's grey planes too)
 
 static uint32_t s_window, s_window_size;
 
@@ -104,6 +106,7 @@ static uint32_t mmu_do(volatile struct esp32_ipc_mmu_cmd* cmd)
     if (code == MMU_CMD_INFO) {
         g_linux_core0_mem = (cmd->flags & MMU_FLAG_CORE0MEM) != 0;
         g_linux_core0_full = g_linux_core0_mem && (cmd->flags & MMU_FLAG_CORE0FULL) != 0;
+        g_linux_core0_grey = g_linux_core0_full && (cmd->flags & MMU_FLAG_CORE0GREY) != 0;
         cmd->window = s_window;
         cmd->window_size = s_window_size;
         return s_window ? 0 : 1;

@@ -37,6 +37,7 @@
 extern QueueHandle_t to_host_queue[MAX_PRIORITY_QUEUES];
 #define PB_FONT_STORAGE   // second copy of the 8x8 font stays in flash (terminal.c keeps one in DRAM)
 #include "font8x8_basic.h"
+#include "pb_grey.h"
 
 static PbTerminal current,shown;
 static bool dirty[PB_HEIGHT], batch[PB_HEIGHT];
@@ -62,6 +63,9 @@ void pb_console_write(const uint8_t* data,size_t len);
 //                       mode 540x432 (whole width), 3 = full screen 540x960 (no keyboard; a tap types
 //                       q; needs a kernel reserving 256 KB core0-mem, else as 2), 0 = terminal
 //   ESC ] pbsync BEL    engine, pixel mode: end of frame; shown once the previous frame has settled
+//   ESC ] pbgrey=N BEL  engine, full screen: 4-level grey (Caster's "fast grey", see e_row_pix_grey);
+//                       N = grey push length in counts (1..3), 0 = off. Needs a kernel reserving
+//                       384 KB core0-mem. Then ESC _ pg packets carry two bits per pixel.
 //   ESC ] pbgfxframes=N BEL  engine, pixel mode: pushes per change (default 6; terminal uses pbframes)
 //   ESC ] pbgfxpix=N BEL  engine, pixel mode: 2 = per-pixel push counters, a pixel turns round at
 //                         once when its target flips (default); 1 = it finishes first; 0 = per row
@@ -205,6 +209,17 @@ static uint32_t *eT,*eC,*eM;           // target, image the panel holds (1 = bla
 #define CORE0_FULL_SIZE 0x40000u
 _Static_assert(4*F_PLANE*4<=CORE0_FULL_SIZE,"full-screen planes must fit in core0-mem");
 extern bool g_linux_core0_full;
+// 4-level grey (ESC]pbgrey=N, full screen only): two more planes below the full-screen ones, in the
+// 384 KB core0-mem that newer kernels reserve. pGT = target is grey, pGC = pixel is grey (or being
+// pushed to grey). With pT/pC (1 = black side) a pixel's level is: black (1,0), dark grey (1,1),
+// light grey (0,1), white (0,0). Each plane gets its own 64 KB of the slice.
+#define CORE0_GREY_BASE 0x3dfa0000u
+#define GREY_SLOT_WORDS (0x10000u/4)
+_Static_assert(F_PLANE*4<=0x10000u && CORE0_GREY_BASE+0x20000u==CORE0_FULL_BASE,"grey planes fit below the full-screen ones");
+extern bool g_linux_core0_grey;
+static uint32_t *pGT,*pGC;
+static volatile int req_grey=-1;       // pbgrey=N -> engine task
+static int e_grey;                      // engine: grey push length in counts, 0 = grey off
 // The planes and row geometry the engine draws from: eT/eC/eM/eP and the 432-column window normally,
 // the full-screen planes while pbgfx=3 is on. Only the engine task switches them, between frames;
 // the terminal keeps drawing into eT (with E_SW) either way.
@@ -435,6 +450,32 @@ static bool e_row_pix(int r,uint8_t* out,bool even) {
         if(!even && !e_pix_pair){uint32_t b1=act&~a0;a0^=act;a1^=b1;}   // after an odd push: count - 1
         q0[w]=a0;q1[w]=a1;
         left|=a0|a1|(t[w]^c[w]);
+        int nbytes=(w==sw-1)?lastb/8:4;
+        for(int j=0;j<nbytes;++j) {
+            uint16_t v=e_lutb[(blk>>(8*j))&255]|e_lutw[(wht>>(8*j))&255];
+            *out++=(uint8_t)v;*out++=(uint8_t)(v>>8);
+        }
+    }
+    return left!=0;
+}
+// Per-pixel drive with 4-level grey (pbgrey=N; the logic is pb_grey_word in pb_grey.h), after Caster's fast-grey mode (Wenting Zhang,
+// github.com/Modos-Labs/Caster, rtl/pixel_processing.v; ideas only, written afresh here): a pixel
+// whose side (black half / white half) is wrong is pushed all the way to that side like the binary
+// mode (count k, turning round at once with pbgfxpix=2); once there, if its target is grey, it gets a
+// short push the other way (count N) and is left alone - dark grey from black, light grey from white.
+// A grey pixel whose target is the saturated colour of its own side gets the full push again. The
+// grey push is not cut short (Caster: non-cancellable), except by a side change.
+// Planes as in e_row_pix, plus pGT/pGC. Drive direction: toward pC, or away from it while pushing grey.
+static bool e_row_pix_grey(int r,uint8_t* out,bool even) {
+    const int sw=p_sw, lastb=p_wcols-32*(sw-1);
+    uint32_t *t=pT+r*sw,*c=pC+r*sw,*q0=pM+r*sw,*q1=pP+r*sw,*gt=pGT+r*sw,*gc=pGC+r*sw;
+    int k=(e_gfx_push_frames+1)/2;k=k<1?1:k>3?3:k;
+    const bool turn=e_pix_wanted==2, down=!even && !e_pix_pair;
+    uint32_t left=0;
+    for(int w=0;w<sw;++w) {
+        uint32_t blk,wht;
+        pb_grey_word(t[w],gt[w],&c[w],&gc[w],&q0[w],&q1[w],even,turn,e_pix_all,down,k,e_grey,&blk,&wht);
+        left|=q0[w]|q1[w]|(t[w]^c[w])|(gt[w]^gc[w]);
         int nbytes=(w==sw-1)?lastb/8:4;
         for(int j=0;j<nbytes;++j) {
             uint16_t v=e_lutb[(blk>>(8*j))&255]|e_lutw[(wht>>(8*j))&255];
@@ -775,7 +816,7 @@ static bool e_frame(void) {   // returns whether any row carried a real change
         bool kb=kb_row_active(px);
         if(!e_rowcnt[r] && !e_tidycnt[r] && !kb){e_send(e_zero);continue;}
         uint8_t* b=e_buf[k];
-        if(e_rowcnt[r] && e_pix) {e_rowcnt[r]=e_row_pix(r,b+e_col0/4,e_pix_even)?1:0;changed=true;}
+        if(e_rowcnt[r] && e_pix) {e_rowcnt[r]=(e_grey?e_row_pix_grey:e_row_pix)(r,b+e_col0/4,e_pix_even)?1:0;changed=true;}
         else if(e_rowcnt[r]) {
             int n=e_gfx?e_gfx_push_frames:e_push_frames, rem=--e_rowcnt[r];
             e_row(r,b+e_col0/4,rem==0,false,rem>=n-e_kick_frames(n));changed=true;
@@ -812,6 +853,7 @@ static void e_state_white(void) {   // panel window is white and settled
     const size_t ps=(size_t)E_WROWS*p_sw*4;
     memset(pC,0,ps);memset(pM,0,ps);
     if(e_pix && pP)memset(pP,0,ps);   // counter bit 1
+    if(e_grey)memset(pGC,0,F_PLANE*4);   // all white: nothing is grey (targets stay, pushed again)
     memset(e_rowcnt,0,sizeof(e_rowcnt));memset(e_tidycnt,0,sizeof(e_tidycnt));for(int r=0;r<E_WROWS;++r)e_dirty[r]=1;
 }
 static void e_gfx_apply(void);   // pixel mode, below
@@ -842,8 +884,19 @@ static void e_task_fn(void* arg) {
                     kb_shown_valid=false;kb_enabled=kb_saved_enabled;
                 }
                 for(int r=0;r<E_WROWS;++r){e_rowcnt[r]=0;e_tidycnt[r]=0;e_dirty[r]=1;}
+                e_grey=0;
                 e_full=want;e_clear_wide=true;req_clear=true;   // clean the whole panel, both ways
             }
+        }
+        if(req_grey>=0) {   // pbgrey=N (between frames, so rows never see half-set planes)
+            int v=req_grey;req_grey=-1;
+            if(v && e_full && e_pix && g_linux_core0_grey) {
+                if(!e_grey) {
+                    pGT=(uint32_t*)CORE0_GREY_BASE;pGC=pGT+GREY_SLOT_WORDS;
+                    memset(pGT,0,F_PLANE*4);memset(pGC,0,F_PLANE*4);
+                }
+                e_grey=v;
+            } else if(!v && e_grey) {e_grey=0;req_refresh=true;}   // greys back to their black/white side
         }
         if(req_win>=0 && !e_powered) {
             e_col0=req_win;req_win=-1;for(int i=0;i<2;++i)memset(e_buf[i],0,E_ROW_BYTES);e_state_white();
@@ -884,7 +937,7 @@ static void e_task_fn(void* arg) {
         if(!any) {
             int64_t now=esp_timer_get_time();
             if(e_crumb_magic==E_CRUMB_MAGIC && now-e_started_us>5000000)e_crumb_magic=0;
-            if(e_untidy && e_tidy_ms>0 && now-e_last_change>=(int64_t)e_tidy_ms*1000) {
+            if(e_untidy && e_tidy_ms>0 && !e_grey && now-e_last_change>=(int64_t)e_tidy_ms*1000) {
                 e_untidy=false;++e_tidies;memset(e_tidycnt,e_tidy_frames,sizeof(e_tidycnt));
                 continue;
             }
@@ -1127,23 +1180,34 @@ static void e_px_in(uint32_t* plane,int r,int c,int on) {
     uint8_t* p=(uint8_t*)plane+r*p_sw*4+(c>>3);uint8_t m=(uint8_t)(1u<<(c&7));
     if(on)*p|=m;else *p&=(uint8_t)~m;
 }
+// Copy one packet column into a plane row; returns whether it changed. src NULL: clear those bits.
+static bool e_col_in(uint32_t* plane,int r,unsigned yb,unsigned nb,const uint8_t* src) {
+    uint8_t* row=(uint8_t*)plane+r*p_sw*4;
+    if(!(e_rot&2)) {
+        if(src?!memcmp(row+yb,src,nb):!memcmp(row+yb,e_zero,nb))return false;
+        if(src)memcpy(row+yb,src,nb);else memset(row+yb,0,nb);
+    } else {
+        for(unsigned b=0;b<nb*8;++b)e_px_in(plane,r,p_wcols-1-(int)(yb*8+b),src?(src[b>>3]>>(b&7))&1:0);
+    }
+    return true;
+}
+// ESC _ px: one bit per pixel (1 = black). ESC _ pg (grey on): per column nb bytes of that bit, then
+// nb bytes of the grey bit (see pGT); without grey only the first half is used.
 static bool pb_pixels(const uint8_t* d,size_t n) {
-    if(n<10 || d[0]!=0x1b || d[1]!='_' || d[2]!='p' || d[3]!='x')return false;
+    if(n<10 || d[0]!=0x1b || d[1]!='_' || d[2]!='p' || (d[3]!='x' && d[3]!='g'))return false;
     if(!e_on || !e_gfx){++gfx_bad;return true;}
     unsigned x0=d[4]|(unsigned)d[5]<<8, yb=d[6], nb=d[7], nc=d[8]|(unsigned)d[9]<<8;
     const uint8_t* p=d+10;
-    if(!nb || n-10<(size_t)nc*nb || (int)(yb+nb)*8>p_wcols || x0+nc>(unsigned)gfx_w){++gfx_bad;return true;}
+    const unsigned step=d[3]=='g'?2*nb:nb;
+    if(!nb || n-10<(size_t)nc*step || (int)(yb+nb)*8>p_wcols || x0+nc>(unsigned)gfx_w){++gfx_bad;return true;}
     bool direct=!eP||gfx_pix;   // per-pixel drive (or no SRAM for staging): straight into eT
     uint32_t* plane=direct?pT:eP;   // full screen is always direct (per-pixel drive)
-    for(unsigned i=0;i<nc;++i,p+=nb) {
+    uint32_t* gplane=e_grey && e_full?pGT:NULL;   // only the engine task changes these, between frames
+    for(unsigned i=0;i<nc;++i,p+=step) {
         int px=gfx_x0+(int)(x0+i), r=(e_rot&1)?(E_WROWS-1-px):px;
-        uint8_t* row=(uint8_t*)plane+r*p_sw*4;
-        if(!(e_rot&2)) {
-            if(!memcmp(row+yb,p,nb))continue;
-            memcpy(row+yb,p,nb);
-        } else {
-            for(unsigned b=0;b<nb*8;++b)e_px_in(plane,r,p_wcols-1-(int)(yb*8+b),(p[b>>3]>>(b&7))&1);
-        }
+        bool ch=e_col_in(plane,r,yb,nb,p);
+        if(gplane && e_col_in(gplane,r,yb,nb,step>nb?p+nb:NULL))ch=true;
+        if(!ch)continue;
         if(direct)e_dirty[r]=1;
         ++gfx_cols;
     }
@@ -1207,7 +1271,7 @@ static bool e_full_switch(bool on) {
 static void pb_gfx(int mode) {   // IPC task: same task as the pixel packets, so ordering holds
     bool on=mode!=0;
     if(!e_on || on==e_gfx)return;
-    if(!on){req_pad=0;gfx_ack=false;tp_raw=false;tp_tilt=false;}   // the pad, acks, touch and tilt belong to pixel mode
+    if(!on){req_pad=0;gfx_ack=false;tp_raw=false;tp_tilt=false;req_grey=0;}   // the pad, acks, touch and tilt belong to pixel mode
     if(on) {
         // Staging plane: allocated on first use and kept (freeing it could race the engine).
         if(!eP)eP=e_core0_slice();   // Linux's reserved PSRAM slice, else internal SRAM
@@ -1363,10 +1427,10 @@ static void pb_mem_line(char* out,size_t n) {
     }
     if(e_on){uint32_t tpu=esp_rom_get_cpu_ticks_per_us();if(!tpu)tpu=240;   // cycle count -> us
         snprintf(out+len,n-len,"[eng] clk=%dMHz frames=%u last %u rows %u us push=%d tidy=%dms/%u rot=%d win=%d dropped=%u keys-dropped=%u\r\n"
-                     "[gfx] mode=%d pix=%d push=%d staged=%d packets=%u columns=%u rejected=%u frames %u sent %u shown, wait %u ms avg %u max\r\n"
+                     "[gfx] mode=%d pix=%d grey=%d/%s push=%d staged=%d packets=%u columns=%u rejected=%u frames %u sent %u shown, wait %u ms avg %u max\r\n"
                      "[row] cpu %uMHz fast=%d sent %u skipped %u, per sent row: wait %u.%u us, start %u.%u us\r\n",
                      e_clk,e_frames,e_rows_last,(unsigned)e_frame_us,e_push_frames,e_tidy_ms,e_tidies,e_rot,e_col0,dropped_chunks,kb_dropped,
-                     e_gfx?1:0,e_pix?1:0,e_gfx_push_frames,eP?1:0,gfx_pkts,gfx_cols,gfx_bad,gfx_syncs,gfx_shown,
+                     e_gfx?1:0,e_pix?1:0,e_grey,g_linux_core0_grey?"384K":"no",e_gfx_push_frames,eP?1:0,gfx_pkts,gfx_cols,gfx_bad,gfx_syncs,gfx_shown,
                      (unsigned)(gfx_shown?gfx_wait_us/1000/gfx_shown:0),(unsigned)(gfx_wait_max/1000),
                      (unsigned)tpu,e_fast,(unsigned)e_rows_sent,(unsigned)e_rows_skipped,
                      (unsigned)(e_rows_sent?(uint64_t)e_cyc_wait*10u/tpu/e_rows_sent/10u:0),(unsigned)(e_rows_sent?(uint64_t)e_cyc_wait*10u/tpu/e_rows_sent%10u:0),
@@ -1422,6 +1486,8 @@ static bool pb_control(const uint8_t* d,size_t n) {
     else if(m>4 && !memcmp(p,"gfx=",4))pb_gfx(pb_num(d,8,n-1));
     else if(m==4 && !memcmp(p,"sync",4))pb_gfx_sync();
     else if(m>7 && !memcmp(p,"gfxpix=",7))e_pix_wanted=pb_num(d,11,n-1);
+    else if(m>5 && !memcmp(p,"grey=",5)){if(e_gfx){int v=pb_num(d,9,n-1);req_grey=v<0?0:v>3?3:v;if(e_task)xTaskNotifyGive(e_task);
+        for(int i=0;i<100 && req_grey>=0;++i)vTaskDelay(pdMS_TO_TICKS(2));}}   // packets after it see the planes
     else if(m>7 && !memcmp(p,"gfxack=",7)){if(e_gfx)gfx_ack=pb_num(d,11,n-1)!=0;}
     else if(m>4 && !memcmp(p,"pad=",4)){if(e_gfx||!pb_num(d,8,n-1))req_pad=pb_num(d,8,n-1)!=0;}
     else if(m>6 && !memcmp(p,"touch=",6)){if(e_gfx)tp_raw=pb_num(d,10,n-1)!=0;}

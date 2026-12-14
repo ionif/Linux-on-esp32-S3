@@ -167,6 +167,8 @@ userspace() {
     "$base/crosstool-NG/builds/xtensa-esp32s3-linux-uclibcfdpic/bin/xtensa-esp32s3-linux-uclibcfdpic-gcc" \
         -Os -Wall -Wextra "$repo/paperboard/linux/gfxdemo.c" -o "$exp/out/programs/gfxdemo"
     "$base/crosstool-NG/builds/xtensa-esp32s3-linux-uclibcfdpic/bin/xtensa-esp32s3-linux-uclibcfdpic-gcc" \
+        -Os -Wall -Wextra "$repo/paperboard/linux/greytest.c" -o "$exp/out/programs/greytest"
+    "$base/crosstool-NG/builds/xtensa-esp32s3-linux-uclibcfdpic/bin/xtensa-esp32s3-linux-uclibcfdpic-gcc" \
         -Os -Wall -Wextra "$repo/paperboard/film/pbfilm.c" -o "$exp/out/programs/pbfilm"
     # sand (paperboard/sand): falling-sand toy, full screen. Built like Doom, for the ESP32-S3 core.
     (source "$exp/programs/env.sh" && "$CC" $CFLAGS -O2 -Wall -Wextra "$repo/paperboard/sand/sim.c" \

@@ -67,7 +67,7 @@ esp-hosted)
 			esp/esp_driver/network_adapter/
 		mkdir -p esp/esp_driver/network_adapter/components/epdiy
         cp -a "$LOCAL/paperboard/epdiy/." esp/esp_driver/network_adapter/components/epdiy/
-        cp "$LOCAL/paperboard/linux/pb_console.c" "$LOCAL/paperboard/linux/linux_mmu.c" esp/esp_driver/network_adapter/main/
+        cp "$LOCAL/paperboard/linux/pb_console.c" "$LOCAL/paperboard/linux/linux_mmu.c" "$LOCAL/paperboard/linux/pb_grey.h" esp/esp_driver/network_adapter/main/
         # The motion sensor's configuration (paperboard/linux/make-bmi270-config.py), if present.
         if [ -f "$LOCAL/paperboard/linux/bmi270_config.h" ]; then
             cp "$LOCAL/paperboard/linux/bmi270_config.h" esp/esp_driver/network_adapter/main/

@@ -109,6 +109,7 @@ def pack(selected, output):
             install(PROGRAMS / 'doom', tree / 'usr/bin/doom')
             install(PROGRAMS / 'doomgeneric-LICENSE', tree / 'usr/share/licenses/doomgeneric/LICENSE', 0o644)
         install(PROGRAMS / 'gfxdemo', tree / 'usr/bin/gfxdemo')
+        install(PROGRAMS / 'greytest', tree / 'usr/bin/greytest')   # 4-level grey test (pbgrey)
         install(PROGRAMS / 'sand', tree / 'usr/bin/sand')   # falling-sand toy (paperboard/sand)
         install(PROGRAMS / 'pbfilm', tree / 'usr/bin/pbfilm')   # film player (paperboard/film)
         install(PROGRAMS / 'cpubench', tree / 'usr/bin/cpubench')

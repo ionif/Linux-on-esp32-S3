@@ -20,13 +20,13 @@ index 36fb761..d423d24 100644
 +		#address-cells = <1>;
 +		#size-cells = <1>;
 +		ranges;
-+		pagepool_mem: pagepool-mem@3ded0000 {
-+			reg = <0x3ded0000 0x000f0000>;	/* 960 KB below core 0's slice */
++		pagepool_mem: pagepool-mem@3deb0000 {
++			reg = <0x3deb0000 0x000f0000>;	/* 960 KB below core 0's slice */
 +		};
 +		/* Core 0's display engine keeps its pixel-mode plane here (pb_console.c): its internal SRAM
 +		 * ran down to 2 KB with it there. Same address on both cores (shared MMU and cache). */
-+		core0-mem@3dfc0000 {
-+			reg = <0x3dfc0000 0x00040000>;	/* 256 KB, the top of Linux's 8 MB */
++		core0-mem@3dfa0000 {
++			reg = <0x3dfa0000 0x00060000>;	/* 384 KB, the top of Linux's 8 MB (grey planes below the 256 KB) */
 +		};
 +	};
  };
@@ -65,7 +65,7 @@ new file mode 100644
 index 0000000..1111111
 --- /dev/null
 +++ b/drivers/misc/esp32-pagepool.c
-@@ -0,0 +1,607 @@
+@@ -0,0 +1,608 @@
 +// SPDX-License-Identifier: GPL-2.0
 +/*
 + * esp32-pagepool - contiguous memory for NOMMU Linux on the ESP32-S3, stitched from 64 KB PSRAM pages
@@ -636,7 +636,8 @@ index 0000000..1111111
 +
 +		of_node_put(c0);
 +		pp->cmd->flags = r0 && r0->base <= 0x3dff0000 && r0->base + r0->size == 0x3e000000 ?
-+			PP_FLAG_CORE0MEM | (r0->base <= 0x3dfc0000 ? 8u /* 256 KB: full-screen pixel mode */ : 0) : 0;
++			PP_FLAG_CORE0MEM | (r0->base <= 0x3dfc0000 ? 8u /* 256 KB: full-screen pixel mode */ : 0) |
++			(r0->base <= 0x3dfa0000 ? 16u /* 384 KB: + grey planes */ : 0) : 0;
 +	}
 +	ret = pp_io(pp);
 +	if (ret || !pp->cmd->window) {
