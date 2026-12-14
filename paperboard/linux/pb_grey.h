@@ -27,7 +27,7 @@
 #include <stdint.h>
 #include <stdbool.h>
 static inline void pb_grey_word(uint32_t t,uint32_t gt,uint32_t* c,uint32_t* gc,uint32_t* a0,uint32_t* a1,
-                                bool even,bool turn,bool all,bool count_down,int k,int g,int h,
+                                bool even,bool turn,bool all,bool count_down,int k,int kg,int g,int h,
                                 uint32_t* blk,uint32_t* wht) {
     uint32_t q0=*a0,q1=*a1,act=q0|q1,cw=*c,gcw=*gc;
     if(even) {
@@ -44,8 +44,13 @@ static inline void pb_grey_word(uint32_t t,uint32_t gt,uint32_t* c,uint32_t* gc,
             gcw=(gcw&~mono)|grey;
             cw|=grey&t;                                     // which grey
             q0&=~st;q1&=~st;
-            if(k&1)q0|=mono;
-            if(k&2)q1|=mono;
+            // Pixels heading for a grey get a shorter push to white (kg): measured on the panel, a
+            // black pixel pushed to white for the full 18 scans then hardly took a 2-scan grey push.
+            uint32_t mb=mono&~gt, mg=mono&gt;
+            if(k&1)q0|=mb;
+            if(k&2)q1|=mb;
+            if(kg&1)q0|=mg;
+            if(kg&2)q1|=mg;
             int gl=g>3?3:g, gd=2*g>3?3:2*g;
             int hl=gl+h>3?3-gl:h, hd=gd+h>3?3-gd:h;
             uint32_t lg=grey&~t, dg=grey&t;                  // light grey, dark grey

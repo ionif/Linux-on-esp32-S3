@@ -17,7 +17,7 @@ static void set_level(struct px* p,int i,int level) {   // 0 black, 1 dark grey,
 static int scan(struct px* p,bool turn,bool all,int k,int g) {   // one panel scan; returns pixels driven
     uint32_t blk,wht;
     bool down=!p->even;   // pbgfxhold=1: count down after every odd scan
-    pb_grey_word(p->t,p->gt,&p->c,&p->gc,&p->a0,&p->a1,p->even,turn,all,down,k,g,1,&blk,&wht);
+    pb_grey_word(p->t,p->gt,&p->c,&p->gc,&p->a0,&p->a1,p->even,turn,all,down,k,k,g,1,&blk,&wht);   // the crude model needs the full push to saturate
     CHECK(!(blk&wht),"a pixel pushed both ways");
     int n=0;
     for(int i=0;i<32;++i) {

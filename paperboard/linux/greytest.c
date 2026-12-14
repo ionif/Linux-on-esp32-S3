@@ -94,6 +94,7 @@ int main(int argc,char** argv) {
     struct termios old,raw;int tty=tcgetattr(0,&old)==0;
     if(tty){raw=old;raw.c_lflag&=~(tcflag_t)(ICANON|ECHO);raw.c_cc[VMIN]=0;raw.c_cc[VTIME]=0;tcsetattr(0,TCSANOW,&raw);}
     ctl("\033]pbgfx=3\007");
+    if(grey_n && getenv("GREY_SIDE")){char b[32];snprintf(b,sizeof(b),"\033]pbgreyside=%d\007",atoi(getenv("GREY_SIDE")));ctl(b);}
     if(grey_n && getenv("GREY_HOLD")){char b[32];snprintf(b,sizeof(b),"\033]pbgreyhold=%d\007",atoi(getenv("GREY_HOLD")));ctl(b);}
     if(grey_n){char b[32];snprintf(b,sizeof(b),"\033]pbgrey=%d\007",grey_n);ctl(b);}
     memset(sT,0,sizeof(sT));memset(sG,0,sizeof(sG));   // full screen starts white
