@@ -98,7 +98,9 @@ int main(int argc,char** argv) {
     background();flush();
     int64_t t0=now_us(), next=t0;
     int y=490,dy=12,frames=0,quit=0,stdin_ok=1;
+    const int still=getenv("GREY_STILL")!=NULL;   // GREY_STILL=1: no moving square (pushes should all end)
     while(!quit && now_us()-t0<(int64_t)seconds*1000000) {
+        if(still){usleep(40000);++frames;continue;}
         square(y,2);
         y+=dy;if(y<490||y>PH-110){dy=-dy;y+=2*dy;}
         square(y,0);

@@ -1429,6 +1429,15 @@ static void pb_mem_line(char* out,size_t n) {
         if(l3<0||(size_t)(len+l3)>=n)return;
         len+=l3;
     }
+    if(e_on && e_grey && e_full) {   // grey debugging: pixels still being pushed, pixels grey, rows active
+        unsigned act=0,grey=0,rows=0;
+        for(int r=0;r<E_WROWS;++r) {
+            if(e_rowcnt[r])++rows;
+            for(int w=0;w<p_sw;++w){act+=__builtin_popcount(pM[r*p_sw+w]|pP[r*p_sw+w]);grey+=__builtin_popcount(pGC[r*p_sw+w]);}
+        }
+        int l4=snprintf(out+len,n-len,"[grey] pushing %u px, grey %u px, active rows %u, hold %d\r\n",act,grey,rows,e_gfx_hold);
+        if(l4>0 && (size_t)(len+l4)<n)len+=l4;
+    }
     if(e_on){uint32_t tpu=esp_rom_get_cpu_ticks_per_us();if(!tpu)tpu=240;   // cycle count -> us
         snprintf(out+len,n-len,"[eng] clk=%dMHz frames=%u last %u rows %u us push=%d tidy=%dms/%u rot=%d win=%d dropped=%u keys-dropped=%u\r\n"
                      "[gfx] mode=%d pix=%d grey=%d/%s push=%d staged=%d packets=%u columns=%u rejected=%u frames %u sent %u shown, wait %u ms avg %u max\r\n"
