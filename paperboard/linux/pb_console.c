@@ -222,8 +222,8 @@ static volatile int req_grey=-1;       // pbgrey=N -> engine task
 static int e_grey;                      // engine: grey push length in scans, 0 = grey off
 // ESC]pbgreyhold=H: scans to wait before a grey push (Caster waits a frame); grey+hold <= 3.
 static volatile int e_grey_hold=1;
-// ESC]pbgreyside=N: counts of the push to white before a grey (full push is 3); see pb_grey.h.
-static volatile int e_grey_side=1;
+// ESC]pbgreyside=N: scans of the push to white before a grey (1..3); see pb_grey.h.
+static volatile int e_grey_side=3;
 // The planes and row geometry the engine draws from: eT/eC/eM/eP and the 432-column window normally,
 // the full-screen planes while pbgfx=3 is on. Only the engine task switches them, between frames;
 // the terminal keeps drawing into eT (with E_SW) either way.
@@ -482,7 +482,7 @@ static bool e_row_pix_grey(int r,uint8_t* out,bool even) {
     uint32_t left=0;
     for(int w=0;w<sw;++w) {
         uint32_t blk,wht;
-        pb_grey_word(t[w],gt[w],&c[w],&gc[w],&q0[w],&q1[w],start,turn,e_pix_all,down,k,e_grey_side<k?e_grey_side:k,e_grey,e_grey_hold,&blk,&wht);
+        pb_grey_word(t[w],gt[w],&c[w],&gc[w],&q0[w],&q1[w],start,turn,e_pix_all,down,k,e_grey_side,e_grey,e_grey_hold,&blk,&wht);
         left|=q0[w]|q1[w]|(t[w]^c[w])|(gt[w]^gc[w]);
         int nbytes=(w==sw-1)?lastb/8:4;
         for(int j=0;j<nbytes;++j) {

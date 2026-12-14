@@ -1,5 +1,6 @@
 // Host tests for the engine's 4-level grey drive (linux/pb_grey.h). A crude panel model: each pixel
-// has a darkness 0 (white) .. 6*U (black); a black push adds U, a white push takes U, clamped. With
+// has a darkness 0 (white) .. 6*U (black); a black push adds U, a white push takes 2U (so the 3-scan
+// push to white before a grey clears black, as it should on the panel), clamped. With
 // full push k=3 counts = 6 scans, both greys pushed black from white (after a 1-scan wait): with g=1,
 // light grey 1 scan = 1U and dark grey 2 scans = 2U.
 #include <stdio.h>
@@ -17,12 +18,12 @@ static void set_level(struct px* p,int i,int level) {   // 0 black, 1 dark grey,
 static int scan(struct px* p,bool turn,bool all,int k,int g) {   // one panel scan; returns pixels driven
     uint32_t blk,wht;
     bool down=!p->even;   // pbgfxhold=1: count down after every odd scan
-    pb_grey_word(p->t,p->gt,&p->c,&p->gc,&p->a0,&p->a1,p->even,turn,all,down,k,k,g,1,&blk,&wht);   // the crude model needs the full push to saturate
+    pb_grey_word(p->t,p->gt,&p->c,&p->gc,&p->a0,&p->a1,p->even,turn,all,down,k,3,g,1,&blk,&wht);
     CHECK(!(blk&wht),"a pixel pushed both ways");
     int n=0;
     for(int i=0;i<32;++i) {
         if(blk>>i&1){p->dark[i]+=U;if(p->dark[i]>FULL)p->dark[i]=FULL;++n;}
-        if(wht>>i&1){p->dark[i]-=U;if(p->dark[i]<0)p->dark[i]=0;++n;}
+        if(wht>>i&1){p->dark[i]-=2*U;if(p->dark[i]<0)p->dark[i]=0;++n;}
     }
     p->even=!p->even;++p->scans;
     return n;

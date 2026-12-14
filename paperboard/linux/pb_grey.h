@@ -44,8 +44,9 @@ static inline void pb_grey_word(uint32_t t,uint32_t gt,uint32_t* c,uint32_t* gc,
             gcw=(gcw&~mono)|grey;
             cw|=grey&t;                                     // which grey
             q0&=~st;q1&=~st;
-            // Pixels heading for a grey get a shorter push to white (kg): measured on the panel, a
-            // black pixel pushed to white for the full 18 scans then hardly took a 2-scan grey push.
+            // Pixels heading for a grey get a short push to white of kg single scans (it counts every
+            // scan, see below): measured on the panel, a black pixel pushed to white for 18 scans, or
+            // even 6, then took a grey push much less than white that had been resting.
             uint32_t mb=mono&~gt, mg=mono&gt;
             if(k&1)q0|=mb;
             if(k&2)q1|=mb;
@@ -71,7 +72,8 @@ static inline void pb_grey_word(uint32_t t,uint32_t gt,uint32_t* c,uint32_t* gc,
     // The wait before a grey push counts in the slow units of the full push (pbgfxhold pairs, ~40 ms):
     // on the panel, a pixel just pushed black-to-white hardly moved with a 1-scan black push after a
     // 1-scan wait, while white that had rested gave light grey. The push itself counts single scans.
-    uint32_t dm=(count_down?act:0)|(gp&le);
+    uint32_t mw=act&~gcw&gt;   // push to white before a grey: counts single scans
+    uint32_t dm=(count_down?act:0)|(gp&le)|mw;
     {uint32_t b1=dm&~q0;q0^=dm;q1^=b1;}   // count - 1 where counting
     *a0=q0;*a1=q1;*c=cw;*gc=gcw;
 }
