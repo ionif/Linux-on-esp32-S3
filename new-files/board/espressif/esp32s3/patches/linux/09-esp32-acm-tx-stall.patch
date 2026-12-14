@@ -1,0 +1,89 @@
+--- a/drivers/tty/serial/esp32_acm.c
++++ b/drivers/tty/serial/esp32_acm.c
+@@ -214,7 +214,45 @@
+ 	esp32s3_acm_no_host = false;
+ 	esp32s3_acm_put_char(port, c);
+ 	esp32s3_acm_push(port);
++}
++
++static void esp32s3_acm_tx_int_enable(struct uart_port *port)
++{
++	u32 int_ena = esp32s3_acm_read(port, USB_SERIAL_JTAG_INT_ENA_REG);
++
++	esp32s3_acm_write(port, USB_SERIAL_JTAG_INT_ENA_REG,
++			  int_ena | USB_SERIAL_JTAG_SERIAL_IN_EMPTY_INT_ENA);
++}
++
++/*
++ * PaperS3: the TX FIFO only drains while the USB host reads it, and macOS stops reading when no
++ * program has the port open (a serial tool that quit, or the board on battery). Writing then found
++ * the FIFO full and returned without arming the FIFO-empty interrupt, so once the tty's buffer had
++ * filled every writer (the shell echoing, a program printing) blocked for good: when the host came
++ * back and drained the FIFO nothing restarted the transmitter, and the USB console looked dead
++ * until a reboot. Now a full FIFO arms the interrupt (sending resumes as soon as the host reads),
++ * and if it stays full for ESP32S3_ACM_STALL_MS the pending output is dropped, so nothing on the
++ * board ever waits for a host that is not there.
++ */
++#define ESP32S3_ACM_STALL_MS	500
++static struct uart_port *esp32s3_acm_stall_port;
++
++static void esp32s3_acm_stall(struct work_struct *work)
++{
++	struct uart_port *port = READ_ONCE(esp32s3_acm_stall_port);
++	unsigned long flags;
++
++	if (!port)
++		return;
++	uart_port_lock_irqsave(port, &flags);
++	if (!esp32s3_acm_tx_fifo_free(port) && !kfifo_is_empty(&port->state->port.xmit_fifo)) {
++		port->icount.buf_overrun += kfifo_len(&port->state->port.xmit_fifo);
++		kfifo_reset(&port->state->port.xmit_fifo);
++		uart_write_wakeup(port);
++	}
++	uart_port_unlock_irqrestore(port, flags);
+ }
++static DECLARE_DELAYED_WORK(esp32s3_acm_stall_work, esp32s3_acm_stall);
+ 
+ static void esp32s3_acm_transmit_buffer(struct uart_port *port)
+ {
+@@ -222,21 +260,21 @@
+ 	unsigned int pending;
+ 	u8 ch;
+ 
+-	if (!esp32s3_acm_tx_fifo_free(port))
++	if (!esp32s3_acm_tx_fifo_free(port)) {
++		esp32s3_acm_tx_int_enable(port);
++		WRITE_ONCE(esp32s3_acm_stall_port, port);
++		mod_delayed_work(system_wq, &esp32s3_acm_stall_work,
++				 msecs_to_jiffies(ESP32S3_ACM_STALL_MS));
+ 		return;
++	}
+ 
+ 	tx_fifo_used = esp32s3_acm_tx_fifo_cnt(port);
+ 	pending = uart_port_tx_limited(port, ch,
+ 				       ESP32S3_ACM_TX_FIFO_SIZE - tx_fifo_used,
+ 				       true, esp32s3_acm_put_char(port, ch),
+ 				       ({}));
+-	if (pending) {
+-		u32 int_ena;
+-
+-		int_ena = esp32s3_acm_read(port, USB_SERIAL_JTAG_INT_ENA_REG);
+-		int_ena |= USB_SERIAL_JTAG_SERIAL_IN_EMPTY_INT_ENA;
+-		esp32s3_acm_write(port, USB_SERIAL_JTAG_INT_ENA_REG, int_ena);
+-	}
++	if (pending)
++		esp32s3_acm_tx_int_enable(port);
+ 	esp32s3_acm_push(port);
+ }
+ 
+@@ -291,6 +329,10 @@
+ static void esp32s3_acm_shutdown(struct uart_port *port)
+ {
+ 	esp32s3_acm_write(port, USB_SERIAL_JTAG_INT_ENA_REG, 0);
++	if (READ_ONCE(esp32s3_acm_stall_port) == port) {
++		WRITE_ONCE(esp32s3_acm_stall_port, NULL);
++		cancel_delayed_work_sync(&esp32s3_acm_stall_work);
++	}
+ 	free_irq(port->irq, port);
+ }
+ 
