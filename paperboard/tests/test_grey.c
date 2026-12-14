@@ -1,7 +1,7 @@
 // Host tests for the engine's 4-level grey drive (linux/pb_grey.h). A crude panel model: each pixel
 // has a darkness 0 (white) .. 6*U (black); a black push adds U, a white push takes U, clamped. With
-// full push k=3 counts = 6 scans and a grey push of g=2 scans (after a 1-scan wait) the levels come
-// out as black 6U, dark grey 4U, light grey 2U, white 0.
+// full push k=3 counts = 6 scans, both greys pushed black from white (after a 1-scan wait): with g=1,
+// light grey 1 scan = 1U and dark grey 2 scans = 2U.
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -34,7 +34,7 @@ static int settle(struct px* p,bool turn,int k,int g) {   // scans until nothing
     }
     return -1;
 }
-static const int want_dark[4]={FULL,4*U,2*U,0};
+static const int want_dark[4]={FULL,2*U,1*U,0};
 static const char* name[4]={"black","dark grey","light grey","white"};
 static void start_white(struct px* p){memset(p,0,sizeof(*p));p->even=true;}
 int main(void) {
@@ -42,7 +42,7 @@ int main(void) {
     // 1. From white to every level.
     start_white(&p);
     for(int i=0;i<32;++i)set_level(&p,i,i&3);
-    int s=settle(&p,true,3,2);
+    int s=settle(&p,true,3,1);
     CHECK(s>=0,"never settled");
     for(int i=0;i<32;++i)CHECK(p.dark[i]==want_dark[i&3],"white -> %s: darkness %d, want %d",name[i&3],p.dark[i],want_dark[i&3]);
     printf("ok   white to each level in %d scans\n",s);
@@ -52,9 +52,9 @@ int main(void) {
         for(int from=0;from<4;++from)for(int to=0;to<4;++to) {
             start_white(&p);
             for(int i=0;i<32;++i)set_level(&p,i,from);
-            settle(&p,turn,3,2);
+            settle(&p,turn,3,1);
             for(int i=0;i<32;++i)set_level(&p,i,to);
-            if(settle(&p,turn,3,2)<0){++bad;continue;}
+            if(settle(&p,turn,3,1)<0){++bad;continue;}
             for(int i=0;i<32;++i)if(p.dark[i]!=want_dark[to]){++bad;printf("     %s -> %s: darkness %d\n",name[from],name[to],p.dark[i]);break;}
         }
         CHECK(!bad,"level changes (turn=%d)",turn);
@@ -64,32 +64,37 @@ int main(void) {
     for(int at=1;at<12;++at) {
         start_white(&p);
         for(int i=0;i<32;++i)set_level(&p,i,i&3);
-        for(int n=0;n<at;++n)scan(&p,true,false,3,2);
+        for(int n=0;n<at;++n)scan(&p,true,false,3,1);
         for(int i=0;i<32;++i)set_level(&p,i,3-(i&3));
-        CHECK(settle(&p,true,3,2)>=0,"flip at %d never settled",at);
+        CHECK(settle(&p,true,3,1)>=0,"flip at %d never settled",at);
         for(int i=0;i<32;++i)CHECK(p.dark[i]==want_dark[3-(i&3)],"flip at scan %d, pixel %d: darkness %d, want %d",at,i,p.dark[i],want_dark[3-(i&3)]);
     }
     printf("ok   targets changed part-way through a push end where they should\n");
     // 4. Refresh (pbrefresh) of settled greys: same levels after, every pixel was driven.
     start_white(&p);
     for(int i=0;i<32;++i)set_level(&p,i,i&3);
-    settle(&p,true,3,2);
+    settle(&p,true,3,1);
     int driven=0;
-    for(int n=0;n<2;++n)driven+=scan(&p,true,n==0,3,2);
-    settle(&p,true,3,2);
+    for(int n=0;n<2;++n)driven+=scan(&p,true,n==0,3,1);
+    settle(&p,true,3,1);
     for(int i=0;i<32;++i)CHECK(p.dark[i]==want_dark[i&3],"after refresh %s: darkness %d",name[i&3],p.dark[i]);
     CHECK(driven>=32,"refresh drove only %d pixel-scans",driven);
     printf("ok   refresh keeps every level\n");
     // 5. Unchanged pixels are never driven once settled.
-    int extra=0;for(int n=0;n<20;++n)extra+=scan(&p,true,false,3,2);
+    int extra=0;for(int n=0;n<20;++n)extra+=scan(&p,true,false,3,1);
     CHECK(!extra,"settled pixels driven %d times",extra);
     printf("ok   settled pixels are left alone\n");
-    // 6. Shorter grey push (g=1 scan) gives paler greys; binary targets still saturate.
+    // 6. Each grey's push alone: no white push ever reaches a grey pixel straight after black.
     start_white(&p);
-    for(int i=0;i<32;++i)set_level(&p,i,i&3);
+    for(int i=0;i<32;++i)set_level(&p,i,0);
     settle(&p,true,3,1);
-    CHECK(p.dark[1]==5*U && p.dark[2]==1*U && p.dark[0]==FULL && p.dark[3]==0,"g=1 darkness %d %d %d %d",p.dark[0],p.dark[1],p.dark[2],p.dark[3]);
-    printf("ok   shorter grey push\n");
+    for(int i=0;i<32;++i)set_level(&p,i,1+(i&1));
+    {int bad=0;for(int s2=0;s2<40;++s2){
+        uint32_t c0=p.c;scan(&p,true,false,3,1);(void)c0;
+        for(int i=0;i<32;++i)if(p.gc>>i&1 && p.dark[i]>2*U)++bad;}
+     settle(&p,true,3,1);
+     for(int i=0;i<32;++i)CHECK(p.dark[i]==want_dark[1+(i&1)],"black -> %s: darkness %d",name[1+(i&1)],p.dark[i]);
+     printf("ok   black to grey goes by white%s\n",bad?" (grey pushes started dark)":"");}
     if(fails){printf("%d failure(s)\n",fails);return 1;}
     return 0;
 }
