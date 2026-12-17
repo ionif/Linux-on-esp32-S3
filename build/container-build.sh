@@ -227,6 +227,15 @@ userspace() {
     bash "$repo/paperboard/heretic/build-heretic.sh" "$exp/out/chocolate-doom-src" "$exp/out/doomgeneric-src" \
         "$work/artifacts/sdcard/heretic/heretic"
     cp "$exp/out/chocolate-doom-src/COPYING" "$work/artifacts/sdcard/heretic/LICENSE-chocolate-doom.txt"
+    # Brogue CE (AGPL-3.0) with its own panel front end; pinned in paperboard/brogue/build-brogue.sh.
+    # For the microSD card: artifacts/sdcard/brogue/ (no data files; saves and the levels the player has
+    # left are written there).
+    brogue_rev=$(sed -n 's/^BROGUE_REV=//p' "$repo/paperboard/brogue/build-brogue.sh")
+    clone_locked https://github.com/tmewett/BrogueCE "$brogue_rev" "$exp/out/brogue-src"
+    test "$(git -C "$exp/out/brogue-src" rev-parse HEAD)" = "$brogue_rev"
+    mkdir -p "$work/artifacts/sdcard/brogue"
+    bash "$repo/paperboard/brogue/build-brogue.sh" "$exp/out/brogue-src" "$work/artifacts/sdcard/brogue/brogue"
+    cp "$exp/out/brogue-src/LICENSE.txt" "$work/artifacts/sdcard/brogue/LICENSE-brogue-ce.txt"
     python3 "$exp/programs/image-profiles.py" build --profile all --output "$work/artifacts/rootfs.cramfs"
     python3 "$exp/programs/test-cron-image.py" "$work/artifacts/rootfs.cramfs"
     python3 "$exp/programs/test-process-tools.py"
