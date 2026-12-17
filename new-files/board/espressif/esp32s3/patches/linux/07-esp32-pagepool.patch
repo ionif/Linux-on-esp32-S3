@@ -62,10 +62,9 @@ index a0dd347..83afbd7 100644
 +obj-$(CONFIG_ESP32_PAGEPOOL)	+= esp32-pagepool.o
 diff --git a/drivers/misc/esp32-pagepool.c b/drivers/misc/esp32-pagepool.c
 new file mode 100644
-index 0000000..1111111
 --- /dev/null
 +++ b/drivers/misc/esp32-pagepool.c
-@@ -0,0 +1,608 @@
+@@ -0,0 +1,647 @@
 +// SPDX-License-Identifier: GPL-2.0
 +/*
 + * esp32-pagepool - contiguous memory for NOMMU Linux on the ESP32-S3, stitched from 64 KB PSRAM pages
@@ -118,7 +117,7 @@ index 0000000..1111111
 +#define PP_BATCH	16
 +
 +enum { PP_STATE_IDLE, PP_STATE_READY, PP_STATE_DONE };
-+enum { PP_CMD_INFO, PP_CMD_MAP, PP_CMD_UNMAP };
++enum { PP_CMD_INFO, PP_CMD_MAP, PP_CMD_UNMAP, PP_CMD_SYNC_EXEC };
 +
 +/* Shared with core 0 (linux_mmu.c); same layout on both sides. */
 +struct esp32_ipc_mmu_cmd {
@@ -450,6 +449,43 @@ index 0000000..1111111
 +}
 +
 +/*
++ * Program text: core 0 writes [addr, addr+len) back from the data cache and invalidates its
++ * instruction-bus alias (pages[0] = address, pages[1] = length). Firmware without the command answers
++ * "unknown" (result 4): remembered, and the caller keeps the data-bus address as before.
++ */
++static bool sync_unsupported;
++static unsigned long sync_calls, sync_bytes;
++
++int esp32_pagepool_sync_exec(unsigned long addr, unsigned long len)
++{
++	struct pagepool *pp = READ_ONCE(pp_global);
++	int ret;
++
++	if (!pp || READ_ONCE(sync_unsupported))
++		return -ENODEV;
++	if (addr < 0x3c000000UL || len > 0x3e000000UL - addr)
++		return -EINVAL;
++	mutex_lock(&pp->lock);
++	pp->cmd->code = PP_CMD_SYNC_EXEC;
++	pp->cmd->slot = 0;
++	pp->cmd->count = 0;
++	pp->cmd->flags = 0;
++	pp->cmd->pages[0] = addr;
++	pp->cmd->pages[1] = len;
++	ret = pp_io(pp);
++	if (ret && pp->cmd->result == 4) {
++		WRITE_ONCE(sync_unsupported, true);
++		pr_warn("pagepool: core 0 can't sync program text (old firmware): RAM programs can't run\n");
++		ret = -EOPNOTSUPP;
++	} else if (!ret) {
++		sync_calls++;
++		sync_bytes += len;
++	}
++	mutex_unlock(&pp->lock);
++	return ret;
++}
++
++/*
 + * Free [from, to) of a kernel allocation. NOMMU may free a region's head, tail or a middle piece
 + * first (munmap of part of a mapping); a bitmap records the freed PAGE_SIZE pages and the
 + * allocation is released (unmapped, blocks freed) once every page is. Returns the number of
@@ -516,7 +552,7 @@ index 0000000..1111111
 +static ssize_t pp_read(struct file *file, char __user *buf, size_t count, loff_t *ppos)
 +{
 +	struct pagepool *pp = pp_global;
-+	char s[768];
++	char s[896];
 +	int n, i;
 +
 +	mutex_lock(&pp->lock);
@@ -541,6 +577,8 @@ index 0000000..1111111
 +		       div_u64(pp->c_unmap[0], 240 * max(pp->pages_mapped, 1ul)),
 +		       div_u64(pp->c_unmap[1], 240 * max(pp->pages_mapped, 1ul)),
 +		       div_u64(pp->c_unmap[2], 240 * max(pp->pages_mapped, 1ul)));
++	n += scnprintf(s + n, sizeof(s) - n, "program text synced for the instruction bus: %lu times, %lu KB%s\n",
++		       sync_calls, sync_bytes >> 10, sync_unsupported ? " (firmware can't: off)" : "");
 +	mutex_unlock(&pp->lock);
 +	return simple_read_from_buffer(buf, count, ppos, s, n);
 +}
@@ -676,10 +714,9 @@ index 0000000..1111111
 +MODULE_DESCRIPTION("ESP32-S3 PSRAM page pool stitched by the external-memory MMU");
 diff --git a/include/linux/esp32-pagepool.h b/include/linux/esp32-pagepool.h
 new file mode 100644
-index 0000000..1111111
 --- /dev/null
 +++ b/include/linux/esp32-pagepool.h
-@@ -0,0 +1,30 @@
+@@ -0,0 +1,57 @@
 +/* SPDX-License-Identifier: GPL-2.0 */
 +/*
 + * esp32-pagepool: NOMMU program memory stitched from 64 KB blocks by the ESP32-S3's external-memory
@@ -689,8 +726,34 @@ index 0000000..1111111
 +#define _LINUX_ESP32_PAGEPOOL_H
 +
 +#include <linux/types.h>
++#include <linux/errno.h>
++
++/*
++ * Program text loaded into PSRAM runs at the instruction-bus alias of its data-bus address: the S3's
++ * one MMU table serves both buses (entry i: 0x3C000000 + i*64K and 0x42000000 + i*64K), and only the
++ * instruction bus can fetch. Linux's RAM (0x3d800000) and the pool window (0x3d100000) are seen for
++ * execution at +0x06000000; flash (0x42000000-0x42ffffff, XIP) is left alone.
++ */
++#define ESP32_IBUS_OFFSET	0x06000000UL
++#define ESP32_IBUS_RAM_LO	0x43100000UL
++#define ESP32_IBUS_RAM_HI	0x44000000UL
++static inline bool esp32_is_ibus_ram(unsigned long a)
++{
++	return a >= ESP32_IBUS_RAM_LO && a < ESP32_IBUS_RAM_HI;
++}
++/* An address (or the end of a range, which may be ESP32_IBUS_RAM_HI) in its data-bus view. */
++static inline unsigned long esp32_ibus_to_dbus(unsigned long a)
++{
++	return a >= ESP32_IBUS_RAM_LO && a <= ESP32_IBUS_RAM_HI ? a - ESP32_IBUS_OFFSET : a;
++}
 +
 +#ifdef CONFIG_ESP32_PAGEPOOL
++/*
++ * Make [addr, addr+len) (data-bus PSRAM, just written) executable at addr + ESP32_IBUS_OFFSET: core 0
++ * writes the data cache back and drops the instruction cache's lines there. 0, or an error (no
++ * pool driver, or core 0's firmware predates the command).
++ */
++int esp32_pagepool_sync_exec(unsigned long addr, unsigned long len);
 +/* Contiguous memory of at least len bytes (64 KB granularity), not zeroed; *top = its end. */
 +void *esp32_pagepool_alloc(unsigned long len, unsigned long *top);
 +/* Free [from, to); returns PAGE_SIZE pages released (0 while part of the allocation is live). */
@@ -707,6 +770,7 @@ index 0000000..1111111
 +static inline bool esp32_pagepool_owns(unsigned long addr) { return false; }
 +static inline unsigned long esp32_pagepool_min_len(void) { return ~0UL; }
 +static inline unsigned long esp32_pagepool_fallback_len(void) { return ~0UL; }
++static inline int esp32_pagepool_sync_exec(unsigned long addr, unsigned long len) { return -ENODEV; }
 +#endif
 +
 +#endif

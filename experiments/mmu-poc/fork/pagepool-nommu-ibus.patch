@@ -1,0 +1,71 @@
+--- a/mm/gup.c
++++ b/mm/gup.c
+@@ -2095,8 +2095,8 @@
+ 		    !(vm_flags & vma->vm_flags))
+ 			break;
+ 
+-		/* ESP32-S3 page pool memory has no struct pages. */
+-		if (pages && esp32_pagepool_owns(start))
++		/* ESP32-S3 page pool memory has no struct pages; nor have instruction-bus aliases. */
++		if (pages && (esp32_pagepool_owns(start) || esp32_is_ibus_ram(start)))
+ 			break;
+ 
+ 		if (pages) {
+--- a/mm/nommu.c
++++ b/mm/nommu.c
+@@ -484,6 +484,9 @@
+  */
+ static void free_page_series(unsigned long from, unsigned long to)
+ {
++	/* Program text mapped at its instruction-bus alias (do_mmap_private): back to the data bus. */
++	from = esp32_ibus_to_dbus(from);
++	to = esp32_ibus_to_dbus(to);
+ 	/* Memory stitched from 64 KB blocks by the ESP32-S3 MMU has no struct pages. */
+ 	if (esp32_pagepool_owns(from)) {
+ 		atomic_long_sub(esp32_pagepool_free(from, to), &mmap_pages_allocated);
+@@ -927,7 +930,7 @@
+ 			   unsigned long capabilities)
+ {
+ 	unsigned long total, point, pool_top = 0;
+-	bool pool_ok, pool_fallback;
++	bool pool_ok, pool_fallback, ibus;
+ 	void *base;
+ 	int ret, order;
+ 
+@@ -973,7 +976,13 @@
+ 	 * Medium ones (> fallback_min, 16 KB) try a contiguous block without retry/OOM-kill first.
+ 	 * Never executable mappings: the pool window is on the data bus.
+ 	 */
+-	pool_ok = !(vma->vm_flags & VM_EXEC);	/* the pool window is on the data bus */
++	/*
++	 * Program text read from a file (not XIP: e.g. the microSD card) runs at the instruction-bus
++	 * alias of wherever it is loaded, pool window included (see ibus below), so it may use the pool
++	 * too. Anonymous executable mappings stay as they were (data bus).
++	 */
++	ibus = (vma->vm_flags & VM_EXEC) && vma->vm_file;
++	pool_ok = !(vma->vm_flags & VM_EXEC) || ibus;
+ 	base = NULL;
+ 	if (len >= esp32_pagepool_min_len() && pool_ok)
+ 		base = esp32_pagepool_alloc(len, &pool_top);
+@@ -1023,6 +1032,21 @@
+ 		/* clear the last little bit */
+ 		if (ret < len)
+ 			memset(base + ret, 0, len - ret);
++
++		/*
++		 * ESP32-S3: only the instruction bus fetches. Core 0 writes the text back from the data
++		 * cache and invalidates the instruction cache; the mapping then lives at the alias
++		 * (free_page_series and GUP translate back). Without that (old firmware) it stays on the
++		 * data bus as before, where it can't run.
++		 */
++		if (ibus && esp32_is_ibus_ram((unsigned long)base + ESP32_IBUS_OFFSET) &&
++		    esp32_pagepool_sync_exec((unsigned long)base, region->vm_top - region->vm_start) == 0) {
++			region->vm_start += ESP32_IBUS_OFFSET;
++			region->vm_end   += ESP32_IBUS_OFFSET;
++			region->vm_top   += ESP32_IBUS_OFFSET;
++			vma->vm_start    += ESP32_IBUS_OFFSET;
++			vma->vm_end      += ESP32_IBUS_OFFSET;
++		}
+ 
+ 	} else {
+ 		vma_set_anonymous(vma);

@@ -50,7 +50,7 @@
 #define PP_BATCH	16
 
 enum { PP_STATE_IDLE, PP_STATE_READY, PP_STATE_DONE };
-enum { PP_CMD_INFO, PP_CMD_MAP, PP_CMD_UNMAP };
+enum { PP_CMD_INFO, PP_CMD_MAP, PP_CMD_UNMAP, PP_CMD_SYNC_EXEC };
 
 /* Shared with core 0 (linux_mmu.c); same layout on both sides. */
 struct esp32_ipc_mmu_cmd {
@@ -382,6 +382,43 @@ void *esp32_pagepool_alloc(unsigned long len, unsigned long *top)
 }
 
 /*
+ * Program text: core 0 writes [addr, addr+len) back from the data cache and invalidates its
+ * instruction-bus alias (pages[0] = address, pages[1] = length). Firmware without the command answers
+ * "unknown" (result 4): remembered, and the caller keeps the data-bus address as before.
+ */
+static bool sync_unsupported;
+static unsigned long sync_calls, sync_bytes;
+
+int esp32_pagepool_sync_exec(unsigned long addr, unsigned long len)
+{
+	struct pagepool *pp = READ_ONCE(pp_global);
+	int ret;
+
+	if (!pp || READ_ONCE(sync_unsupported))
+		return -ENODEV;
+	if (addr < 0x3c000000UL || len > 0x3e000000UL - addr)
+		return -EINVAL;
+	mutex_lock(&pp->lock);
+	pp->cmd->code = PP_CMD_SYNC_EXEC;
+	pp->cmd->slot = 0;
+	pp->cmd->count = 0;
+	pp->cmd->flags = 0;
+	pp->cmd->pages[0] = addr;
+	pp->cmd->pages[1] = len;
+	ret = pp_io(pp);
+	if (ret && pp->cmd->result == 4) {
+		WRITE_ONCE(sync_unsupported, true);
+		pr_warn("pagepool: core 0 can't sync program text (old firmware): RAM programs can't run\n");
+		ret = -EOPNOTSUPP;
+	} else if (!ret) {
+		sync_calls++;
+		sync_bytes += len;
+	}
+	mutex_unlock(&pp->lock);
+	return ret;
+}
+
+/*
  * Free [from, to) of a kernel allocation. NOMMU may free a region's head, tail or a middle piece
  * first (munmap of part of a mapping); a bitmap records the freed PAGE_SIZE pages and the
  * allocation is released (unmapped, blocks freed) once every page is. Returns the number of
@@ -448,7 +485,7 @@ static unsigned int pp_mmap_capabilities(struct file *file)
 static ssize_t pp_read(struct file *file, char __user *buf, size_t count, loff_t *ppos)
 {
 	struct pagepool *pp = pp_global;
-	char s[768];
+	char s[896];
 	int n, i;
 
 	mutex_lock(&pp->lock);
@@ -473,6 +510,8 @@ static ssize_t pp_read(struct file *file, char __user *buf, size_t count, loff_t
 		       div_u64(pp->c_unmap[0], 240 * max(pp->pages_mapped, 1ul)),
 		       div_u64(pp->c_unmap[1], 240 * max(pp->pages_mapped, 1ul)),
 		       div_u64(pp->c_unmap[2], 240 * max(pp->pages_mapped, 1ul)));
+	n += scnprintf(s + n, sizeof(s) - n, "program text synced for the instruction bus: %lu times, %lu KB%s\n",
+		       sync_calls, sync_bytes >> 10, sync_unsupported ? " (firmware can't: off)" : "");
 	mutex_unlock(&pp->lock);
 	return simple_read_from_buffer(buf, count, ppos, s, n);
 }

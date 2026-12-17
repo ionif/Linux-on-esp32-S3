@@ -14,8 +14,12 @@ if ! patch -d "$kernel_dir" --force --dry-run -R -p1 < "$task_dir/reclaim.patch"
 fi
 patch -d "$kernel_dir" --forward --batch --dry-run -p1 < "$task_dir/quiet-trace.patch"
 patch -d "$kernel_dir" --forward --batch -p1 < "$task_dir/quiet-trace.patch"
-# pagepool-nommu-exec.patch edits lines inside pagepool-nommu.patch's hunk: take it off first (if a
-# previous build applied it) so the checks below see the tree they expect; it is applied again last.
+# pagepool-nommu-ibus.patch sits on pagepool-nommu-exec.patch, which edits lines inside
+# pagepool-nommu.patch's hunk: take both off first (if a previous build applied them) so the checks
+# below see the tree they expect; they are applied again last.
+if patch -d "$kernel_dir" --force --dry-run -R -p1 < "$task_dir/pagepool-nommu-ibus.patch" >/dev/null 2>&1; then
+    patch -d "$kernel_dir" --force --batch -R -p1 < "$task_dir/pagepool-nommu-ibus.patch"
+fi
 if patch -d "$kernel_dir" --force --dry-run -R -p1 < "$task_dir/pagepool-nommu-exec.patch" >/dev/null 2>&1; then
     patch -d "$kernel_dir" --force --batch -R -p1 < "$task_dir/pagepool-nommu-exec.patch"
 fi
@@ -38,6 +42,12 @@ fi
 if ! patch -d "$kernel_dir" --force --dry-run -R -p1 < "$task_dir/pagepool-nommu-exec.patch" >/dev/null 2>&1; then
     patch -d "$kernel_dir" --forward --batch --dry-run -p1 < "$task_dir/pagepool-nommu-exec.patch"
     patch -d "$kernel_dir" --forward --batch -p1 < "$task_dir/pagepool-nommu-exec.patch"
+fi
+# PaperS3: program text read from files (microSD) runs at its instruction-bus alias (+0x06000000),
+# pool memory included; core 0 syncs the caches (linux_mmu.c SYNC_EXEC).
+if ! patch -d "$kernel_dir" --force --dry-run -R -p1 < "$task_dir/pagepool-nommu-ibus.patch" >/dev/null 2>&1; then
+    patch -d "$kernel_dir" --forward --batch --dry-run -p1 < "$task_dir/pagepool-nommu-ibus.patch"
+    patch -d "$kernel_dir" --forward --batch -p1 < "$task_dir/pagepool-nommu-ibus.patch"
 fi
 make -C "$kernel_dir" -j"${JOBS:-8}" ARCH=xtensa CROSS_COMPILE="$prefix-" xipImage \
     2>&1 | tee "$experiment_dir/out/kernel-quiet-details.log"

@@ -21,6 +21,8 @@
 // dirty line of the old page can land in the next page mapped there) and invalidated after a map.
 // Pool pages are CPU-only program data: no DMA, no esp_cache_msync needed.
 //
+// SYNC_EXEC: program text Linux loaded into PSRAM runs at the instruction-bus alias (+0x06000000, the
+// same MMU entries): write the data cache back, invalidate the instruction cache there.
 // IPC address 3, protocol like linux_flash.c: Linux first sends NULL and gets a command block back;
 // then it fills the block, sends it, waits for READY, sets its own READY and spins until DONE.
 #include "sdkconfig.h"
@@ -48,7 +50,7 @@
 #define MMU_WINDOW_SIZE  (MMU_ENTRIES * MMU_POOL_PAGE)
 
 enum { MMU_STATE_IDLE, MMU_STATE_READY, MMU_STATE_DONE };
-enum { MMU_CMD_INFO, MMU_CMD_MAP, MMU_CMD_UNMAP };
+enum { MMU_CMD_INFO, MMU_CMD_MAP, MMU_CMD_UNMAP, MMU_CMD_SYNC_EXEC };
 
 // Shared with Linux (drivers/misc/esp32-pagepool.c); both sides keep this layout.
 struct esp32_ipc_mmu_cmd {
@@ -110,6 +112,20 @@ static uint32_t mmu_do(volatile struct esp32_ipc_mmu_cmd* cmd)
         cmd->window = s_window;
         cmd->window_size = s_window_size;
         return s_window ? 0 : 1;
+    }
+    if (code == MMU_CMD_SYNC_EXEC) {
+        // Program text Linux loaded into PSRAM through the data bus (pages[0] = address, pages[1] =
+        // length) runs at the instruction-bus alias of the same MMU entries (+0x06000000): write the
+        // data cache back to PSRAM, then drop whatever the instruction cache holds there (an earlier
+        // program, or a page mapped at that pool slot before).
+        uint32_t a = cmd->pages[0], len = cmd->pages[1], c0 = esp_cpu_get_cycle_count();
+        if (a < DRAM0_CACHE_ADDRESS_LOW || len > DRAM0_CACHE_ADDRESS_HIGH - a || !len)
+            return 2;
+        Cache_WriteBack_Addr(a, len);
+        Cache_Invalidate_Addr(a + (IRAM0_CACHE_ADDRESS_LOW - DRAM0_CACHE_ADDRESS_LOW), len);
+        cmd->cycles[0] = esp_cpu_get_cycle_count() - c0;
+        cmd->cycles[1] = cmd->cycles[2] = 0;
+        return 0;
     }
     if (!s_window || !n || n > 16 || slot + n > s_window_size / MMU_POOL_PAGE)
         return 2;
