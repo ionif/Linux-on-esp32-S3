@@ -198,6 +198,14 @@ userspace() {
     test "$(git -C "$exp/out/doomgeneric-src" rev-parse HEAD)" = "$doom_rev"
     bash "$repo/paperboard/doom/build-doom.sh" "$exp/out/doomgeneric-src" "$exp/out/programs/doom"
     cp "$exp/out/doomgeneric-src/LICENSE" "$exp/out/programs/doomgeneric-LICENSE"
+    # Quake (next-hack's MG24Quake, GPL-3.0; id's engine files GPL-2.0-or-later) with the Doom panel front end; pinned in
+    # paperboard/quake/build-quake.sh. Game data is not in the image: the shareware pak, converted,
+    # goes on the microSD card.
+    quake_rev=$(sed -n 's/^MG24QUAKE_REV=//p' "$repo/paperboard/quake/build-quake.sh")
+    clone_locked https://github.com/next-hack/MG24Quake "$quake_rev" "$exp/out/mg24quake-src"
+    test "$(git -C "$exp/out/mg24quake-src" rev-parse HEAD)" = "$quake_rev"
+    bash "$repo/paperboard/quake/build-quake.sh" "$exp/out/mg24quake-src" "$exp/out/programs/quake"
+    cp "$exp/out/mg24quake-src/LICENSE" "$exp/out/programs/mg24quake-LICENSE"
     python3 "$exp/programs/image-profiles.py" build --profile all --output "$work/artifacts/rootfs.cramfs"
     python3 "$exp/programs/test-cron-image.py" "$work/artifacts/rootfs.cramfs"
     python3 "$exp/programs/test-process-tools.py"

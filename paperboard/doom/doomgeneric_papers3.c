@@ -71,7 +71,9 @@ static uint32_t fb[H][WORDS], shown[H][WORDS];
 // grey mode, each under 64 KB (one page of the board's page pool).
 static int grey;
 static uint32_t (*gfb)[WORDS], (*gshown)[WORDS];
+#ifndef SB_SRC                 // Quake (paperboard/quake) builds this file with -DSB_SRC=152
 #define SB_SRC 168          // Doom's status bar: source rows 168-199 (see sb_bits)
+#endif
 #define SB_OUT (SB_SRC*3)
 static uint32_t (*sb_gbits)[WORDS];   // grey plane of the status bar (grey mode)
 static unsigned char luma[256];          // palette index -> gray 0..255 (255 = white)
