@@ -217,6 +217,16 @@ userspace() {
     mkdir -p "$work/artifacts/sdcard/wolf3d"
     bash "$repo/paperboard/wolf/build-wolf.sh" "$exp/out/wolf4sdl-src" "$work/artifacts/sdcard/wolf3d/wolf3d"
     cp "$exp/out/wolf4sdl-src/license-gpl.txt" "$work/artifacts/sdcard/wolf3d/LICENSE-wolf4sdl.txt"
+    # Heretic (Chocolate Doom 2.1.0's src/heretic, GPL-2.0) on doomgeneric's shared files and the Doom
+    # panel front end; pinned in paperboard/heretic/build-heretic.sh. For the microSD card, like
+    # Wolfenstein: artifacts/sdcard/heretic/, plus the shareware heretic1.wad.
+    choc_rev=$(sed -n 's/^CHOCOLATE_DOOM_REV=//p' "$repo/paperboard/heretic/build-heretic.sh")
+    clone_locked https://github.com/chocolate-doom/chocolate-doom "$choc_rev" "$exp/out/chocolate-doom-src"
+    test "$(git -C "$exp/out/chocolate-doom-src" rev-parse HEAD)" = "$choc_rev"
+    mkdir -p "$work/artifacts/sdcard/heretic"
+    bash "$repo/paperboard/heretic/build-heretic.sh" "$exp/out/chocolate-doom-src" "$exp/out/doomgeneric-src" \
+        "$work/artifacts/sdcard/heretic/heretic"
+    cp "$exp/out/chocolate-doom-src/COPYING" "$work/artifacts/sdcard/heretic/LICENSE-chocolate-doom.txt"
     python3 "$exp/programs/image-profiles.py" build --profile all --output "$work/artifacts/rootfs.cramfs"
     python3 "$exp/programs/test-cron-image.py" "$work/artifacts/rootfs.cramfs"
     python3 "$exp/programs/test-process-tools.py"
