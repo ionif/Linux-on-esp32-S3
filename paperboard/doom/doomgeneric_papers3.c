@@ -66,6 +66,14 @@ static int raw;
 // A screen row is one portrait column of the panel with its bits in the same order, so packets need
 // no bit transposing.
 static uint32_t fb[H][WORDS], shown[H][WORDS];
+// DOOM_GREY=1: 4 levels. A second plane, bit set = grey; with fb (1 = black side) a pixel is black
+// (1,0), dark grey (1,1), light grey (0,1) or white (0,0), as the engine's pT/pGT. Allocated only in
+// grey mode, each under 64 KB (one page of the board's page pool).
+static int grey;
+static uint32_t (*gfb)[WORDS], (*gshown)[WORDS];
+#define SB_SRC 168          // Doom's status bar: source rows 168-199 (see sb_bits)
+#define SB_OUT (SB_SRC*3)
+static uint32_t (*sb_gbits)[WORDS];   // grey plane of the status bar (grey mode)
 static unsigned char luma[256];          // palette index -> gray 0..255 (255 = white)
 static unsigned char tone[256];          // palette index -> gray after levels + gamma, this frame
 static int luma_valid, lv_lo=-1, lv_hi;  // levels, smoothed (x16)
@@ -115,7 +123,7 @@ static void ctl(const char* s){put(s,strlen(s));}
 static void prof_bench(void);
 static void restore(void) {
     int was=epd>=0;
-    if(epd>=0){ctl("\033]pbgfx=0\007");close(epd);epd=-1;}
+    if(epd>=0){if(grey)ctl("\033]pbgrey=0\007");ctl("\033]pbgfx=0\007");close(epd);epd=-1;}
     if(raw){tcsetattr(STDIN_FILENO,TCSANOW,&saved);raw=0;}
     if(was) {
         print_stats(stderr);
@@ -136,6 +144,11 @@ void DG_Init(void) {
     if((e=getenv("DOOM_SETTLE_MS")))settle_ms=(unsigned)atoi(e);
     if((e=getenv("DOOM_SECONDS")))run_seconds=(unsigned)atoi(e);
     if((e=getenv("DOOM_DITHER")))dither_mode=!strcmp(e,"sharp")?1:!strcmp(e,"fast")?2:0;
+    if((e=getenv("DOOM_GREY"))&&atoi(e)) {
+        gfb=calloc(H,sizeof(*gfb));gshown=calloc(H,sizeof(*gshown));sb_gbits=calloc(PIC_H-SB_OUT,sizeof(*sb_gbits));
+        if(gfb&&gshown&&sb_gbits)grey=1;
+        else {fprintf(stderr,"doom: no memory for grey, black and white\n");free(gfb);free(gshown);free(sb_gbits);}
+    }
     clock_gettime(CLOCK_MONOTONIC,&t_start);
     for(int i=0;i<=GAMMA_STEPS;++i)gamma_lut[i]=(unsigned char)(pow((double)i/GAMMA_STEPS,gam)*255.0+0.5);
     epd=open("/dev/epd",O_WRONLY);
@@ -148,6 +161,7 @@ void DG_Init(void) {
     atexit(restore);
     signal(SIGINT,on_signal);signal(SIGTERM,on_signal);signal(SIGHUP,on_signal);
     ctl("\033]pbgfx=3\007");   // full screen, starts white; shown[] matches
+    if(grey)ctl("\033]pbgrey=1\007");   // 4 levels, 1-scan grey push (the engine waits for pixel drive)
     ctl("\033]pbpad=1\007");
     ctl("\033]pbgfxack=1\007");   // frame reports for pacing (ignored by older firmware)   // game pad along the top (pbgfx=0 at exit restores the keyboard)
 }
@@ -166,30 +180,34 @@ static void flush(void) {
     unsigned char pkt[MAXPKT];
     int y=0;
     while(y<H) {
-        if(!memcmp(fb[y],shown[y],LBYTES)){++y;continue;}
+#define SAME(r) (!memcmp(fb[r],shown[r],LBYTES) && (!grey || !memcmp(gfb[r],gshown[r],LBYTES)))
+        if(SAME(y)){++y;continue;}
         int lo=LBYTES,hi=-1,y1=y;
-        while(y1<H && memcmp(fb[y1],shown[y1],LBYTES)) {
+        while(y1<H && !SAME(y1)) {
             const unsigned char *f=(const unsigned char*)fb[y1], *o=(const unsigned char*)shown[y1];
+            const unsigned char *gf=grey?(const unsigned char*)gfb[y1]:f, *go=grey?(const unsigned char*)gshown[y1]:o;
             int l=0,h=LBYTES-1;
-            while(f[l]==o[l])++l;
-            while(f[h]==o[h])--h;
+            while(f[l]==o[l] && gf[l]==go[l])++l;
+            while(f[h]==o[h] && gf[h]==go[h])--h;
             int nlo=l<lo?l:lo, nhi=h>hi?h:hi;
-            if((y1-y+1)*(nhi-nlo+1)>MAXPKT-HDR)break;
+            if((y1-y+1)*(nhi-nlo+1)*(grey?2:1)>MAXPKT-HDR)break;
             lo=nlo;hi=nhi;++y1;
         }
         int nb=hi-lo+1,nc=y1-y,x0=H-y1;
-        pkt[0]=0x1b;pkt[1]='_';pkt[2]='p';pkt[3]='x';
+        pkt[0]=0x1b;pkt[1]='_';pkt[2]='p';pkt[3]=grey?'g':'x';   // 'g': each column's grey bytes follow its own
         pkt[4]=(unsigned char)x0;pkt[5]=(unsigned char)(x0>>8);pkt[6]=(unsigned char)lo;pkt[7]=(unsigned char)nb;
         pkt[8]=(unsigned char)nc;pkt[9]=(unsigned char)(nc>>8);
         unsigned char* p=pkt+HDR;
         for(int r=y1-1;r>=y;--r) {   // ascending columns = descending rows
             memcpy(p,(const unsigned char*)fb[r]+lo,(size_t)nb);p+=nb;
             memcpy(shown[r],fb[r],LBYTES);
+            if(grey){memcpy(p,(const unsigned char*)gfb[r]+lo,(size_t)nb);p+=nb;memcpy(gshown[r],gfb[r],LBYTES);}
         }
-        put(pkt,HDR+(size_t)nc*nb);
-        st_bytes+=HDR+(size_t)nc*nb;
+        put(pkt,(size_t)(p-pkt));
+        st_bytes+=(size_t)(p-pkt);
         y=y1;
     }
+#undef SAME
     ctl("\033]pbsync\007");
 }
 
@@ -226,8 +244,6 @@ static uint8_t trows[4][SW];
 // scaling don't look across its top edge and the dither error doesn't flow into it, so the same status bar always
 // dithers the same way. When its source rows and the tone table are unchanged, last frame's bits are
 // reused instead of converting it again (and its dots don't change on the panel).
-#define SB_SRC 168
-#define SB_OUT (SB_SRC*3)
 static uint8_t sb_src[(SH-SB_SRC)*SW], sb_tone[256];
 static uint32_t sb_bits[PIC_H-SB_OUT][WORDS];
 static int sb_valid;
@@ -287,6 +303,30 @@ static inline __attribute__((always_inline)) void atk_row(const int16_t* P,int k
     }
     e1[-1]=(int16_t)(e1[-1]+qm2+qm1);   // e1 now points one past the row: cell W-1
 }
+// The same to 4 levels (DOOM_GREY=1): black, dark grey, light grey, white at 0, 765, 1530, 2295
+// (x9). bits as above (1 = black side: black or dark grey), gbits 1 = one of the greys.
+static inline __attribute__((always_inline)) void atk_row4(const int16_t* P,int kp,const int16_t* Q,
+        int kq,const int16_t* e0,int16_t* e1,int16_t* e2,uint32_t* bits,uint32_t* gbits) {
+    int r1=0,r2=0,qm1=0,qm2=0;
+    for(int c=0;c<WORDS;++c) {
+        uint32_t acc=0,gacc=0;
+        for(int i=0;i<32;++i) {
+            int v=kp*P[i]+(kq?kq*Q[i]:0)+e0[i]+r1;
+            int lv=(v>=383)+(v>=1148)+(v>=1913);   // 0 black .. 3 white
+            int q=v-765*lv;
+            acc=(acc>>1)|((uint32_t)(lv<=1)<<31);
+            gacc=(gacc>>1)|((uint32_t)(lv==1||lv==2)<<31);
+            q=(q+((q>>31)&7))>>3;
+            r1=r2+q;r2=q;
+            e1[i-1]=(int16_t)(e1[i-1]+qm2+qm1+q);
+            qm2=qm1;qm1=q;
+            e2[i]=(int16_t)q;
+        }
+        bits[c]=acc;gbits[c]=gacc;
+        P+=32;Q+=32;e0+=32;e1+=32;e2+=32;
+    }
+    e1[-1]=(int16_t)(e1[-1]+qm2+qm1);
+}
 // 16 pixels -> 32, each doubled.
 static inline uint32_t widen(uint32_t x) {
     x=(x|(x<<8))&0x00FF00FFu;x=(x|(x<<4))&0x0F0F0F0Fu;
@@ -336,9 +376,13 @@ static void update_overlay(void) {
     }
 }
 // Screen row y of the picture, with the buttons laid over it, into fb.
-static void put_picture_row(const uint32_t* bits,int y) {
+static void put_picture_row(const uint32_t* bits,const uint32_t* gbits,int y) {
     const uint32_t *o=ovl[y/2], *m=ovl_mask[y/2];
     memcpy(fb[y],bits,LBYTES);
+    if(grey) {   // the buttons are black and white: no grey under them
+        memcpy(gfb[y],gbits,LBYTES);
+        for(int c=0;c<OW/32;++c)if(m[c]){gfb[y][2*c]&=~widen(m[c]&0xFFFF);gfb[y][2*c+1]&=~widen(m[c]>>16);}
+    }
     for(int c=0;c<OW/32;++c) {
         if(!m[c])continue;
         fb[y][2*c]  =(fb[y][2*c]  &~widen(m[c]&0xFFFF))|widen(o[c]&0xFFFF);
@@ -350,6 +394,20 @@ static void put_picture_row(const uint32_t* bits,int y) {
 // pattern at full resolution. A table gives, for each palette index, 32 pixels of its pattern, so a
 // source pixel (3 output pixels wide) costs one lookup and a mask rather than 3 comparisons.
 static uint32_t quick_lut[4][256];   // [output row & 3][palette index]: bit set = black
+static uint32_t quick_glut[4][256];  // grey mode: the same for the grey plane
+static inline void quick_row(const uint8_t* s,const uint32_t* L,uint32_t* row) {
+    for(int g=0;g<WORDS/3;++g,s+=32) {
+        row[3*g+0]=(L[s[0]]&0x00000007u)|(L[s[1]]&0x00000038u)|(L[s[2]]&0x000001C0u)|(L[s[3]]&0x00000E00u)
+            |(L[s[4]]&0x00007000u)|(L[s[5]]&0x00038000u)|(L[s[6]]&0x001C0000u)|(L[s[7]]&0x00E00000u)
+            |(L[s[8]]&0x07000000u)|(L[s[9]]&0x38000000u)|(L[s[10]]&0xC0000000u);
+        row[3*g+1]=(L[s[10]]&0x00000001u)|(L[s[11]]&0x0000000Eu)|(L[s[12]]&0x00000070u)|(L[s[13]]&0x00000380u)
+            |(L[s[14]]&0x00001C00u)|(L[s[15]]&0x0000E000u)|(L[s[16]]&0x00070000u)|(L[s[17]]&0x00380000u)
+            |(L[s[18]]&0x01C00000u)|(L[s[19]]&0x0E000000u)|(L[s[20]]&0x70000000u)|(L[s[21]]&0x80000000u);
+        row[3*g+2]=(L[s[21]]&0x00000003u)|(L[s[22]]&0x0000001Cu)|(L[s[23]]&0x000000E0u)|(L[s[24]]&0x00000700u)
+            |(L[s[25]]&0x00003800u)|(L[s[26]]&0x0001C000u)|(L[s[27]]&0x000E0000u)|(L[s[28]]&0x00700000u)
+            |(L[s[29]]&0x03800000u)|(L[s[30]]&0x1C000000u)|(L[s[31]]&0xE0000000u);
+    }
+}
 static void quick_convert(const uint8_t* src) {
     static const uint8_t bayer[4][4]={{0,8,2,10},{12,4,14,6},{3,11,1,9},{15,7,13,5}};
     uint32_t pat[4][17];   // [row][how many of 16 pixels are white]
@@ -360,25 +418,25 @@ static void quick_convert(const uint8_t* src) {
             pat[r][level]=m*0x11111111u;
         }
     for(int c=0;c<256;++c) {
-        int level=(tone[c]*16+127)/255;
-        for(int r=0;r<4;++r)quick_lut[r][c]=pat[r][level];
+        if(!grey) {
+            int level=(tone[c]*16+127)/255;
+            for(int r=0;r<4;++r)quick_lut[r][c]=pat[r][level];
+            continue;
+        }
+        // 4 levels: between level lv and lv+1, the pattern's white cells (not set in pat) go up a level.
+        int sv=tone[c]*3, lv=sv/255, level=((sv-lv*255)*16+127)/255;   // lv 0 black .. 3 white
+        for(int r=0;r<4;++r) {
+            uint32_t up=~pat[r][level];
+            quick_lut[r][c] =lv==0?~0u:lv==1?~up:0u;        // black side: black, or dark grey not raised
+            quick_glut[r][c]=lv==0?up:lv==1?~0u:lv==2?~up:0u;   // grey: raised black, dark, unraised light
+        }
     }
     for(int y=0;y<SB_OUT-CROP;++y) {
         const uint8_t* s=src+((CROP+y)/3)*SW;
-        const uint32_t* L=quick_lut[y&3];
-        uint32_t row[WORDS];
-        for(int g=0;g<WORDS/3;++g,s+=32) {
-            row[3*g+0]=(L[s[0]]&0x00000007u)|(L[s[1]]&0x00000038u)|(L[s[2]]&0x000001C0u)|(L[s[3]]&0x00000E00u)
-                |(L[s[4]]&0x00007000u)|(L[s[5]]&0x00038000u)|(L[s[6]]&0x001C0000u)|(L[s[7]]&0x00E00000u)
-                |(L[s[8]]&0x07000000u)|(L[s[9]]&0x38000000u)|(L[s[10]]&0xC0000000u);
-            row[3*g+1]=(L[s[10]]&0x00000001u)|(L[s[11]]&0x0000000Eu)|(L[s[12]]&0x00000070u)|(L[s[13]]&0x00000380u)
-                |(L[s[14]]&0x00001C00u)|(L[s[15]]&0x0000E000u)|(L[s[16]]&0x00070000u)|(L[s[17]]&0x00380000u)
-                |(L[s[18]]&0x01C00000u)|(L[s[19]]&0x0E000000u)|(L[s[20]]&0x70000000u)|(L[s[21]]&0x80000000u);
-            row[3*g+2]=(L[s[21]]&0x00000003u)|(L[s[22]]&0x0000001Cu)|(L[s[23]]&0x000000E0u)|(L[s[24]]&0x00000700u)
-                |(L[s[25]]&0x00003800u)|(L[s[26]]&0x0001C000u)|(L[s[27]]&0x000E0000u)|(L[s[28]]&0x00700000u)
-                |(L[s[29]]&0x03800000u)|(L[s[30]]&0x1C000000u)|(L[s[31]]&0xE0000000u);
-        }
-        put_picture_row(row,y);
+        uint32_t row[WORDS],grow[WORDS];
+        quick_row(s,quick_lut[y&3],row);
+        if(grey)quick_row(s,quick_glut[y&3],grow);
+        put_picture_row(row,grow,y);
     }
 }
 // Profiling (DOOM_PROFILE=1): time per conversion stage, in game and, at exit, for the last frame
@@ -409,6 +467,7 @@ static void convert(void) {
     int hz_tag[3]={-1,-1,-1};
     static int16_t err_buf[3][W+1];   // [0] of each row: padding for e1[-1]
     static uint32_t bits[WORDS];      // bits of the current output row
+    static uint32_t gbits[WORDS];     // and its grey plane (grey mode)
     update_overlay();
     memset(err_buf,0,sizeof(err_buf));
     for(int i=0;i<4;++i)trow_tag[i]=-1;
@@ -422,7 +481,7 @@ static void convert(void) {
     for(int oy=fast?SB_OUT:CROP;oy<PIC_H;++oy) {
         int j=oy/3, ph=oy%3;
         if(oy>=SB_OUT && sb_same) {   // status bar unchanged: last frame's bits
-            put_picture_row(sb_bits[oy-SB_OUT],oy-CROP);
+            put_picture_row(sb_bits[oy-SB_OUT],grey?sb_gbits[oy-SB_OUT]:NULL,oy-CROP);
             continue;
         }
         if(oy==SB_OUT){memset(err_buf[oy%3],0,sizeof(err_buf[0]));memset(err_buf[(oy+1)%3],0,sizeof(err_buf[0]));}
@@ -435,11 +494,12 @@ static void convert(void) {
         if(hz_tag[b%3]!=b){hz_row(src,b,hz[b%3]);hz_tag[b%3]=b;}
         PROF(P_HZ);
         int16_t *e0=err_buf[oy%3]+1,*e1=err_buf[(oy+1)%3]+1,*e2=err_buf[(oy+2)%3]+1;
-        atk_row(hz[a%3],ka,hz[b%3],kb,e0,e1,e2,bits);
+        if(grey)atk_row4(hz[a%3],ka,hz[b%3],kb,e0,e1,e2,bits,gbits);
+        else atk_row(hz[a%3],ka,hz[b%3],kb,e0,e1,e2,bits);
         memset(e0-1,0,sizeof(err_buf[0]));   // becomes the row two ahead
-        if(oy>=SB_OUT)memcpy(sb_bits[oy-SB_OUT],bits,sizeof(sb_bits[0]));
+        if(oy>=SB_OUT){memcpy(sb_bits[oy-SB_OUT],bits,sizeof(sb_bits[0]));if(grey)memcpy(sb_gbits[oy-SB_OUT],gbits,sizeof(sb_bits[0]));}
         PROF(P_ATK);
-        put_picture_row(bits,oy-CROP);
+        put_picture_row(bits,gbits,oy-CROP);
         PROF(P_PACK);
     }
     if(!sb_same){memcpy(sb_src,src+SB_SRC*SW,sizeof(sb_src));memcpy(sb_tone,tone,sizeof(sb_tone));sb_valid=1;}
