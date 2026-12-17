@@ -173,6 +173,9 @@ userspace() {
     # sand (paperboard/sand): falling-sand toy, full screen. Built like Doom, for the ESP32-S3 core.
     (source "$exp/programs/env.sh" && "$CC" $CFLAGS -O2 -Wall -Wextra "$repo/paperboard/sand/sim.c" \
         "$repo/paperboard/sand/sand.c" -o "$exp/out/programs/sand" -Wl,--gc-sections,-z,stack-size=32768)
+    # pbgb (paperboard/gb): Game Boy emulator on Peanut-GB (MIT, vendored peanut_gb.h), full screen in grey.
+    (source "$exp/programs/env.sh" && "$CC" $CFLAGS -O2 -Wall -Wextra "$repo/paperboard/gb/pbgb.c" \
+        -o "$exp/out/programs/pbgb" -Wl,--gc-sections,-z,stack-size=32768)
     "$base/crosstool-NG/builds/xtensa-esp32s3-linux-uclibcfdpic/bin/xtensa-esp32s3-linux-uclibcfdpic-gcc" \
         -O2 -Wall -Wextra "$repo/paperboard/linux/cpubench.c" -o "$exp/out/programs/cpubench"
     "$base/crosstool-NG/builds/xtensa-esp32s3-linux-uclibcfdpic/bin/xtensa-esp32s3-linux-uclibcfdpic-gcc" \
