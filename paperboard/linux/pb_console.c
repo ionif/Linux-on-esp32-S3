@@ -390,8 +390,10 @@ static esp_err_t e_bus_init(void) {
     gpio_set_level(E_PWR,0);gpio_set_level(E_BST,0);gpio_set_level(E_GDCK,0);gpio_set_level(E_GDSP,0);
     // The i80 bus wants a DC pin the panel doesn't have. PaperBoy passes 49, which doesn't exist on
     // the S3: older ESP-IDF indexes GPIO_PIN_MUX_REG[49] without a range check and writes to a stray
-    // register (suspected boot-loop cause). Use the microSD CS pin, unused until SD support lands.
-    static const int dcs[]={47};
+    // register (suspected boot-loop cause). GPIO2 goes only to the HC1.25 expansion port (PORT.CUSTOM
+    // yellow/white = G1/G2); GPIO47 used to be borrowed here but is the microSD chip select, which
+    // Linux now drives (SPI2 through the GPIO matrix, patches/linux/10-papers3-microsd.patch).
+    static const int dcs[]={2};
     esp_err_t err=ESP_FAIL;
     for(unsigned i=0;i<sizeof(dcs)/sizeof(dcs[0]) && err!=ESP_OK;++i) {
         esp_lcd_i80_bus_config_t bc={

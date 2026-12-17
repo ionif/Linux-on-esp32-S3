@@ -1,0 +1,65 @@
+--- a/arch/xtensa/boot/dts/esp32s3-devkit-c1.dts
++++ b/arch/xtensa/boot/dts/esp32s3-devkit-c1.dts
+@@ -43,8 +43,25 @@
+ 			GPIO_FUNC_IN_SEL(60) 0x3c		/* usb_srp_bvalid_in: fixed '0' */
+ 			GPIO_FUNC_IN_SEL(61) 0x38>;		/* usb_otg_vbusvalid_in: fixed '1' */
+ 	};
++
++	/* FSPIQ (MISO, signal 102) from GPIO40 through the matrix (bit 7 = use the matrix). */
++	sd_in_pins: sd_in_pins {
++		pinctrl-single,pins = <
++			GPIO_FUNC_IN_SEL(102) (40 | 0x80)>;
++	};
+ };
+ 
++&gpio_out_mux {
++	status = "ok";
++	/* FSPI signals (ESP32-S3 gpio_sig_map.h): CLK 101, D 103, CS0 110; output enable from SPI2. */
++	sd_out_pins: sd_out_pins {
++		pinctrl-single,pins = <
++			GPIO_FUNC_OUT_SEL(47) 110
++			GPIO_FUNC_OUT_SEL(39) 101
++			GPIO_FUNC_OUT_SEL(38) 103>;
++	};
++};
++
+ &rtc_iomux {
+ 	status = "ok";
+ 	usb_rtc_pins: usb_rtc_pins {
+@@ -69,6 +86,14 @@
+ 			PIN(12) (FUN_SEL(4) | FUN_DRV_40MA)	/* SCK */
+ 			PIN(13) (FUN_SEL(4) | FUN0_20MA_IE_WPU)>;/* MISO */
+ 	};
++	/* PaperS3 microSD (SPI2 through the GPIO matrix): pins as plain GPIO function, MISO as input. */
++	sd_iomux_pins: sd_iomux_pins {
++		pinctrl-single,pins = <
++			PIN(47) (FUN_SEL(1) | FUN_DRV_20MA)		/* CS */
++			PIN(39) (FUN_SEL(1) | FUN_DRV_20MA)		/* SCK */
++			PIN(38) (FUN_SEL(1) | FUN_DRV_20MA)		/* MOSI */
++			PIN(40) (FUN_SEL(1) | FUN_IE | FUN_WPU)>;	/* MISO */
++	};
+ 	uart0_pins: uart0_pins {
+ 		pinctrl-single,pins = <
+ 			PIN(43) FUN0_20MA			/* U0TXD */
+@@ -92,14 +117,18 @@
+ };
+ 
+ &spi2 {
+-	pinctrl-0 = <&spi2_pins>;
++	/* PaperS3: the microSD slot, CS 47 / SCK 39 / MOSI 38 / MISO 40 through the GPIO matrix
++	 * (GPIO10-13, SPI2's own pins, are e-paper D7/D5/D3/SDCE). Core 0's panel bus uses GPIO2
++	 * as its unused DC pin, not 47. */
++	pinctrl-0 = <&sd_iomux_pins &sd_out_pins &sd_in_pins>;
+ 	pinctrl-names = "default";
+-	/* PaperS3: GPIO10-13 are e-paper D7/D5/D3/SDCE; SD slot is on 47/39/38/40. */
+-	status = "disabled";
++	status = "ok";
+ 
+ 	mmc_spi@0 {
+ 		compatible = "mmc-spi-slot";
+ 		reg = <0>;
++		spi-max-frequency = <20000000>;
++		voltage-ranges = <3300 3300>;
+ 	};
+ };
+ 
