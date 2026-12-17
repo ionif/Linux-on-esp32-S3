@@ -206,6 +206,17 @@ userspace() {
     test "$(git -C "$exp/out/mg24quake-src" rev-parse HEAD)" = "$quake_rev"
     bash "$repo/paperboard/quake/build-quake.sh" "$exp/out/mg24quake-src" "$exp/out/programs/quake"
     cp "$exp/out/mg24quake-src/LICENSE" "$exp/out/programs/mg24quake-LICENSE"
+    # Wolfenstein 3D (Wolf4SDL, GPL-2.0 with USE_GPL) with the Doom panel front end; pinned in
+    # paperboard/wolf/build-wolf.sh. It is C++: a C++ copy of the cross gcc is built once beside the C
+    # one. Not in the image (no flash left): artifacts/sdcard/wolf3d/ goes on the microSD card, with the
+    # shareware data (*.WL1); it runs from RAM, and `games` lists it.
+    bash "$repo/build/build-cxx-toolchain.sh" "$base/crosstool-NG"
+    wolf_rev=$(sed -n 's/^WOLF4SDL_REV=//p' "$repo/paperboard/wolf/build-wolf.sh")
+    clone_locked https://github.com/lazd/Wolf4SDL "$wolf_rev" "$exp/out/wolf4sdl-src"
+    test "$(git -C "$exp/out/wolf4sdl-src" rev-parse HEAD)" = "$wolf_rev"
+    mkdir -p "$work/artifacts/sdcard/wolf3d"
+    bash "$repo/paperboard/wolf/build-wolf.sh" "$exp/out/wolf4sdl-src" "$work/artifacts/sdcard/wolf3d/wolf3d"
+    cp "$exp/out/wolf4sdl-src/license-gpl.txt" "$work/artifacts/sdcard/wolf3d/LICENSE-wolf4sdl.txt"
     python3 "$exp/programs/image-profiles.py" build --profile all --output "$work/artifacts/rootfs.cramfs"
     python3 "$exp/programs/test-cron-image.py" "$work/artifacts/rootfs.cramfs"
     python3 "$exp/programs/test-process-tools.py"
