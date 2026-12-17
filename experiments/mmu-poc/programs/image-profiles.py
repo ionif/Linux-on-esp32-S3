@@ -64,13 +64,18 @@ def pack(selected, output):
     if not base.is_file():
         raise SystemExit('Missing baseline image. Run make-image.sh/compact-image.sh first; see README.')
     sources = [OUT / PACKAGES[n]['source'] for n in selected]
-    sources += [PROGRAMS / name for name in ('busybox-with-netcat', 'process-test', 'programbench', 'jobq', 'dtach')]
+    sources += [PROGRAMS / name for name in ('busybox-with-netcat', 'dtach')]
     missing = [str(p) for p in sources if not p.is_file()]
     if missing:
         raise SystemExit('Missing compiled artifacts (nothing flashed):\n' + '\n'.join(missing))
     with tempfile.TemporaryDirectory(prefix='profile-', dir=PROGRAMS) as tmp:
         tree = Path(tmp) / 'tree'
         run(HOST / 'bin/cramfsck', '-x', tree, base)
+        # PaperS3: the base project's test tools are not used here; dropped for room (Quake).
+        # Kept: fork-run and libfork (fork itself), etc/profile.d/mmu-poc.sh (no shell history on flash).
+        for path in ('usr/bin/mmu-run', 'usr/bin/mmu-probe', 'usr/bin/mmu-probe-dynamic', 'usr/bin/mmu-tools',
+                     'usr/bin/fork-test', 'usr/bin/fork-test-dynamic', 'usr/bin/atfork-test', 'usr/share/mmu'):
+            remove(tree / path)
         for name, pkg in PACKAGES.items():
             remove(tree / pkg['binary'])
             if name not in selected:
@@ -89,8 +94,6 @@ def pack(selected, output):
             path = tree / 'bin' / name
             remove(path)
             path.symlink_to('busybox')
-        for name in ('process-test', 'programbench', 'jobq'):
-            install(PROGRAMS / name, tree / 'usr/bin' / name)
         install(HERE / 'user-shell', tree / 'usr/bin/user-shell')
         install(HERE / 'set-user-shell.sh', tree / 'usr/sbin/set-user-shell')
         board = REPO / 'new-files/board/espressif/esp32s3'
@@ -130,8 +133,6 @@ def pack(selected, output):
             path = tree / 'usr/bin' / name
             remove(path)
             path.symlink_to('../../bin/busybox')
-        if 'dash' in selected:
-            install(HERE / 'jobq-test.sh', tree / 'usr/share/program-tests/jobq-test.sh', 0o644)
         if set(PACKAGES).issubset(selected):
             install(HERE / 'benchmark-suite.sh', tree / 'usr/share/program-tests/benchmark-suite.sh', 0o644)
         if 'bash' in selected:
