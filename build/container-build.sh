@@ -176,6 +176,9 @@ userspace() {
     # pbgb (paperboard/gb): Game Boy emulator on Peanut-GB (MIT, vendored peanut_gb.h), full screen in grey.
     (source "$exp/programs/env.sh" && "$CC" $CFLAGS -O2 -Wall -Wextra "$repo/paperboard/gb/pbgb.c" \
         -o "$exp/out/programs/pbgb" -Wl,--gc-sections,-z,stack-size=32768)
+    # games (paperboard/linux/games.c): full-screen menu that starts Doom, sand and Game Boy ROMs.
+    (source "$exp/programs/env.sh" && "$CC" $CFLAGS -Os -Wall -Wextra "$repo/paperboard/linux/games.c" \
+        -o "$exp/out/programs/games" -Wl,--gc-sections,-z,stack-size=16384)
     "$base/crosstool-NG/builds/xtensa-esp32s3-linux-uclibcfdpic/bin/xtensa-esp32s3-linux-uclibcfdpic-gcc" \
         -O2 -Wall -Wextra "$repo/paperboard/linux/cpubench.c" -o "$exp/out/programs/cpubench"
     "$base/crosstool-NG/builds/xtensa-esp32s3-linux-uclibcfdpic/bin/xtensa-esp32s3-linux-uclibcfdpic-gcc" \

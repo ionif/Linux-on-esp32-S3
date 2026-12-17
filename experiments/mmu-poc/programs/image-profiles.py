@@ -112,6 +112,7 @@ def pack(selected, output):
         install(PROGRAMS / 'greytest', tree / 'usr/bin/greytest')   # 4-level grey test (pbgrey)
         install(PROGRAMS / 'sand', tree / 'usr/bin/sand')   # falling-sand toy (paperboard/sand)
         install(PROGRAMS / 'pbgb', tree / 'usr/bin/pbgb')   # Game Boy emulator (paperboard/gb, Peanut-GB MIT)
+        install(PROGRAMS / 'games', tree / 'usr/bin/games')   # game menu (paperboard/linux/games.c)
         install(PROGRAMS / 'pbfilm', tree / 'usr/bin/pbfilm')   # film player (paperboard/film)
         install(PROGRAMS / 'cpubench', tree / 'usr/bin/cpubench')
         install(PROGRAMS / 'pooltest', tree / 'usr/bin/pooltest')
