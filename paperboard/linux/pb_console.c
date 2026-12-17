@@ -225,6 +225,13 @@ static volatile int e_grey_hold=1;
 // ESC]pbgreyside=N: scans of the push to white before a grey (1..4 or 6); see pb_grey.h. On the
 // panel (moving square over light grey): 3 left it darker than light grey, 6 almost white.
 static volatile int e_grey_side=4;
+// ESC]pbrowus=N: in grey mode, latch row r of every scan at a fixed time, N us apart, and start scans
+// a fixed period apart (0 = off). Each row holds its drive until the next scan reaches it, so the drive
+// time is the scan period. Unpaced, scans took 10.9-13.7 ms with the same 140 rows busy (Linux drawing
+// the moving square at the same time): a 1-scan grey push varied ~25%, and the square's path came out
+// in stripes of different greys.
+static volatile int e_row_us=26;
+static uint32_t e_pace_next;            // engine task: cycle count at which the next scan starts
 // The planes and row geometry the engine draws from: eT/eC/eM/eP and the 432-column window normally,
 // the full-screen planes while pbgfx=3 is on. Only the engine task switches them, between frames;
 // the terminal keeps drawing into eT (with E_SW) either way.
@@ -813,7 +820,18 @@ static bool e_frame(void) {   // returns whether any row carried a real change
         req_refresh=false;
         if(e_pix){e_pix_all=true;for(int r=0;r<E_WROWS;++r)e_rowcnt[r]=1;}
     }
+    const uint32_t tpu=esp_rom_get_cpu_ticks_per_us()?esp_rom_get_cpu_ticks_per_us():240;
+    const uint32_t pace=(e_grey && e_pix && e_row_us>0)?(uint32_t)e_row_us*tpu:0;
+    if(pace) {   // start scans a fixed period apart: rows + 2 ms for the gate start and the extra rows
+        const uint32_t period=pace*E_WROWS+2000u*tpu;
+        int32_t early=(int32_t)(e_pace_next-esp_cpu_get_cycle_count());
+        if(early>0 && (uint32_t)early<=period)while((int32_t)(esp_cpu_get_cycle_count()-e_pace_next)<0){}
+        else e_pace_next=esp_cpu_get_cycle_count();   // late or idle: start the schedule again from now
+        e_pace_next+=period;
+    }
     e_frame_start();
+    const uint32_t pace0=esp_cpu_get_cycle_count();
+#define E_PACE(r) do{if(pace){uint32_t due=pace0+(uint32_t)(r)*pace;while((int32_t)(esp_cpu_get_cycle_count()-due)<0){}}}while(0)
     for(int r=0;r<E_WROWS;++r) {
         if(e_dirty[r]) {
             // A tidy pass part-way through (its first half pushes the opposite way) must not be cut off:
@@ -826,7 +844,7 @@ static bool e_frame(void) {   // returns whether any row carried a real change
         }
         int px=(e_rot&1)?(E_WROWS-1-r):r;
         bool kb=kb_row_active(px);
-        if(!e_rowcnt[r] && !e_tidycnt[r] && !kb){e_send(e_zero);continue;}
+        if(!e_rowcnt[r] && !e_tidycnt[r] && !kb){E_PACE(r);e_send(e_zero);continue;}
         uint8_t* b=e_buf[k];
         if(e_rowcnt[r] && e_pix) {e_rowcnt[r]=(e_grey?e_row_pix_grey:e_row_pix)(r,b+e_col0/4,e_pix_even)?1:0;changed=true;}
         else if(e_rowcnt[r]) {
@@ -841,8 +859,10 @@ static bool e_frame(void) {   // returns whether any row carried a real change
         }
         else memset(b+e_col0/4,0,(size_t)p_wcols/4);
         if(kb_enabled) {if(kb)kb_row(px,b+E_WCOLS/4);else memset(b+E_WCOLS/4,0,KB_H/4);}
+        E_PACE(r);
         e_send(b);k^=1;++rows;
     }
+#undef E_PACE
     e_frame_end();
     if(!e_pix_even && ++e_pix_pair>=e_gfx_hold)e_pix_pair=0;
     e_pix_even=!e_pix_even;
@@ -1447,7 +1467,7 @@ static void pb_mem_line(char* out,size_t n) {
             if(e_rowcnt[r])++rows;
             for(int w=0;w<p_sw;++w){act+=__builtin_popcount(pM[r*p_sw+w]|pP[r*p_sw+w]);grey+=__builtin_popcount(pGC[r*p_sw+w]);}
         }
-        int l4=snprintf(out+len,n-len,"[grey] pushing %u px, grey %u px, active rows %u, push %d scans, wait %d, side %d, gfxhold %d\r\n",act,grey,rows,e_grey,e_grey_hold,e_grey_side,e_gfx_hold);
+        int l4=snprintf(out+len,n-len,"[grey] pushing %u px, grey %u px, active rows %u, push %d scans, wait %d, side %d, gfxhold %d, row %d us\r\n",act,grey,rows,e_grey,e_grey_hold,e_grey_side,e_gfx_hold,e_row_us);
         if(l4>0 && (size_t)(len+l4)<n)len+=l4;
     }
     if(e_on){uint32_t tpu=esp_rom_get_cpu_ticks_per_us();if(!tpu)tpu=240;   // cycle count -> us
@@ -1511,6 +1531,7 @@ static bool pb_control(const uint8_t* d,size_t n) {
     else if(m>4 && !memcmp(p,"gfx=",4))pb_gfx(pb_num(d,8,n-1));
     else if(m==4 && !memcmp(p,"sync",4))pb_gfx_sync();
     else if(m>7 && !memcmp(p,"gfxpix=",7))e_pix_wanted=pb_num(d,11,n-1);
+    else if(m>6 && !memcmp(p,"rowus=",6)){int v=pb_num(d,10,n-1);if(v>=0&&v<=60)e_row_us=v;}
     else if(m>9 && !memcmp(p,"greyside=",9)){int v=pb_num(d,13,n-1);if(v>=1&&v<=6&&v!=5)e_grey_side=v;}
     else if(m>9 && !memcmp(p,"greyhold=",9)){int v=pb_num(d,13,n-1);if(v>=0&&v<=2)e_grey_hold=v;}
     else if(m>5 && !memcmp(p,"grey=",5)){if(e_gfx){int v=pb_num(d,9,n-1);req_grey=v<0?0:v>3?3:v;if(e_task)xTaskNotifyGive(e_task);
