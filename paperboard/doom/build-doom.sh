@@ -23,7 +23,10 @@ objs="dummy am_map doomdef doomstat dstrings d_event d_items d_iwad d_loop d_mai
  p_map p_maputl p_mobj p_plats p_pspr p_saveg p_setup p_sight p_spec p_switch p_telept p_tick p_user r_bsp
  r_data r_draw r_main r_plane r_segs r_sky r_things sha1 sounds statdump st_lib st_stuff s_sound tables v_video
  wi_stuff w_checksum w_file w_main w_wad z_zone w_file_stdc i_input i_video doomgeneric"
-flags="$CFLAGS -DNORMALUNIX -DLINUX -D_DEFAULT_SOURCE -DCMAP256 -DDOOMGENERIC_RESX=320 -DDOOMGENERIC_RESY=200 -w"
+# PB_ZONE_SMALL, PB_ZONE_FIRST, PB_SMALL_FB: few and late 64 KB blocks, so that Doom starts after other
+# games have broken up the memory.
+small="-DPB_ZONE_SMALL -DPB_ZONE_FIRST=252 -DPB_SMALL_FB"
+flags="$CFLAGS $small -DNORMALUNIX -DLINUX -D_DEFAULT_SOURCE -DCMAP256 -DDOOMGENERIC_RESX=320 -DDOOMGENERIC_RESY=200 -w"
 obj=$(mktemp -d)
 trap 'rm -rf "$obj"' EXIT
 export CC flags d obj

@@ -52,7 +52,7 @@ index 53ab2c9..86299c7 100644
  byte *I_ZoneBase (int *size)
  {
      byte *zonemem;
-@@ -142,6 +172,38 @@ byte *I_ZoneBase (int *size)
+@@ -142,6 +172,43 @@ byte *I_ZoneBase (int *size)
      // Specify the heap size, in MiB (default 16).
      //
  
@@ -75,6 +75,11 @@ index 53ab2c9..86299c7 100644
 +            int s = sizes[i] * 1024;
 +            if (s > want - total + 60 * 1024)
 +                continue;
++#ifdef PB_ZONE_FIRST
++            // The first chunk is taken before anything else: leave blocks for the buffers after it.
++            if (total == 0 && s > PB_ZONE_FIRST * 1024)
++                continue;
++#endif
 +            zonemem = malloc(s);
 +            if (zonemem != NULL)
 +            {
