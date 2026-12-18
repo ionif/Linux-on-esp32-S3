@@ -1,0 +1,82 @@
+--- a/drivers/mtd/chips/map_esp32.c
++++ b/drivers/mtd/chips/map_esp32.c
+@@ -6,6 +6,7 @@
+ #include <linux/init.h>
+ #include <linux/kernel.h>
+ #include <linux/module.h>
++#include <linux/mutex.h>
+ #include <linux/mtd/map.h>
+ #include <linux/mtd/mtd.h>
+ #include <linux/mtd/partitions.h>
+@@ -53,6 +54,7 @@
+ 	u32 ipc_addr;
+ 	struct map_info *map;
+ 	struct esp32_ipc_flash_cmd *cmd;
++	struct mutex lock;	/* one request at a time: every partition shares cmd */
+ 	struct completion *completion;
+ };
+ 
+@@ -217,33 +219,41 @@
+ 	return cmd->result ? -EINVAL : 0;
+ }
+ 
+-static int esp32_ipc_flash_erase(struct esp32_ipc_flash *hw, u32 off, u32 size)
++/*
++ * All partitions send their requests through the one hw->cmd. With CONFIG_PREEMPT a second task
++ * (another file system's garbage collector, a writer) can run between filling it in and parking in
++ * esp32_ipc_flash_io_iram(); it must not touch a request core 0 is already working on.
++ */
++static int esp32_ipc_flash_request(struct esp32_ipc_flash *hw, u32 code, u32 off,
++				   u32 size, void *data)
+ {
+-	hw->cmd->code = ESP_IPC_FLASH_CMD_ERASE;
++	int ret;
++
++	mutex_lock(&hw->lock);
++	hw->cmd->code = code;
+ 	hw->cmd->addr = off;
+ 	hw->cmd->size = size;
+-	hw->cmd->data = NULL;
+-	return esp32_ipc_flash_io(hw, hw->cmd);
++	hw->cmd->data = data;
++	ret = esp32_ipc_flash_io(hw, hw->cmd);
++	mutex_unlock(&hw->lock);
++	return ret;
+ }
+ 
++static int esp32_ipc_flash_erase(struct esp32_ipc_flash *hw, u32 off, u32 size)
++{
++	return esp32_ipc_flash_request(hw, ESP_IPC_FLASH_CMD_ERASE, off, size, NULL);
++}
++
+ static int esp32_ipc_flash_read(struct esp32_ipc_flash *hw, u32 off, u32 size,
+ 				void *data)
+ {
+-	hw->cmd->code = ESP_IPC_FLASH_CMD_READ;
+-	hw->cmd->addr = off;
+-	hw->cmd->size = size;
+-	hw->cmd->data = data;
+-	return esp32_ipc_flash_io(hw, hw->cmd);
++	return esp32_ipc_flash_request(hw, ESP_IPC_FLASH_CMD_READ, off, size, data);
+ }
+ 
+ static int esp32_ipc_flash_write(struct esp32_ipc_flash *hw, u32 off, u32 size,
+ 				 const void *data)
+ {
+-	hw->cmd->code = ESP_IPC_FLASH_CMD_WRITE;
+-	hw->cmd->addr = off;
+-	hw->cmd->size = size;
+-	hw->cmd->data = (void *)data;
+-	return esp32_ipc_flash_io(hw, hw->cmd);
++	return esp32_ipc_flash_request(hw, ESP_IPC_FLASH_CMD_WRITE, off, size, (void *)data);
+ }
+ 
+ static int esp32_ipc_flash_rx(void *p, void *data)
+@@ -265,6 +275,7 @@
+ 	if (!hw)
+ 		return -ENOMEM;
+ 	platform_set_drvdata(pdev, hw);
++	mutex_init(&hw->lock);
+ 
+ 	init_completion(&completion);
+ 	hw->completion = &completion;
