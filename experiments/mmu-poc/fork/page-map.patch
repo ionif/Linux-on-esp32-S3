@@ -1,0 +1,270 @@
+diff -ruN a/include/linux/pageblock-flags.h b/include/linux/pageblock-flags.h
+--- a/include/linux/pageblock-flags.h	2026-12-18 16:14:45.159240961 +0000
++++ b/include/linux/pageblock-flags.h	2026-12-18 16:14:45.176431753 +0000
+@@ -51,8 +51,11 @@
+ 
+ #else /* CONFIG_TRANSPARENT_HUGEPAGE */
+ 
+-/* If huge pages are not used, group by MAX_ORDER_NR_PAGES */
+-#define pageblock_order		MAX_PAGE_ORDER
++/*
++ * PaperS3: group by 64 KB, the ESP32-S3 MMU's page: what a big program is put together from. With
++ * MAX_PAGE_ORDER (4 MB) blocks an 8 MB machine has too few, and the kernel turns grouping off.
++ */
++#define pageblock_order		MIN_T(unsigned int, 16 - PAGE_SHIFT, MAX_PAGE_ORDER)
+ 
+ #endif /* CONFIG_HUGETLB_PAGE */
+ 
+diff -ruN a/include/linux/pb_pagemap.h b/include/linux/pb_pagemap.h
+--- a/include/linux/pb_pagemap.h	1970-01-01 00:00:00.000000000 +0000
++++ b/include/linux/pb_pagemap.h	2026-12-18 16:14:45.180110503 +0000
+@@ -0,0 +1,10 @@
++/* SPDX-License-Identifier: GPL-2.0 */
++/* Who owns each page: /proc/pb_pagemap (mm/pb_pagemap.c, PaperS3) */
++#ifndef _LINUX_PB_PAGEMAP_H
++#define _LINUX_PB_PAGEMAP_H
++#include <linux/types.h>
++struct page;
++extern bool pb_user_movable;
++void pb_pagemap_alloc(struct page *page, unsigned int order);
++void pb_pagemap_free(struct page *page, unsigned int order);
++#endif
+diff -ruN a/mm/Makefile b/mm/Makefile
+--- a/mm/Makefile	2026-12-18 16:14:45.160254044 +0000
++++ b/mm/Makefile	2026-12-18 16:14:45.177398961 +0000
+@@ -33,7 +33,7 @@
+ 
+ CFLAGS_init-mm.o += -Wno-override-init
+ 
+-mmu-y			:= nommu.o
++mmu-y			:= nommu.o pb_pagemap.o
+ mmu-$(CONFIG_MMU)	:= highmem.o memory.o mincore.o \
+ 			   mlock.o mmap.o mmu_gather.o mprotect.o mremap.o \
+ 			   msync.o page_vma_mapped.o pagewalk.o \
+diff -ruN a/mm/nommu.c b/mm/nommu.c
+--- a/mm/nommu.c	2026-12-18 16:14:45.161329503 +0000
++++ b/mm/nommu.c	2026-12-18 16:14:45.178309128 +0000
+@@ -18,6 +18,7 @@
+ 
+ #include <linux/export.h>
+ #include <linux/mm.h>
++#include <linux/pb_pagemap.h>
+ #include <linux/sched/mm.h>
+ #include <linux/mman.h>
+ #include <linux/sizes.h>
+@@ -993,6 +994,7 @@
+ 	pool_fallback = pool_ok && len > esp32_pagepool_fallback_len();
+ 	if (!base)
+ 		base = alloc_pages_exact(total << PAGE_SHIFT, GFP_KERNEL |
++					 (pb_user_movable ? __GFP_MOVABLE : 0) |
+ 					 (pool_fallback ? __GFP_NOWARN | __GFP_NORETRY : 0));
+ 	if (!base && pool_fallback)
+ 		base = esp32_pagepool_alloc(len, &pool_top);
+diff -ruN a/mm/page_alloc.c b/mm/page_alloc.c
+--- a/mm/page_alloc.c	2026-12-18 16:14:45.162343336 +0000
++++ b/mm/page_alloc.c	2026-12-18 16:14:45.179225336 +0000
+@@ -46,6 +46,7 @@
+ #include <linux/migrate.h>
+ #include <linux/sched/mm.h>
+ #include <linux/page_owner.h>
++#include <linux/pb_pagemap.h>
+ #include <linux/page_table_check.h>
+ #include <linux/memcontrol.h>
+ #include <linux/ftrace.h>
+@@ -1099,6 +1100,7 @@
+ 	page_cpupid_reset_last(page);
+ 	page->flags &= ~PAGE_FLAGS_CHECK_AT_PREP;
+ 	reset_page_owner(page, order);
++	pb_pagemap_free(page, order);
+ 	page_table_check_free(page, order);
+ 	pgalloc_tag_sub(page, 1 << order);
+ 
+@@ -1498,6 +1500,7 @@
+ 		kernel_init_pages(page, 1 << order);
+ 
+ 	set_page_owner(page, order, gfp_flags);
++	pb_pagemap_alloc(page, order);
+ 	page_table_check_alloc(page, order);
+ 	pgalloc_tag_add(page, current, 1 << order);
+ }
+diff -ruN a/mm/pb_pagemap.c b/mm/pb_pagemap.c
+--- a/mm/pb_pagemap.c	1970-01-01 00:00:00.000000000 +0000
++++ b/mm/pb_pagemap.c	2026-12-18 16:14:45.181012669 +0000
+@@ -0,0 +1,177 @@
++// SPDX-License-Identifier: GPL-2.0
++/*
++ * pb_pagemap - who owns each 4 KB page (PaperS3)
++ *
++ * The ESP32-S3 can only remap whole 64 KB blocks, so one small long-lived allocation makes a block
++ * useless for a big program. /proc/pb_pagemap lists every allocation with its owner; 16 bytes a page
++ * (32 KB), where CONFIG_PAGE_OWNER needs well over 100 KB.
++ *
++ *   read:  "PFN ORDER KIND BLOCKTYPE OWNER PID SECONDS [detail]", one line per allocation or free block
++ *          KIND: F free, S slab (detail: cache), C file cache (detail: inode), P other, R reserved,
++ *          - not recorded (boot memory, or on a per-CPU free list)
++ *   write: bit 0: group allocations by type, per 64 KB block (default 1)
++ *          bit 1: count program memory as movable, apart from the kernel's own (default 1). Nothing is
++ *          ever moved (no MMU); the type only decides which blocks an allocation goes to.
++ */
++#include <linux/mm.h>
++#include <linux/init.h>
++#include <linux/jiffies.h>
++#include <linux/pagemap.h>
++#include <linux/page-isolation.h>
++#include <linux/pb_pagemap.h>
++#include <linux/proc_fs.h>
++#include <linux/sched.h>
++#include <linux/seq_file.h>
++#include <linux/uaccess.h>
++#include "internal.h"
++#include "slab.h"
++
++#define PB_PAGES 2048		/* 8 MB, all of Linux's memory */
++
++struct pb_rec {
++	char comm[8];
++	u16 pid;
++	u8 order;
++	u8 used;		/* 1: allocated, 2: by an interrupt */
++	u32 when;
++};
++static struct pb_rec recs[PB_PAGES];
++
++bool pb_user_movable __read_mostly = true;
++
++void pb_pagemap_alloc(struct page *page, unsigned int order)
++{
++	unsigned long i = page_to_pfn(page) - ARCH_PFN_OFFSET, n = 1UL << order;
++	struct pb_rec r = { .order = order, .used = in_interrupt() ? 2 : 1, .when = jiffies };
++
++	if (i >= PB_PAGES || n > PB_PAGES - i)
++		return;
++	memcpy(r.comm, current->comm, sizeof(r.comm));
++	r.pid = current->pid;
++	while (n--)
++		recs[i++] = r;
++}
++
++void pb_pagemap_free(struct page *page, unsigned int order)
++{
++	unsigned long i = page_to_pfn(page) - ARCH_PFN_OFFSET, n = 1UL << order;
++
++	if (i >= PB_PAGES || n > PB_PAGES - i)
++		return;
++	while (n--)
++		recs[i++].used = 0;
++}
++
++static void *pm_start(struct seq_file *m, loff_t *pos)
++{
++	return *pos < PB_PAGES ? (void *)(unsigned long)(*pos + 1) : NULL;
++}
++
++/* *pos is a page; pm_show leaves the size of what it printed in m->private */
++static void *pm_next(struct seq_file *m, void *v, loff_t *pos)
++{
++	*pos += (unsigned long)m->private;
++	return pm_start(m, pos);
++}
++
++static void pm_stop(struct seq_file *m, void *v)
++{
++}
++
++static int pm_show(struct seq_file *m, void *v)
++{
++	unsigned long i = (unsigned long)v - 1, pfn = ARCH_PFN_OFFSET + i, n = 1, flags, ino = 0;
++	struct pb_rec r = recs[i];
++	const char *cache = NULL;
++	unsigned int order = 0;
++	struct page *page;
++	int type = -1;
++	char kind;
++
++	if (!pfn_valid(pfn)) {
++		m->private = (void *)1UL;
++		return 0;
++	}
++	page = pfn_to_page(pfn);
++	local_irq_save(flags);		/* one CPU: nothing changes while we look */
++	r = recs[i];
++	if (PageReserved(page)) {
++		kind = 'R';
++	} else {
++		type = get_pageblock_migratetype(page);
++		if (PageBuddy(page)) {
++			kind = 'F';
++			order = buddy_order(page);
++		} else if (!r.used) {
++			kind = '-';
++		} else {
++			struct folio *folio = page_folio(page);
++
++			kind = 'P';
++			if (folio_test_slab(folio)) {
++				struct kmem_cache *s = folio_slab(folio)->slab_cache;
++
++				kind = 'S';
++				cache = s ? s->name : "?";
++			} else if (!folio_test_anon(folio) && page_count(page) && folio->mapping &&
++				   folio_mapping(folio) && folio_mapping(folio)->host) {
++				kind = 'C';
++				ino = folio_mapping(folio)->host->i_ino;
++			}
++			/* A block split later keeps its order: only whole, aligned ones print as one. */
++			if (!(i & ((1UL << r.order) - 1)) && i + (1UL << r.order) <= PB_PAGES) {
++				unsigned long j;
++
++				for (j = 1; j < 1UL << r.order; ++j)
++					if (memcmp(&recs[i + j], &r, sizeof(r)))
++						break;
++				if (j == 1UL << r.order)
++					order = r.order;
++			}
++		}
++	}
++	local_irq_restore(flags);
++	n = 1UL << order;
++	m->private = (void *)n;
++	if (kind == 'F' || kind == 'R' || kind == '-')
++		seq_printf(m, "%lx %u %c %d\n", i, order, kind, type);
++	else
++		seq_printf(m, "%lx %u %c %d %.8s%s %u %lu %s%.0lu\n", i, order, kind, type,
++			   r.comm, r.used == 2 ? "/irq" : "", r.pid,
++			   (unsigned long)(jiffies - r.when) / HZ, cache ? cache : "", ino);
++	return 0;
++}
++
++static const struct seq_operations pm_ops = {
++	.start = pm_start, .next = pm_next, .stop = pm_stop, .show = pm_show,
++};
++
++static int pm_open(struct inode *inode, struct file *file)
++{
++	return seq_open(file, &pm_ops);
++}
++
++static ssize_t pm_write(struct file *file, const char __user *buf, size_t len, loff_t *pos)
++{
++	unsigned int v;
++	int ret = kstrtouint_from_user(buf, len, 0, &v);
++
++	if (ret)
++		return ret;
++	page_group_by_mobility_disabled = !(v & 1);
++	pb_user_movable = v & 2;
++	pr_info("pb_pagemap: grouping %s, program memory %s\n", v & 1 ? "on" : "off",
++		v & 2 ? "apart" : "with the kernel's");
++	return len;
++}
++
++static const struct proc_ops pm_proc_ops = {
++	.proc_open = pm_open, .proc_read = seq_read, .proc_lseek = seq_lseek,
++	.proc_release = seq_release, .proc_write = pm_write,
++};
++
++static int __init pb_pagemap_init(void)
++{
++	return proc_create("pb_pagemap", 0600, NULL, &pm_proc_ops) ? 0 : -ENOMEM;
++}
++late_initcall(pb_pagemap_init);

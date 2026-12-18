@@ -54,6 +54,11 @@ if ! patch -d "$kernel_dir" --force --dry-run -R -p1 < "$task_dir/esp32-flash-lo
     patch -d "$kernel_dir" --forward --batch --dry-run -p1 < "$task_dir/esp32-flash-lock.patch"
     patch -d "$kernel_dir" --forward --batch -p1 < "$task_dir/esp32-flash-lock.patch"
 fi
+# PaperS3: group allocations by type per 64 KB block, and list every page's owner in /proc/pb_pagemap.
+if ! patch -d "$kernel_dir" --force --dry-run -R -p1 < "$task_dir/page-map.patch" >/dev/null 2>&1; then
+    patch -d "$kernel_dir" --forward --batch --dry-run -p1 < "$task_dir/page-map.patch"
+    patch -d "$kernel_dir" --forward --batch -p1 < "$task_dir/page-map.patch"
+fi
 make -C "$kernel_dir" -j"${JOBS:-8}" ARCH=xtensa CROSS_COMPILE="$prefix-" xipImage \
     2>&1 | tee "$experiment_dir/out/kernel-quiet-details.log"
 test "$(wc -c < "$kernel_dir/arch/xtensa/boot/xipImage")" -le "$(part_size linux)"
