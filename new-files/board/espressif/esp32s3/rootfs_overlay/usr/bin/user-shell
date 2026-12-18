@@ -1,16 +1,25 @@
 #!/bin/sh
 # Mirror only root's primary serial login. The child re-enters this wrapper
 # on a PTY; the environment guard prevents recursion and keeps shell preferences.
+
+# The panel program and the shell stay for good. Started while file caches fill the memory, their small
+# pieces land in many 64 KB blocks, and no big program can use those blocks again: drop the caches first.
+pack_memory() {
+    if [ -w /proc/sys/vm/drop_caches ]; then echo 3 > /proc/sys/vm/drop_caches; fi
+}
+
 if [ "$#" -eq 0 ] && [ -t 0 ] && [ -z "${PAPERBOARD_MIRROR_ACTIVE-}" ] &&
    [ ! -e /etc/paperboard-no-mirror ] && [ -c /dev/epd ] &&
    [ -x /usr/bin/epd-shell ] && [ "$(id -u)" = 0 ]; then
     case "$(tty 2>/dev/null)" in
         /dev/ttyS0|/dev/ttyGS*|/dev/ttyACM*|/dev/console)
             export PAPERBOARD_MIRROR_ACTIVE=1
+            pack_memory
             exec /usr/bin/epd-shell /usr/bin/user-shell
             ;;
     esac
 fi
+[ -z "${PAPERBOARD_MIRROR_ACTIVE-}" ] || [ "$#" -ne 0 ] || pack_memory
 pref=
 if [ -n "${HOME-}" ] && [ -r "$HOME/.shell" ]; then
     read -r pref < "$HOME/.shell" 2>/dev/null || pref=
