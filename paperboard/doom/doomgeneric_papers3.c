@@ -65,7 +65,21 @@ static struct termios saved;
 static int raw;
 // A screen row is one portrait column of the panel with its bits in the same order, so packets need
 // no bit transposing.
+#ifdef PB_SMALL_FB
+// For games loaded into RAM (the microSD card): rows in 4 KB pieces, as 64 KB blocks are scarce there.
+static uint32_t *fb[H], *shown[H];
+static void alloc_fb(void) {
+    enum { N=34 };                        // rows to a piece
+    for(int y=0;y<2*H;++y) {
+        uint32_t** r=y<H?&fb[y]:&shown[y-H];
+        *r=y%H%N?r[-1]+WORDS:calloc(N,WORDS*sizeof(uint32_t));
+        if(!*r){fprintf(stderr,"doom: no memory for the picture\n");exit(1);}
+    }
+}
+#else
 static uint32_t fb[H][WORDS], shown[H][WORDS];
+static void alloc_fb(void){}
+#endif
 // DOOM_GREY=1: 4 levels. A second plane, bit set = grey; with fb (1 = black side) a pixel is black
 // (1,0), dark grey (1,1), light grey (0,1) or white (0,0), as the engine's pT/pGT. Allocated only in
 // grey mode, each under 64 KB (one page of the board's page pool).
@@ -138,6 +152,7 @@ static void on_signal(int s){(void)s;restore();_exit(1);}
 
 void DG_Init(void) {
     const char* e;
+    alloc_fb();
     if((e=getenv("DOOM_GAMMA")))gam=atof(e);
     if((e=getenv("DOOM_FRAME_MS")))frame_ms=(unsigned)atoi(e);
     if((e=getenv("DOOM_HOLD_MS")))hold_ms=(unsigned)atoi(e);

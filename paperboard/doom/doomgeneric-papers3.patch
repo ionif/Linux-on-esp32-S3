@@ -1,10 +1,61 @@
---- a/doomgeneric/i_system.c	2026-11-26 10:35:48
-+++ b/doomgeneric/i_system.c	2026-11-26 13:02:21
-@@ -141,6 +141,38 @@
-     //
+diff --git a/doomgeneric/doomgeneric.c b/doomgeneric/doomgeneric.c
+index 881d700..efc3766 100644
+--- a/doomgeneric/doomgeneric.c
++++ b/doomgeneric/doomgeneric.c
+@@ -18,7 +18,7 @@ void doomgeneric_Create(int argc, char **argv)
+ 
+ 	M_FindResponseFile();
+ 
+-	DG_ScreenBuffer = malloc(DOOMGENERIC_RESX * DOOMGENERIC_RESY * 4);
++	DG_ScreenBuffer = malloc(DOOMGENERIC_RESX * DOOMGENERIC_RESY * sizeof(pixel_t));
+ 
+ 	DG_Init();
+ 
+diff --git a/doomgeneric/i_system.c b/doomgeneric/i_system.c
+index 53ab2c9..86299c7 100644
+--- a/doomgeneric/i_system.c
++++ b/doomgeneric/i_system.c
+@@ -130,6 +130,36 @@ static byte *AutoAllocMemory(int *size, int default_ram, int min_ram)
+     return zonemem;
+ }
+ 
++#ifdef PB_ZONE_SMALL
++// PaperS3: with a game loaded in RAM, most of what is left is in pieces under 64 KiB, which I_ZoneBase
++// can't use. This gives the zone those: one 16 or 32 KiB piece per call with room for a block of `need`
++// bytes, only while the kernel keeps some of that size (and everything smaller) for itself. NULL when
++// there are no more.
++#include <sys/mman.h>
++byte *I_ZoneSmall (int need, int *size)
++{
++    static const struct { int order, keep; } kind[] = { { 2, 6 }, { 3, 1 } };
++    unsigned n[4] = { 0, 0, 0, 0 };
++    int i;
++    FILE *f = fopen("/proc/buddyinfo", "r");
++    if (f == NULL)
++        return NULL;
++    i = fscanf(f, "Node %*d, zone %*s %u %u %u %u", &n[0], &n[1], &n[2], &n[3]);
++    fclose(f);
++    for (i = 0; i < 2; ++i)
++    {
++        void *p;
++        if (need > (4096 << kind[i].order) - 128 || (int) n[kind[i].order] <= kind[i].keep)
++            continue;
++        *size = 4096 << kind[i].order;
++        p = mmap(NULL, *size, PROT_READ|PROT_WRITE, MAP_PRIVATE|MAP_ANONYMOUS, -1, 0);
++        if (p != MAP_FAILED)
++            return p;
++    }
++    return NULL;
++}
++#endif
++
+ byte *I_ZoneBase (int *size)
+ {
+     byte *zonemem;
+@@ -142,6 +172,38 @@ byte *I_ZoneBase (int *size)
      // Specify the heap size, in MiB (default 16).
      //
-+
+ 
 +    // PaperS3: -kb <KiB> is the zone total, returned in chunks: Z_Init calls this until it returns
 +    // NULL. No MMU and 8 MB shared with Linux: take the biggest blocks the kernel has (sizes just
 +    // under a power of two, so malloc's header fits the buddy block), down to 60 KiB.
@@ -36,23 +87,63 @@
 +            I_Error("Unable to allocate zone memory (-kb %i)", want / 1024);
 +        return NULL;
 +    }
- 
++
      p = M_CheckParmWithArgs("-mb", 1);
  
---- a/doomgeneric/doomgeneric.c	2026-11-26 10:35:48
-+++ b/doomgeneric/doomgeneric.c	2026-11-26 10:35:48
-@@ -18,7 +18,7 @@
+     if (p > 0)
+diff --git a/doomgeneric/i_system.h b/doomgeneric/i_system.h
+index b65daff..cddc639 100644
+--- a/doomgeneric/i_system.h
++++ b/doomgeneric/i_system.h
+@@ -33,6 +33,7 @@ void I_Init (void);
+ // to get the ammount of memory to malloc
+ // for the zone management.
+ byte*	I_ZoneBase (int *size);
++byte*	I_ZoneSmall (int need, int *size);   // PB_ZONE_SMALL
  
- 	M_FindResponseFile();
+ boolean I_ConsoleStdout(void);
  
--	DG_ScreenBuffer = malloc(DOOMGENERIC_RESX * DOOMGENERIC_RESY * 4);
-+	DG_ScreenBuffer = malloc(DOOMGENERIC_RESX * DOOMGENERIC_RESY * sizeof(pixel_t));
+diff --git a/doomgeneric/i_video.c b/doomgeneric/i_video.c
+index 84bebde..f06ec8f 100644
+--- a/doomgeneric/i_video.c
++++ b/doomgeneric/i_video.c
+@@ -287,7 +287,12 @@ void I_InitGraphics (void)
  
- 	DG_Init();
  
---- a/doomgeneric/z_zone.c	2026-11-26 13:02:05
-+++ b/doomgeneric/z_zone.c	2026-11-26 13:11:39
-@@ -63,8 +63,43 @@
+     /* Allocate screen to draw to */
++#ifdef PB_ZONE_SMALL
++	// PaperS3: the same 320x200 bytes as the front end's picture: draw there, no copy (64 KB less).
++	I_VideoBuffer = (byte*)DG_ScreenBuffer;
++#else
+ 	I_VideoBuffer = (byte*)Z_Malloc (SCREENWIDTH * SCREENHEIGHT, PU_STATIC, NULL);  // For DOOM to draw on
++#endif
+ 
+ 	screenvisible = true;
+ 
+@@ -297,7 +302,9 @@ void I_InitGraphics (void)
+ 
+ void I_ShutdownGraphics (void)
+ {
++#ifndef PB_ZONE_SMALL
+ 	Z_Free (I_VideoBuffer);
++#endif
+ }
+ 
+ void I_StartFrame (void)
+@@ -337,7 +344,7 @@ void I_FinishUpdate (void)
+     line_in  = (unsigned char *) I_VideoBuffer;
+     line_out = (unsigned char *) DG_ScreenBuffer;
+ 
+-    y = SCREENHEIGHT;
++    y = line_in == line_out ? 0 : SCREENHEIGHT;
+ 
+     while (y--)
+     {
+diff --git a/doomgeneric/z_zone.c b/doomgeneric/z_zone.c
+index 16da22b..a169752 100644
+--- a/doomgeneric/z_zone.c
++++ b/doomgeneric/z_zone.c
+@@ -63,6 +63,59 @@ typedef struct
  
  memzone_t*	mainzone;
  
@@ -61,17 +152,19 @@
 +// memzone_t; Z_Malloc tries them in turn, Z_Free finds a block's chunk by address. Z_Init takes
 +// one chunk; Z_Malloc adds one only when every chunk is full, so Doom's ordinary mallocs (WAD
 +// directory, file buffers) made before then still find memory.
++#ifdef PB_ZONE_SMALL
++#define MAXZONES 96
++#else
 +#define MAXZONES 32
++#endif
 +static memzone_t* zones[MAXZONES];
 +static int nzones;
- 
++
 +void Z_ClearZone (memzone_t* zone);
- 
-+static int Z_Grow (void)
++
++static int Z_Add (byte* base, int size)
 +{
-+    int size;
-+    byte* base;
-+    if (nzones == MAXZONES || (base = I_ZoneBase (&size)) == NULL)
++    if (base == NULL)
 +        return 0;
 +    zones[nzones] = (memzone_t *) base;
 +    zones[nzones]->size = size;
@@ -80,6 +173,22 @@
 +    printf ("zone: +%i KiB (%i chunks)\n", size / 1024, nzones);
 +    return 1;
 +}
++
++static int Z_Grow (void)
++{
++    int size;
++    byte* base = nzones < MAXZONES ? I_ZoneBase (&size) : NULL;
++    return Z_Add (base, size);
++}
++
++#ifdef PB_ZONE_SMALL
++static int Z_GrowSmall (int need)
++{
++    int size;
++    byte* base = nzones < MAXZONES ? I_ZoneSmall (need, &size) : NULL;
++    return Z_Add (base, size);
++}
++#endif
 +
 +static memzone_t* Z_ZoneOf (void* p)
 +{
@@ -91,12 +200,10 @@
 +    return NULL;
 +}
 +
-+
-+
+ 
+ 
  //
- // Z_ClearZone
- //
-@@ -96,27 +131,9 @@
+@@ -96,27 +149,9 @@ void Z_ClearZone (memzone_t* zone)
  //
  void Z_Init (void)
  {
@@ -127,7 +234,7 @@
  }
  
  
-@@ -128,10 +145,13 @@
+@@ -128,10 +163,13 @@ void Z_Free (void* ptr)
      memblock_t*		block;
      memblock_t*		other;
  	
@@ -141,7 +248,7 @@
  		
      if (block->tag != PU_FREE && block->user != NULL)
      {
-@@ -153,8 +173,8 @@
+@@ -153,8 +191,8 @@ void Z_Free (void* ptr)
          other->next = block->next;
          other->next->prev = other;
  
@@ -152,7 +259,7 @@
  
          block = other;
      }
-@@ -167,8 +187,8 @@
+@@ -167,8 +205,8 @@ void Z_Free (void* ptr)
          block->next = other->next;
          block->next->prev = block;
  
@@ -163,7 +270,7 @@
      }
  }
  
-@@ -181,12 +201,40 @@
+@@ -181,11 +219,65 @@ void Z_Free (void* ptr)
  #define MINFRAGMENT		64
  
  
@@ -174,10 +281,36 @@
  ( int		size,
    int		tag,
    void*		user )
- {
++{
 +    static int last;
 +    int i;
 +    void* result;
++
++#ifdef PB_ZONE_SMALL
++    // Small blocks go to the small pieces (I_ZoneSmall) first, which keeps the big chunks for what
++    // only fits there (64 KB pictures, a level's lines).
++    static int last_small;
++    if (size <= 31*1024)
++    {
++        for (;;)
++        {
++            for (i = 0; i < nzones; ++i)
++            {
++                int z = (last_small + i) % nzones;
++                if (zones[z]->size > 32*1024)
++                    continue;
++                result = Z_MallocIn (zones[z], size, tag, user);
++                if (result != NULL)
++                {
++                    last_small = z;
++                    return result;
++                }
++            }
++            if (!Z_GrowSmall (size))
++                break;
++        }
++    }
++#endif
 +
 +    // Try the chunk that served the last request first, then the others.
 +    for (;;)
@@ -200,11 +333,10 @@
 +}
 +
 +static void* Z_MallocIn (memzone_t* mainzone, int size, int tag, void* user)
-+{
+ {
      int		extra;
      memblock_t*	start;
-     memblock_t* rover;
-@@ -218,8 +266,8 @@
+@@ -218,8 +310,8 @@ Z_Malloc
      {
          if (rover == start)
          {
@@ -215,7 +347,7 @@
          }
  	
          if (rover->tag != PU_FREE)
-@@ -301,9 +349,11 @@
+@@ -301,9 +393,11 @@ Z_FreeTags
  {
      memblock_t*	block;
      memblock_t*	next;
@@ -230,7 +362,7 @@
  	 block = next)
      {
  	// get link before freeing
-@@ -400,10 +450,12 @@
+@@ -400,10 +494,12 @@ void Z_FileDumpHeap (FILE* f)
  void Z_CheckHeap (void)
  {
      memblock_t*	block;
@@ -246,7 +378,7 @@
  	{
  	    // all blocks have been hit
  	    break;
-@@ -468,10 +520,12 @@
+@@ -468,10 +564,12 @@ int Z_FreeMemory (void)
      memblock_t*		block;
      int			free;
  	
@@ -262,7 +394,7 @@
           block = block->next)
      {
          if (block->tag == PU_FREE || block->tag >= PU_PURGELEVEL)
-@@ -483,6 +537,10 @@
+@@ -483,6 +581,10 @@ int Z_FreeMemory (void)
  
  unsigned int Z_ZoneSize(void)
  {
