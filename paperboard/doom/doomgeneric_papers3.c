@@ -32,6 +32,9 @@
 // Defaults: without -iwad Doom runs in /home/doom (DOOMWADDIR) and finds the IWAD there; the zone is
 // 2048 KiB in all unless -kb or -mb is given (no MMU: -kb takes it in chunks of up to 1 MB; see
 // doomgeneric-papers3.patch).
+#ifdef PB_SMALL_FB
+#include <sys/mman.h>
+#endif
 #include <errno.h>
 #include <fcntl.h>
 #include <math.h>
@@ -68,13 +71,16 @@ static int raw;
 #ifdef PB_SMALL_FB
 // For games loaded into RAM (the microSD card): rows in 4 KB pieces, as 64 KB blocks are scarce there.
 static uint32_t *fb[H], *shown[H];
+static void no_picture(void){fprintf(stderr,"doom: no memory for the picture\n");exit(1);}
+static void alloc_overlay(void);
 static void alloc_fb(void) {
     enum { N=34 };                        // rows to a piece
     for(int y=0;y<2*H;++y) {
         uint32_t** r=y<H?&fb[y]:&shown[y-H];
         *r=y%H%N?r[-1]+WORDS:calloc(N,WORDS*sizeof(uint32_t));
-        if(!*r){fprintf(stderr,"doom: no memory for the picture\n");exit(1);}
+        if(!*r)no_picture();
     }
+    alloc_overlay();
 }
 #else
 static uint32_t fb[H][WORDS], shown[H][WORDS];
@@ -261,8 +267,15 @@ static uint8_t trows[4][SW];
 // scaling don't look across its top edge and the dither error doesn't flow into it, so the same status bar always
 // dithers the same way. When its source rows and the tone table are unchanged, last frame's bits are
 // reused instead of converting it again (and its dots don't change on the panel).
-static uint8_t sb_src[(SH-SB_SRC)*SW], sb_tone[256];
+#define SB_BYTES ((SH-SB_SRC)*SW)
+static uint8_t sb_tone[256];
+#ifdef PB_SMALL_FB
+static uint8_t* sb_src;
+static uint32_t (*sb_bits)[WORDS];
+#else
+static uint8_t sb_src[SB_BYTES];
 static uint32_t sb_bits[PIC_H-SB_OUT][WORDS];
+#endif
 static int sb_valid;
 static int trow_tag[4];
 static const uint8_t* trow(const uint8_t* src,int r) {
@@ -367,7 +380,21 @@ static const struct { char c; unsigned char col[5]; } font[]={   // 5x7, bit 0 =
     {'S',{0x46,0x49,0x49,0x49,0x31}},{'T',{0x01,0x01,0x7f,0x01,0x01}},{'U',{0x3f,0x40,0x40,0x40,0x3f}},
     {'W',{0x3f,0x40,0x38,0x40,0x3f}},{'Y',{0x07,0x08,0x70,0x08,0x07}}};
 // The buttons at half resolution: ovl = their pixels, ovl_mask = where they cover the picture.
+#ifdef PB_SMALL_FB
+static uint32_t (*ovl)[OW/32], (*ovl_mask)[OW/32];
+// Each under 32 KB, mapped on its own (malloc would gather them into a big block).
+static void* piece(size_t n) {
+    void* p=mmap(NULL,n,PROT_READ|PROT_WRITE,MAP_PRIVATE|MAP_ANONYMOUS,-1,0);
+    if(p==MAP_FAILED)no_picture();
+    return p;
+}
+static void alloc_overlay(void) {
+    ovl=piece(OH*sizeof(*ovl));ovl_mask=piece(OH*sizeof(*ovl_mask));
+    sb_src=piece(SB_BYTES);sb_bits=piece((PIC_H-SB_OUT)*sizeof(*sb_bits));
+}
+#else
 static uint32_t ovl[OH][OW/32], ovl_mask[OH][OW/32];
+#endif
 static void ovl_px(int x,int y,int on) {
     if(x<0||x>=OW||y<0||y>=OH)return;
     uint32_t m=1u<<(x&31);
@@ -492,7 +519,7 @@ static void convert(void) {
     int fast=dither_mode==2 || (dither_mode==0 && moving);
     // The status bar is always converted the sharp way (its numbers are unreadable otherwise). While
     // moving it is redone only when its picture changes, not for the small tone changes each frame.
-    int sb_same=sb_valid && !memcmp(src+SB_SRC*SW,sb_src,sizeof(sb_src)) && (fast || !memcmp(tone,sb_tone,sizeof(sb_tone)));
+    int sb_same=sb_valid && !memcmp(src+SB_SRC*SW,sb_src,SB_BYTES) && (fast || !memcmp(tone,sb_tone,sizeof(sb_tone)));
     if(sb_same)++st_sb_reused;
     if(fast){++st_fast;quick_convert(src);}
     for(int oy=fast?SB_OUT:CROP;oy<PIC_H;++oy) {
@@ -519,7 +546,7 @@ static void convert(void) {
         put_picture_row(bits,gbits,oy-CROP);
         PROF(P_PACK);
     }
-    if(!sb_same){memcpy(sb_src,src+SB_SRC*SW,sizeof(sb_src));memcpy(sb_tone,tone,sizeof(sb_tone));sb_valid=1;}
+    if(!sb_same){memcpy(sb_src,src+SB_SRC*SW,SB_BYTES);memcpy(sb_tone,tone,sizeof(sb_tone));sb_valid=1;}
     if(prof){prof_cpu_us+=cpu_us()-c0;++prof_frames;}
 }
 static void print_prof(FILE* f,const char* what) {
