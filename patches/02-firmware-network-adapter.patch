@@ -482,7 +482,7 @@ index e19c62a..09905e8 100644
  
  static uint32_t first_free_mmu = ~0;
  
-@@ -26,6 +27,11 @@ void init_linux_mmap(void)
+@@ -26,10 +27,20 @@
  			abort();
  		}
  	}
@@ -494,6 +494,15 @@ index e19c62a..09905e8 100644
  #ifdef CONFIG_LINUX_PSRAM_8M
  	for (i = 0x100; i < 0x180; ++i) {
  		dst[i] = 0x4000;
+ 	}
++	/* PaperS3: guard page after the 16 MB of flash (0x43000000) = the last flash page again.
++	 * Reading the very end of flash (/home is the last partition) also fetches a little past it;
++	 * an invalid entry there raises a cache error interrupt on core 0, whose panic handler runs
++	 * from flash: the board rebooted on every boot once /home's last block was full. */
++	dst[0x100] = 0xff;
+ 	for (i = 0x180; i < 0x200; ++i) {
+ 		dst[i] = 0x8000 + (i & 0x7f);
+ 	}
 diff --git a/esp_hosted_ng/esp/esp_driver/network_adapter/main/shmem_slave_api.c b/esp_hosted_ng/esp/esp_driver/network_adapter/main/shmem_slave_api.c
 index 0e9780c..2f20263 100644
 --- a/esp_hosted_ng/esp/esp_driver/network_adapter/main/shmem_slave_api.c

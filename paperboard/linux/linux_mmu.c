@@ -5,7 +5,7 @@
 // that table. This service lets Linux stitch scattered 64 KB pool pages into one contiguous range:
 //   - the window is a fixed part of the MMU hole Linux's boot leaves: init_linux_mmap() (core 0)
 //     writes the MMU table directly - entries 0x00-0xff become flash (ESP-IDF's own, then Linux's
-//     XIP kernel/rootfs), 0x100-0x17f stay invalid, 0x180-0x1ff are Linux's 8 MB PSRAM. esp_mm
+//     XIP kernel/rootfs), 0x100 is a guard page (linux_ll_esp32s3.c), 0x101-0x17f stay invalid, 0x180-0x1ff are Linux's 8 MB PSRAM. esp_mm
 //     doesn't know about those writes, so it can't be asked for a window. The pool uses entries
 //     0x110-0x17f (7 MB at 0x3d100000; data bus), clear of mmu-run's 0x100-0x10b, and refuses to
 //     map over an entry that isn't invalid;
