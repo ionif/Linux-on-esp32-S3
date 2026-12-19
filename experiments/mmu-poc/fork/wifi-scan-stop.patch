@@ -1,0 +1,116 @@
+diff -ruN a/drivers/net/wireless/espressif/esp32-ng/esp_cmd.c b/drivers/net/wireless/espressif/esp32-ng/esp_cmd.c
+--- a/drivers/net/wireless/espressif/esp32-ng/esp_cmd.c	2026-12-19 11:51:43.032352551 +0000
++++ b/drivers/net/wireless/espressif/esp32-ng/esp_cmd.c	2026-12-19 11:51:43.059635342 +0000
+@@ -30,6 +30,34 @@
+ 	__le16 cap_info;
+ } __packed;
+ 
++/*
++ * cfg80211 owns priv->request and frees it when the interface goes down or the scan command fails.
++ * The end of a scan (event worker) and the interface's stop can meet: whoever takes the request
++ * reports it, under the lock, and nobody holds it afterwards. cfg80211_scan_done() only queues work.
++ */
++static DEFINE_SPINLOCK(esp_scan_lock);
++
++void esp_scan_finish(struct esp_wifi_device *priv, bool aborted)
++{
++	struct cfg80211_scan_info info = { .aborted = aborted };
++
++	spin_lock_bh(&esp_scan_lock);
++	if (priv->request)
++		cfg80211_scan_done(priv->request, &info);
++	priv->request = NULL;
++	priv->scan_in_progress = false;
++	spin_unlock_bh(&esp_scan_lock);
++}
++
++/* The scan command failed: cfg80211 frees the request itself, so it must not be reported as well. */
++static void esp_scan_forget(struct esp_wifi_device *priv)
++{
++	spin_lock_bh(&esp_scan_lock);
++	priv->request = NULL;
++	priv->scan_in_progress = false;
++	spin_unlock_bh(&esp_scan_lock);
++}
++
+ static struct command_node *get_free_cmd_node(struct esp_adapter *adapter)
+ {
+ 	struct command_node *cmd_node;
+@@ -254,7 +282,7 @@
+ 			ret = decode_common_resp(cmd_node);
+ 
+ 		if (ret)
+-			ESP_MARK_SCAN_DONE(priv, false);
++			esp_scan_forget(priv);
+ 		break;
+ 
+ 	case CMD_INIT_INTERFACE:
+@@ -694,6 +722,9 @@
+ 		break;
+ 
+ 	case EVENT_ASSOC_RX:
++		/* Late: the interface is down, or was disconnected, since the request */
++		if (!netif_running(priv->ndev) || !priv->bss)
++			break;
+ 		process_assoc_event(priv,
+ 				(struct assoc_event *)(skb->data));
+ 		break;
+@@ -704,6 +735,8 @@
+ 		break;
+ 
+ 	case EVENT_AUTH_RX:
++		if (!netif_running(priv->ndev))
++			break;
+ 		process_auth_event(priv, (struct auth_event *)(skb->data));
+ 		break;
+ 
+diff -ruN a/drivers/net/wireless/espressif/esp32-ng/esp_cmd.h b/drivers/net/wireless/espressif/esp32-ng/esp_cmd.h
+--- a/drivers/net/wireless/espressif/esp32-ng/esp_cmd.h	2026-12-19 11:51:43.032760134 +0000
++++ b/drivers/net/wireless/espressif/esp32-ng/esp_cmd.h	2026-12-19 11:51:43.060010509 +0000
+@@ -27,6 +27,7 @@
+ int esp_commands_teardown(struct esp_adapter *adapter);
+ int cmd_init_interface(struct esp_wifi_device *priv);
+ int cmd_deinit_interface(struct esp_wifi_device *priv);
++void esp_scan_finish(struct esp_wifi_device *priv, bool aborted);
+ int process_cmd_resp(struct esp_adapter *adapter, struct sk_buff *skb);
+ int cmd_scan_request(struct esp_wifi_device *priv,
+ 		struct cfg80211_scan_request *request);
+diff -ruN a/drivers/net/wireless/espressif/esp32-ng/esp_kernel_port.h b/drivers/net/wireless/espressif/esp32-ng/esp_kernel_port.h
+--- a/drivers/net/wireless/espressif/esp32-ng/esp_kernel_port.h	2026-12-19 11:51:43.033224509 +0000
++++ b/drivers/net/wireless/espressif/esp32-ng/esp_kernel_port.h	2026-12-19 11:51:43.060387967 +0000
+@@ -125,20 +125,7 @@
+ 
+ #else
+ 
+-    #define ESP_MARK_SCAN_DONE(PrIv, abort) do {                               \
+-									       \
+-	struct cfg80211_scan_info info = {                                     \
+-	    .aborted = abort,                                                  \
+-	};                                                                     \
+-									       \
+-	if (PrIv->request) {                                                   \
+-	    cfg80211_scan_done(PrIv->request, &info);                          \
+-	    PrIv->request = NULL;                                              \
+-	}                                                                      \
+-									       \
+-	PrIv->scan_in_progress = false;                                        \
+-									       \
+-    } while (0);
++    #define ESP_MARK_SCAN_DONE(PrIv, abort) esp_scan_finish(PrIv, abort);
+ 
+ #endif
+ 
+diff -ruN a/drivers/net/wireless/espressif/esp32-ng/main.c b/drivers/net/wireless/espressif/esp32-ng/main.c
+--- a/drivers/net/wireless/espressif/esp32-ng/main.c	2026-12-19 11:51:43.031821342 +0000
++++ b/drivers/net/wireless/espressif/esp32-ng/main.c	2026-12-19 11:51:43.059190634 +0000
+@@ -338,6 +338,10 @@
+ 
+ static int esp_stop(struct net_device *ndev)
+ {
++	struct esp_wifi_device *priv = netdev_priv(ndev);
++
++	/* cfg80211 frees a scan that is still running right after this */
++	ESP_MARK_SCAN_DONE(priv, true);
+ 	return 0;
+ }
+ 

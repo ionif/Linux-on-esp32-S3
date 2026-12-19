@@ -4,6 +4,22 @@ LOG=/var/log/network.log
 
 mkdir -p /run/network
 
+# End these programs and wait until they are gone (twice in a row: one may just be starting another).
+end_all() {
+	clean=0 n=0
+	while [ $clean -lt 2 ] && [ $n -lt 60 ]; do
+		if pidof "$@" >/dev/null; then
+			clean=0
+			if [ $n -lt 40 ]; then killall -q "$@"; else killall -q -9 "$@"; fi
+		else
+			clean=$((clean + 1))
+		fi
+		n=$((n + 1))
+		usleep 100000
+	done
+	[ $clean = 2 ]
+}
+
 case "$1" in
   start)
 	printf "Starting network (background): "
@@ -18,8 +34,13 @@ case "$1" in
 	;;
   stop)
 	printf "Stopping network: "
-	/sbin/ifdown -a
+	# "start" works in the background for some seconds, and ifdown skips an interface that is not
+	# completely up: end that first, and whatever it had started afterwards (80 KB or more each time).
+	end_all ifup
+	/sbin/ifdown -a 2>/dev/null
+	end_all ifup udhcpc wpa_supplicant ntpd
 	[ $? = 0 ] && echo "OK" || echo "FAIL"
+	/sbin/ifconfig espsta0 down 2>/dev/null
 	;;
   restart|reload)
 	"$0" stop

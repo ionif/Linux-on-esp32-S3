@@ -64,6 +64,11 @@ if ! patch -d "$kernel_dir" --force --dry-run -R -p1 < "$task_dir/wifi-cmd-queue
     patch -d "$kernel_dir" --forward --batch --dry-run -p1 < "$task_dir/wifi-cmd-queue.patch"
     patch -d "$kernel_dir" --forward --batch -p1 < "$task_dir/wifi-cmd-queue.patch"
 fi
+# PaperS3: taking Wi-Fi down during a scan left the driver a freed scan request (after wifi-cmd-queue.patch).
+if ! patch -d "$kernel_dir" --force --dry-run -R -p1 < "$task_dir/wifi-scan-stop.patch" >/dev/null 2>&1; then
+    patch -d "$kernel_dir" --forward --batch --dry-run -p1 < "$task_dir/wifi-scan-stop.patch"
+    patch -d "$kernel_dir" --forward --batch -p1 < "$task_dir/wifi-scan-stop.patch"
+fi
 make -C "$kernel_dir" -j"${JOBS:-8}" ARCH=xtensa CROSS_COMPILE="$prefix-" xipImage \
     2>&1 | tee "$experiment_dir/out/kernel-quiet-details.log"
 test "$(wc -c < "$kernel_dir/arch/xtensa/boot/xipImage")" -le "$(part_size linux)"
