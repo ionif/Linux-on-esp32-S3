@@ -59,6 +59,11 @@ if ! patch -d "$kernel_dir" --force --dry-run -R -p1 < "$task_dir/page-map.patch
     patch -d "$kernel_dir" --forward --batch --dry-run -p1 < "$task_dir/page-map.patch"
     patch -d "$kernel_dir" --forward --batch -p1 < "$task_dir/page-map.patch"
 fi
+# PaperS3: the Wi-Fi driver reused commands that were still queued (crash when Wi-Fi stops mid-command).
+if ! patch -d "$kernel_dir" --force --dry-run -R -p1 < "$task_dir/wifi-cmd-queue.patch" >/dev/null 2>&1; then
+    patch -d "$kernel_dir" --forward --batch --dry-run -p1 < "$task_dir/wifi-cmd-queue.patch"
+    patch -d "$kernel_dir" --forward --batch -p1 < "$task_dir/wifi-cmd-queue.patch"
+fi
 make -C "$kernel_dir" -j"${JOBS:-8}" ARCH=xtensa CROSS_COMPILE="$prefix-" xipImage \
     2>&1 | tee "$experiment_dir/out/kernel-quiet-details.log"
 test "$(wc -c < "$kernel_dir/arch/xtensa/boot/xipImage")" -le "$(part_size linux)"

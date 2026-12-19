@@ -1,0 +1,112 @@
+diff -ruN a/drivers/net/wireless/espressif/esp32-ng/esp_cmd.c b/drivers/net/wireless/espressif/esp32-ng/esp_cmd.c
+--- a/drivers/net/wireless/espressif/esp32-ng/esp_cmd.c	2026-12-19 01:30:35.650415131 +0000
++++ b/drivers/net/wireless/espressif/esp32-ng/esp_cmd.c	2026-12-19 01:30:35.668491464 +0000
+@@ -176,6 +176,38 @@
+ }
+ 
+ 
++/*
++ * The waiter is done with its command (answered or timed out): take it off the pending queue if it was
++ * never sent, and let the next one go. It must be in no queue when it is recycled.
++ */
++static void retire_cmd_node(struct esp_adapter *adapter, struct command_node *cmd_node)
++{
++	struct command_node *node;
++	struct sk_buff *unsent = NULL;
++
++	spin_lock_bh(&adapter->cmd_lock);
++	if (adapter->cur_cmd == cmd_node) {
++		adapter->cur_cmd = NULL;
++		adapter->cmd_resp = 0;
++	} else {
++		spin_lock_bh(&adapter->cmd_pending_queue_lock);
++		list_for_each_entry(node, &adapter->cmd_pending_queue, list) {
++			if (node == cmd_node) {
++				list_del(&cmd_node->list);
++				unsent = cmd_node->cmd_skb;
++				cmd_node->cmd_skb = NULL;
++				break;
++			}
++		}
++		spin_unlock_bh(&adapter->cmd_pending_queue_lock);
++	}
++	spin_unlock_bh(&adapter->cmd_lock);
++
++	if (unsent)
++		dev_kfree_skb_any(unsent);
++	queue_work(adapter->cmd_wq, &adapter->cmd_work);
++}
++
+ static int wait_and_decode_cmd_resp(struct esp_wifi_device *priv,
+ 		struct command_node *cmd_node)
+ {
+@@ -194,9 +226,13 @@
+ 
+ 	adapter = priv->adapter;
+ 
+-	/* wait for command response */
+-	ret = wait_event_interruptible_timeout(adapter->wait_for_cmd_resp,
+-			adapter->cmd_resp == cmd_node->cmd_code, COMMAND_RESPONSE_TIMEOUT);
++	/*
++	 * Wait for this command's own response. Not interruptible: a signal (wpa_supplicant being
++	 * stopped) returned early with the command still queued or sent, and recycling it then
++	 * corrupted the queues.
++	 */
++	ret = wait_event_timeout(adapter->wait_for_cmd_resp,
++			READ_ONCE(cmd_node->resp_skb), COMMAND_RESPONSE_TIMEOUT);
+ 
+ 	if (!test_bit(ESP_DRIVER_ACTIVE, &adapter->state_flags))
+ 		return 0;
+@@ -209,10 +245,7 @@
+ 		ret = 0;
+ 	}
+ 
+-	spin_lock_bh(&adapter->cmd_lock);
+-	adapter->cur_cmd = NULL;
+-	adapter->cmd_resp = 0;
+-	spin_unlock_bh(&adapter->cmd_lock);
++	retire_cmd_node(adapter, cmd_node);
+ 
+ 	switch (cmd_node->cmd_code) {
+ 
+@@ -375,9 +408,10 @@
+ 
+ 	if (ret) {
+ 		esp_err("Failed to send command [0x%X]\n", cmd_node->cmd_code);
+-		adapter->cur_cmd = NULL;
++		/* Its waiter times out, then retires and recycles it: doing that here too would
++		 * put it on the free queue twice.
++		 */
+ 		spin_unlock_bh(&adapter->cmd_pending_queue_lock);
+-		recycle_cmd_node(adapter, cmd_node);
+ 		return;
+ 	}
+ 
+@@ -467,19 +501,22 @@
+ 		return -1;
+ 	}
+ 
+-	if (!adapter->cur_cmd) {
++	spin_lock_bh(&adapter->cmd_lock);
++	/* Nobody waits any more, or a late response to an earlier command that timed out */
++	if (!adapter->cur_cmd || adapter->cur_cmd->resp_skb ||
++	    skb->len < sizeof(struct command_header) ||
++	    ((struct command_header *)skb->data)->cmd_code != adapter->cur_cmd->cmd_code) {
++		spin_unlock_bh(&adapter->cmd_lock);
+ 		esp_err("Command response not expected\n");
+ 		dev_kfree_skb_any(skb);
+ 		return -1;
+ 	}
+-
+-	spin_lock_bh(&adapter->cmd_lock);
+-	adapter->cur_cmd->resp_skb = skb;
+ 	adapter->cmd_resp = adapter->cur_cmd->cmd_code;
++	WRITE_ONCE(adapter->cur_cmd->resp_skb, skb);
+ 	spin_unlock_bh(&adapter->cmd_lock);
+ 
+ 
+-	wake_up_interruptible(&adapter->wait_for_cmd_resp);
++	wake_up(&adapter->wait_for_cmd_resp);
+ 	queue_work(adapter->cmd_wq, &adapter->cmd_work);
+ 
+ 	return 0;
