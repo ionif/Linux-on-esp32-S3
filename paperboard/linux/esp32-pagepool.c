@@ -40,12 +40,14 @@
 #include <linux/mutex.h>
 #include <linux/of.h>
 #include <linux/of_reserved_mem.h>
+#include <linux/sched/signal.h>
 #include <linux/spinlock.h>
 #include <linux/platform_device.h>
 #include <linux/slab.h>
 #include <linux/string.h>
 
 #define PP_PAGE		0x10000u
+#define PP_TRIES	16	/* for a block from Linux, each evicting some file cache */
 #define PP_MAX_PAGES	112	/* window slots: core 0's linux_mmu.c, entries 0x110-0x17f */
 #define PP_BATCH	16
 
@@ -122,6 +124,7 @@ struct pagepool {
 	DECLARE_BITMAP(res_used, PP_MAX_PAGES);
 	spinlock_t res_lock;
 	unsigned long res_takes, buddy_takes;	/* pages taken from each */
+	unsigned long late_takes, refused;	/* found only after evicting more cache; not found */
 };
 
 static struct pagepool *pp_global;
@@ -194,7 +197,9 @@ static int pp_cmd(struct pagepool *pp, u32 code, unsigned int slot, struct page 
 /* A 64 KB page: the reserved region first, then a block from Linux's allocator. */
 static struct page *pp_take(struct pagepool *pp)
 {
+	struct page *page;
 	unsigned long i;
+	int tries;
 
 	spin_lock(&pp->res_lock);
 	i = find_first_zero_bit(pp->res_used, pp->res_n);
@@ -206,7 +211,23 @@ static struct page *pp_take(struct pagepool *pp)
 	}
 	pp->buddy_takes++;
 	spin_unlock(&pp->res_lock);
-	return alloc_pages(GFP_KERNEL | __GFP_NOWARN | __GFP_NORETRY, PP_ORDER);
+	/*
+	 * One try evicts only a little of the file cache, often not enough to empty a whole block, and
+	 * loading a program has just filled that cache. Go on for a while before refusing.
+	 */
+	for (tries = 0; tries < PP_TRIES; ++tries) {
+		page = alloc_pages(GFP_KERNEL | __GFP_NOWARN | __GFP_NORETRY, PP_ORDER);
+		if (page) {
+			if (tries)
+				pp->late_takes++;
+			return page;
+		}
+		if (fatal_signal_pending(current))
+			break;
+		cond_resched();
+	}
+	pp->refused++;
+	return NULL;
 }
 
 static void pp_give(struct pagepool *pp, struct page *page)
@@ -496,8 +517,8 @@ static ssize_t pp_read(struct file *file, char __user *buf, size_t count, loff_t
 		      pp->maps, pp->unmaps, pp->failures, nowb,
 		      pp->k_allocs, pp->k_pages * 64, pp->k_fallbacks, pp->injected);
 	n += scnprintf(s + n, sizeof(s) - n,
-		       "reserved region: %u of %u pages used; pages taken: %lu reserved, %lu from Linux\n",
-		       bitmap_weight(pp->res_used, pp->res_n), pp->res_n, pp->res_takes, pp->buddy_takes);
+		       "reserved region: %u of %u pages used; pages taken: %lu reserved, %lu from Linux (%lu late, %lu refused)\n",
+		       bitmap_weight(pp->res_used, pp->res_n), pp->res_n, pp->res_takes, pp->buddy_takes, pp->late_takes, pp->refused);
 	n += scnprintf(s + n, sizeof(s) - n, "per mapping (us):");
 	for (i = 0; i < T_N; ++i)
 		n += scnprintf(s + n, sizeof(s) - n, " %s %llu", t_names[i],
