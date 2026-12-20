@@ -1,0 +1,95 @@
+PaperS3: FPU loads from the instruction bus (constants beside the code of a program run from flash or
+from the microSD card) raise a load/store exception. The kernel emulated only the integer loads, so
+the program got a bus error (Quake's float tables). Emulate LSI, LSIP and LSX as well. LSXP is not
+handled: GCC does not emit it.
+--- a/arch/xtensa/kernel/align.S
++++ b/arch/xtensa/kernel/align.S
+@@ -21,6 +21,7 @@
+ #include <asm/asm-offsets.h>
+ #include <asm/asmmacro.h>
+ #include <asm/processor.h>
++#include <variant/tie.h>
+ 
+ #if XCHAL_UNALIGNED_LOAD_EXCEPTION || defined CONFIG_XTENSA_LOAD_STORE
+ #define LOAD_EXCEPTION_HANDLER
+@@ -142,6 +143,11 @@
+ #define OP1_L16SI	0x9
+ #define OP1_L32AI	0xb
+ 
++#define OP0_LSCI	0x3		/* FPU load/store, immediate offset */
++#define OP1_LSI		0x0
++#define OP1_LSIP	0x8		/* LSI, then add the offset to the base */
++#define INSN_LSX	0x08		/* bits 16..23 of LSX, with op0 == 0 */
++
+ #define OP1_S32I	0x6
+ #define OP1_S16I	0x5
+ #define OP1_S32RI	0xf
+@@ -162,6 +168,57 @@
+ 
+ 	.literal_position
+ #ifdef CONFIG_XTENSA_LOAD_STORE
++#if XCHAL_HAVE_FP && !XCHAL_HAVE_BE
++	/*
++	 * PaperS3: FPU loads (LSI, LSIP, LSX) from the instruction bus, i.e.
++	 * constants beside a program's code. The FPU is on and its registers
++	 * are the faulting task's: with the FPU off the instruction would
++	 * have raised the coprocessor exception instead. Interrupts stay off
++	 * until rfe, so the value goes straight into the register.
++	 *
++	 * LSI/LSIP	iiii iiii rrrr ssss ffff 0011	r: 0 = LSI, 8 = LSIP
++	 * LSX		0000 1000 ffff ssss tttt 0000
++	 */
++.Lfp_load_imm:
++	extui	a5, a4, INSN_OP1, 4
++	extui	a6, a4, INSN_T, 4		# target FPU register
++	beqz	a5, .Lfp_load
++	_beqi	a5, OP1_LSIP, .Lfp_load
++	j	.Linvalid_instruction
++
++.Lfp_load_indexed:
++	extui	a5, a4, 16, 8
++	bnei	a5, INSN_LSX, .Linvalid_instruction
++	extui	a6, a4, INSN_OP1, 4		# target FPU register
++
++.Lfp_load:
++	rsr	a3, cpenable
++	bbci.l	a3, XCHAL_CP_ID_FPU, .Linvalid_instruction
++	extui	a3, a8, 0, 2
++	bnez	a3, .Linvalid_instruction	# LSI needs an aligned address
++	l32i	a3, a8, 0
++	movi	a5, .Lfp_load_table
++	addx8	a5, a6, a5
++	jx	a5
++
++	.align	8
++.Lfp_load_table:
++	.irp	n, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15
++	wfr	f\n, a3;		_j .Lfp_loaded;	.align 8
++	.endr
++
++.Lfp_loaded:
++	addi	a7, a7, 3			# increment PC
++	extui	a5, a4, INSN_OP0, 4
++	bnei	a5, OP0_LSCI, .Lexit		# LSX: done
++	extui	a5, a4, INSN_OP1, 4
++	beqz	a5, .Lexit			# LSI: done
++	extui	a3, a4, 16, 8			# LSIP: base + 4 * imm8 ...
++	addx4	a3, a3, a8
++	srli	a4, a4, 4			# ... to the register in the s field
++	j	.Lload_w
++#endif
++
+ ENTRY(fast_load_store)
+ 
+ 	call0	.Lsave_and_load_instruction
+@@ -172,6 +229,10 @@
+ 
+ #if XCHAL_HAVE_DENSITY
+ 	_beqi	a0, OP0_L32I_N, 1f	# L32I.N, jump
++#endif
++#if XCHAL_HAVE_FP && !XCHAL_HAVE_BE
++	beqi	a0, OP0_LSCI, .Lfp_load_imm
++	beqz	a0, .Lfp_load_indexed
+ #endif
+ 	bnei	a0, OP0_LSAI, .Linvalid_instruction
+ 	/* 'store indicator bit' set, jump */

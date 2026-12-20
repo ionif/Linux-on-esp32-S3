@@ -69,6 +69,13 @@ if ! patch -d "$kernel_dir" --force --dry-run -R -p1 < "$task_dir/wifi-scan-stop
     patch -d "$kernel_dir" --forward --batch --dry-run -p1 < "$task_dir/wifi-scan-stop.patch"
     patch -d "$kernel_dir" --forward --batch -p1 < "$task_dir/wifi-scan-stop.patch"
 fi
+# PaperS3: emulate FPU loads of constants that sit beside the code (bus error before).
+if ! patch -d "$kernel_dir" --force --dry-run -R -p1 < "$task_dir/fpu-load-ibus.patch" >/dev/null 2>&1; then
+    patch -d "$kernel_dir" --forward --batch --dry-run -p1 < "$task_dir/fpu-load-ibus.patch"
+    patch -d "$kernel_dir" --forward --batch -p1 < "$task_dir/fpu-load-ibus.patch"
+fi
+# PaperS3: after a kernel panic, show it for 10 s and restart (0 = stay dead until the button).
+"$kernel_dir/scripts/config" --file "$kernel_dir/.config" --set-val PANIC_TIMEOUT 10
 make -C "$kernel_dir" -j"${JOBS:-8}" ARCH=xtensa CROSS_COMPILE="$prefix-" xipImage \
     2>&1 | tee "$experiment_dir/out/kernel-quiet-details.log"
 test "$(wc -c < "$kernel_dir/arch/xtensa/boot/xipImage")" -le "$(part_size linux)"
