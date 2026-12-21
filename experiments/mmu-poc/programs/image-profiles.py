@@ -129,6 +129,7 @@ def pack(selected, output):
         install(PROGRAMS / 'lichess', tree / 'usr/bin/lichess')   # chess on lichess.org (paperboard/chess)
         install(REPO / 'paperboard/browser/roots.pem', tree / 'usr/share/browse/roots.pem', 0o644)
         install(REPO / 'paperboard/browser/LICENSE_OFL.txt', tree / 'usr/share/licenses/noto-fonts/OFL.txt', 0o644)
+        install(REPO / 'paperboard/browser/img/pngle/LICENSE', tree / 'usr/share/licenses/pngle/LICENSE', 0o644)   # browse's PNG decoder
         install(REPO / 'paperboard/linux/soak.sh', tree / 'usr/bin/soak')
         install(REPO / 'paperboard/linux/poolperf.sh', tree / 'usr/bin/poolperf')
         install(REPO / 'paperboard/linux/download-mode', tree / 'usr/bin/download-mode')

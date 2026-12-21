@@ -10,7 +10,7 @@
 //   browse (no address)           the start page, web, if it is installed
 // Keys: space n j (down/right arrow) next page; b p k (up/left) previous; 0-9 + Enter follow link;
 //       g or / type a URL or search words + Enter (words go to DuckDuckGo lite); h or Backspace back (from the start page's first page: back to it); a bookmark this page
-//       (../common/bookmarks.h); c clean refresh; r reload; q or Ctrl-C quit.
+//       (../common/bookmarks.h); i pictures off/on; c clean refresh; r reload; q or Ctrl-C quit.
 // Environment: BROWSE_CA (CA bundle, default /usr/share/browse/roots.pem: mkroots.py), BROWSE_INSECURE=1 (no TLS checks).
 #define _GNU_SOURCE
 #include "../common/bookmarks.h"
@@ -37,7 +37,7 @@
 //   0x02 id id      end of link id: its number is drawn here
 //   '\n'            line break
 // Link ids are two bytes 0x80|(id>>7), 0x80|(id&127): no NULs or control bytes inside the text.
-enum { B_P, B_H1, B_H2, B_H3, B_LI, B_PRE, B_QUOTE, B_HR, B_DT };
+enum { B_P, B_H1, B_H2, B_H3, B_LI, B_PRE, B_QUOTE, B_HR, B_DT, B_IMG };
 enum { ST_B = 1, ST_I = 2, ST_M = 4, ST_LINK = 8 };
 #define BF_MAIN 1
 #define MAXDOC (3u << 20)
@@ -47,6 +47,8 @@ struct doc {
     char* b; size_t n, cap;           // blocks
     char* lk; size_t ln, lcap;        // raw hrefs, NUL-separated
     uint32_t* loff; int nl, nlcap;
+    char* im; size_t imn, imcap;      // picture sources, NUL-separated
+    uint32_t* ioff; int ni, nicap;
     char title[200];
     char base[1024];                  // <base href>, else the final URL
     int has_main, truncated, plain;
@@ -74,7 +76,18 @@ static int add_link(struct doc* d, const char* href) {
     d->ln += n;
     return d->nl++;
 }
-static void doc_free(struct doc* d) { free(d->b); free(d->lk); free(d->loff); memset(d, 0, sizeof(*d)); }
+static void doc_free(struct doc* d) { free(d->b); free(d->lk); free(d->loff); free(d->im); free(d->ioff); memset(d, 0, sizeof(*d)); }
+#define MAXIMGS 1000
+static int add_img(struct doc* d, const char* src) {
+    if (d->ni >= MAXIMGS) return -1;
+    size_t n = strlen(src) + 1;
+    grow(&d->im, &d->imcap, d->imn + n);
+    memcpy(d->im + d->imn, src, n);
+    if (d->ni == d->nicap) { d->nicap = d->nicap ? d->nicap * 2 : 32; d->ioff = xrealloc(d->ioff, d->nicap * sizeof(uint32_t)); }
+    d->ioff[d->ni] = (uint32_t)d->imn;
+    d->imn += n;
+    return d->ni++;
+}
 
 // ---- streaming HTML reader -----------------------------------------------------------------------
 enum { S_TEXT, S_TAG, S_COMMENT, S_RAW, S_ENT };
@@ -85,7 +98,7 @@ struct parser {
     char ent[12]; int el;
     char raw[12]; int rawn, rawm;      // S_RAW: skip until "</raw"
     char* t; size_t tn, tcap;          // current block's text
-    int type, depth, style, emitted, link, linkvis, space, pre, quote, intitle, titlen;
+    int type, depth, style, emitted, link, linkvis, linkpic, space, pre, quote, intitle, titlen;
     int lists, ol[8], olc[8];
     int cell;                          // inside a table cell: block tags become spaces
     char prefix[24];
@@ -364,22 +377,51 @@ static void handle_tag(struct parser* p) {
     if (!strcmp(name, "a")) {
         if (p->style & ST_LINK) {     // end the open link (also on a new <a>: HTML allows no nesting)
             if (p->linkvis) put_id(p, 2, p->link);
+            else if (p->linkpic) {}   // a linked picture: the picture shows the number
             else if (p->link == p->d->nl - 1) { p->d->nl--; p->d->ln = p->d->loff[p->d->nl]; }   // no text: no number
-            p->style &= ~ST_LINK; p->link = -1; p->linkvis = 0;
+            p->style &= ~ST_LINK; p->link = -1; p->linkvis = 0; p->linkpic = 0;
         }
         char href[1024];
         if (!close && attr(tg, "href", href, sizeof(href)) && href[0] && href[0] != '#' && strncasecmp(href, "javascript:", 11) && strncasecmp(href, "mailto:", 7)) {
             int id = add_link(p->d, href);
-            if (id >= 0) { p->style |= ST_LINK; p->link = id; p->linkvis = 0; }
+            if (id >= 0) { p->style |= ST_LINK; p->link = id; p->linkvis = 0; p->linkpic = 0; }
         }
         return;
     }
     if (!strcmp(name, "img") && !close) {
-        char alt[160];
-        if (attr(tg, "alt", alt, sizeof(alt)) && alt[0]) {
+        char alt[160] = "", src[1024] = "", v[16];
+        int aw = attr(tg, "width", v, sizeof(v)) ? atoi(v) : 0, ah = attr(tg, "height", v, sizeof(v)) ? atoi(v) : 0;
+        if (!attr(tg, "alt", alt, sizeof(alt))) alt[0] = 0;
+        if (!attr(tg, "src", src, sizeof(src)) || !strncmp(src, "data:", 5)) { if (!attr(tg, "data-src", src, sizeof(src))) src[0] = 0; }
+        if ((aw > 0 && aw <= 2) || (ah > 0 && ah <= 2)) return;   // a tracking pixel
+        int icon = aw > 0 && ah > 0 && aw <= 40 && ah <= 40;
+        if (src[0] && !icon && !p->pre && !p->d->plain) {   // a picture: a block of its own (in a table too: it breaks the row)
+            int id = add_img(p->d, src);
+            if (id >= 0) {
+                int lk = p->style & ST_LINK ? p->link : -1;
+                if (lk >= 0) p->linkpic = 1;
+                int type = p->type, st = p->style;
+                emit_block(p, B_IMG);
+                unsigned char h[9];
+                int lk1 = lk + 1;
+                aw = aw < 0 ? 0 : aw > 16000 ? 16000 : aw;
+                ah = ah < 0 ? 0 : ah > 16000 ? 16000 : ah;
+                h[0] = (unsigned char)(0x80 | (id >> 7)); h[1] = (unsigned char)(0x80 | (id & 127));
+                h[2] = (unsigned char)(0x80 | (lk1 >> 7)); h[3] = (unsigned char)(0x80 | (lk1 & 127));
+                h[4] = (unsigned char)(0x80 | (aw >> 7)); h[5] = (unsigned char)(0x80 | (aw & 127));
+                h[6] = (unsigned char)(0x80 | (ah >> 7)); h[7] = (unsigned char)(0x80 | (ah & 127));
+                h[8] = (unsigned char)(0x80 | (p->quote < 6 ? p->quote : 6));
+                put_bytes(p, h, 9);
+                for (char* c = alt; *c; ++c) if ((unsigned char)*c >= ' ') put_bytes(p, c, 1);
+                emit_block(p, type);
+                p->style = st;
+                return;
+            }
+        }
+        if (alt[0]) {
             int st = p->style; p->style |= ST_I;
             put_cp(p, '[');
-            for (char* s = alt; *s; ++s) put_cp(p, (unsigned char)*s);
+            for (char* c = alt; *c; ++c) put_cp(p, (unsigned char)*c);
             put_cp(p, ']');
             p->style = st;
         }
@@ -654,6 +696,31 @@ static int blk_visible(const struct doc* d, uint32_t b) { return !d->has_main ||
 static uint32_t blk_len(const struct doc* d, uint32_t b) { uint32_t n; memcpy(&n, d->b + b + 4, 4); return n; }
 static int link_id(const char* s) { return ((unsigned char)s[0] & 127) << 7 | ((unsigned char)s[1] & 127); }
 
+// ---- pictures --------------------------------------------------------------------------------------
+// A picture's place is laid out from its size: the decoded one, else the page's width/height, else a
+// 16:9 guess. Drawing a page lists the pictures it shows that are not loaded yet (want); show_page
+// then fetches and decodes them and lays the pages out again from that page on.
+#include "picture.h"
+enum { PIC_NEW, PIC_SHOWN, PIC_FAILED, PIC_FREED };   // FREED: dropped for memory, its size kept
+struct pstate { int st, w, h, order; uint8_t* bits; };
+static struct pstate* pics; static int npics, pic_order;
+static int pictures_on = 1;
+#define MAXWANT 12
+static int want[MAXWANT], want_avail[MAXWANT], want_aw[MAXWANT], nwant;
+#define PICS_KEPT 24
+static void pics_reset(int n) {
+    for (int i = 0; i < npics; ++i) free(pics[i].bits);
+    free(pics); pics = n ? calloc((size_t)n, sizeof(*pics)) : NULL; npics = pics ? n : 0;
+}
+static int img_box(int id, int aw, int ah, int avail, int maxh, int* w) {   // its height, or -1: one line of text
+    if (!pictures_on || id < 0 || id >= npics || pics[id].st == PIC_FAILED) return -1;
+    if (pics[id].st == PIC_SHOWN || pics[id].st == PIC_FREED) { *w = pics[id].w; return pics[id].h; }
+    int tw, th;
+    if (aw > 0 && ah > 0) sc_fit(aw, ah, avail, maxh, 0, &tw, &th);
+    else { tw = avail; th = avail * 9 / 16; }
+    *w = tw; return th;
+}
+
 static char marker_txt[MAXUNITS][8];
 // Lay out one page from *ps; draw it if draw. Returns 1 if more content follows (next start in *ps).
 static int layout_page(const struct doc* d, struct pos* ps, int draw) {
@@ -675,6 +742,38 @@ static int layout_page(const struct doc* d, struct pos* ps, int draw) {
             if (y + 14 > bottom) { ps->blk = b; ps->at = 0; ps->style = 0; ps->link = -1; return 1; }
             if (draw) hline(MARGIN + 40, W - MARGIN - 40, y + 7);
             y += 14; first = 0; b += 8 + len; at = 0; continue;
+        }
+        if (type == B_IMG) {
+            int id = link_id(t), lk = link_id(t + 2) - 1, aw = link_id(t + 4), ah = link_id(t + 6), q = (unsigned char)t[8] & 127;
+            const char* alt = t + 9;
+            int ind = MARGIN + 18 * q, avail = W - MARGIN - ind, pw = 0;
+            int ph = img_box(id, aw, ah, avail, bottom - TOP - 10, &pw);
+            int g = first ? 0 : 10, need = ph >= 0 ? ph : f_italic.line;
+            if (y + g + need > bottom && !first) { ps->blk = b; ps->at = 0; ps->style = 0; ps->link = -1; return 1; }
+            y += g;
+            if (draw) {
+                char num[8] = "";
+                if (lk >= 0) snprintf(num, sizeof(num), "%d", lk + 1);
+                if (ph >= 0) {
+                    int x0 = ind + (avail - pw) / 2;
+                    if (pics[id].st == PIC_SHOWN) {
+                        int rb = (pw + 7) / 8;
+                        for (int yy = 0; yy < ph; ++yy) for (int xx = 0; xx < pw; ++xx) if (pics[id].bits[yy * rb + xx / 8] & (0x80 >> (xx & 7))) px(x0 + xx, y + yy);
+                    } else {   // not here yet: a dotted frame, and fetch it
+                        for (int xx = 0; xx < pw; xx += 4) { px(x0 + xx, y); px(x0 + xx, y + ph - 1); }
+                        for (int yy = 0; yy < ph; yy += 4) { px(x0, y + yy); px(x0 + pw - 1, y + yy); }
+                        if (nwant < MAXWANT) { want[nwant] = id; want_avail[nwant] = avail; want_aw[nwant] = aw; nwant++; }
+                    }
+                    if (num[0]) draw_text(&f_small, x0 + pw + 3, y + ph - 2, num, num + strlen(num));
+                } else {   // off, or failed: its description
+                    char a[220]; int n = snprintf(a, sizeof(a), "[%s]", *alt ? alt : "picture");
+                    const char* e2 = a + (n < (int)sizeof(a) ? n : (int)sizeof(a) - 1);
+                    while (e2 > a && text_w(&f_italic, a, e2) > avail - 24) { --e2; while (e2 > a && ((unsigned char)*e2 & 0xc0) == 0x80) --e2; }
+                    int xe = draw_text(&f_italic, ind, y + f_italic.asc, a, e2);
+                    if (num[0]) { hline(ind, xe, y + f_italic.asc + 2); draw_text(&f_small, xe + 1, y + f_italic.asc - 7, num, num + strlen(num)); }
+                }
+            }
+            y += need; first = 0; b += 8 + len; at = 0; continue;
         }
         y += gap;
         const char* s = t + at;
@@ -831,11 +930,18 @@ static void message(const char* m) {   // a page with one line of text (loading,
 // ---- debugging outputs -------------------------------------------------------------------------------
 static void print_text(const struct doc* d) {
     printf("title: %s\nbase: %s\nmain: %d  blocks: %zu bytes  links: %d%s\n", d->title, d->base, d->has_main, d->n, d->nl, d->truncated ? "  (truncated)" : "");
-    static const char* tn[] = { "P", "H1", "H2", "H3", "LI", "PRE", "QUOTE", "HR", "DT" };
+    static const char* tn[] = { "P", "H1", "H2", "H3", "LI", "PRE", "QUOTE", "HR", "DT", "IMG" };
     for (uint32_t b = 0; b < d->n; b += 8 + blk_len(d, b)) {
         if (!blk_visible(d, b)) continue;
         printf("[%s%d] ", tn[(unsigned char)d->b[b]], (unsigned char)d->b[b + 1]);
         const char* s = d->b + b + 8, * e = s + blk_len(d, b);
+        if (d->b[b] == B_IMG) {
+            int id = link_id(s), lk = link_id(s + 2) - 1;
+            printf("picture %d (%dx%d): %s", id + 1, link_id(s + 4), link_id(s + 6), d->im + d->ioff[id]);
+            if (lk >= 0) printf(" [%d]", lk + 1);
+            printf("  \"%.*s\"\n", (int)(e - s - 9), s + 9);
+            continue;
+        }
         while (s < e) {
             if (*s == 1) { int st = s[1] & 15; s += 2; if (st & ST_LINK) s += 2; continue; }
             if (*s == 2) { printf("[%d]", link_id(s + 1) + 1); s += 3; continue; }
@@ -868,6 +974,83 @@ static char hist[HIST][1024]; static int hpage[HIST], nhist;
 static struct doc doc;
 static char cur[1024];
 
+// ---- fetching pictures ---------------------------------------------------------------------------
+#define PIC_FILE "/tmp/browse-picture"
+#define PIC_MAX (4L << 20)
+static size_t pic_data(char* d, size_t sz, size_t n, void* u) { return fwrite(d, sz, n, (FILE*)u); }
+static int fetch_pic(const char* url, const char* referer, char* err, size_t esz) {
+    FILE* f = fopen(PIC_FILE, "wb");
+    if (!f) { snprintf(err, esz, "no room in /tmp"); return -1; }
+    CURL* c = curl_easy_init();
+    if (!c) { fclose(f); snprintf(err, esz, "curl init failed"); return -1; }
+    struct curl_slist* hd = curl_slist_append(NULL, "Accept: image/jpeg,image/png,image/gif;q=0.9,*/*;q=0.1");
+    curl_easy_setopt(c, CURLOPT_URL, url);
+    curl_easy_setopt(c, CURLOPT_HTTPHEADER, hd);
+    curl_easy_setopt(c, CURLOPT_REFERER, referer);
+    curl_easy_setopt(c, CURLOPT_USERAGENT, "browse/0.1 (PaperS3 e-paper) libcurl/" LIBCURL_VERSION);
+    curl_easy_setopt(c, CURLOPT_FOLLOWLOCATION, 1L);
+    curl_easy_setopt(c, CURLOPT_MAXREDIRS, 8L);
+    curl_easy_setopt(c, CURLOPT_ACCEPT_ENCODING, "");
+    curl_easy_setopt(c, CURLOPT_CONNECTTIMEOUT, 20L);
+    curl_easy_setopt(c, CURLOPT_TIMEOUT, 60L);
+    curl_easy_setopt(c, CURLOPT_MAXFILESIZE_LARGE, (curl_off_t)PIC_MAX);
+    curl_easy_setopt(c, CURLOPT_FAILONERROR, 1L);
+    curl_easy_setopt(c, CURLOPT_WRITEFUNCTION, pic_data);
+    curl_easy_setopt(c, CURLOPT_WRITEDATA, f);
+    const char* ca = getenv("BROWSE_CA");
+    if (!ca && !access("/usr/share/browse/roots.pem", R_OK)) ca = "/usr/share/browse/roots.pem";
+    if (ca) curl_easy_setopt(c, CURLOPT_CAINFO, ca);
+    if (getenv("BROWSE_INSECURE")) { curl_easy_setopt(c, CURLOPT_SSL_VERIFYPEER, 0L); curl_easy_setopt(c, CURLOPT_SSL_VERIFYHOST, 0L); }
+    CURLcode r = curl_easy_perform(c);
+    curl_easy_cleanup(c); curl_slist_free_all(hd);
+    if (fclose(f) || r != CURLE_OK) { snprintf(err, esz, "%s", r != CURLE_OK ? curl_easy_strerror(r) : "write failed"); unlink(PIC_FILE); return -1; }
+    return 0;
+}
+static void pic_keep_few(void) {   // drop the longest-loaded pictures past PICS_KEPT (their sizes stay)
+    for (;;) {
+        int n = 0, old = -1;
+        for (int i = 0; i < npics; ++i) if (pics[i].st == PIC_SHOWN) { ++n; if (old < 0 || pics[i].order < pics[old].order) old = i; }
+        if (n <= PICS_KEPT || old < 0) return;
+        free(pics[old].bits); pics[old].bits = NULL; pics[old].st = PIC_FREED;
+    }
+}
+static int find_page(struct pos p0) {   // the page that starts at or before p0
+    int k = 0;
+    for (int i = 0; i < npages; ++i) if (pages[i].blk < p0.blk || (pages[i].blk == p0.blk && pages[i].at <= p0.at)) k = i;
+    return k;
+}
+static int dbg_pics;   // BROWSE_DEBUG: report each picture on stderr
+// Draw the page; fetch the pictures it shows that are not here yet, then lay out and draw it again.
+// Pages before it do not change, so it keeps its number. Returns the page.
+static int show_page(int page, const char* status) {
+    for (int round = 0; round < 4; ++round) {
+        nwant = 0;
+        render(&doc, page, status);
+        if (!nwant) break;
+        if (round == 0 && fd >= 0) flush_panel();   // the text first, with frames where pictures go
+        struct pos p0 = pages[page];
+        for (int i = 0; i < nwant; ++i) {
+            int id = want[i];
+            if (pics[id].st == PIC_SHOWN || pics[id].st == PIC_FAILED) continue;
+            char url[2048], err[120] = "", msg[64];
+            snprintf(msg, sizeof(msg), "Loading picture %d of %d", i + 1, nwant);
+            footer(msg, ""); if (fd >= 0) flush_panel();
+            resolve(doc.base, doc.im + doc.ioff[id], url, sizeof(url));
+            struct picture pc = { 0, 0, NULL };
+            int ok = !fetch_pic(url, doc.base, err, sizeof(err)) && !pic_decode(PIC_FILE, want_avail[i], H - FOOT - TOP - 10, want_aw[i], &pc, err, sizeof(err));
+            unlink(PIC_FILE);
+            if (dbg_pics) fprintf(stderr, "browse: picture %d %s: %s %dx%d\n", id + 1, url, ok ? "ok" : err, pc.w, pc.h);
+            if (ok) { pics[id].st = PIC_SHOWN; pics[id].w = pc.w; pics[id].h = pc.h; pics[id].bits = pc.bits; pics[id].order = ++pic_order; }
+            else pics[id].st = PIC_FAILED;
+        }
+        pic_keep_few();
+        paginate(&doc);
+        page = find_page(p0);
+    }
+    if (fd >= 0) flush_panel();
+    return page;
+}
+
 static void go(const char* url, int page) {
     char msg[1100], err[200], final[1024];
     snprintf(msg, sizeof(msg), "Loading %s", url);
@@ -880,11 +1063,11 @@ static void go(const char* url, int page) {
         return;
     }
     snprintf(cur, sizeof(cur), "%s", final);
+    pics_reset(doc.ni);
     paginate(&doc);
     if (page >= npages) page = npages - 1;
     hpage[nhist ? nhist - 1 : 0] = page;
-    render(&doc, page, err[0] ? err : NULL);
-    flush_panel();
+    show_page(page, err[0] ? err : NULL);
 }
 
 int main(int argc, char** argv) {
@@ -901,9 +1084,14 @@ int main(int argc, char** argv) {
     if (argc > 4 && !strcmp(argv[1], "--dump")) {
         normalize(argv[3], url, sizeof(url));
         if (load(&doc, url, final, sizeof(final), err, sizeof(err)) < 0) { fprintf(stderr, "browse: %s\n", err); return 1; }
+        pics_reset(doc.ni);
+        if (getenv("BROWSE_NOPICS")) pictures_on = 0;
+        dbg_pics = getenv("BROWSE_DEBUG") != NULL;
         paginate(&doc);
+        int pg = atoi(argv[2]) - 1;
+        for (int k = 0; k <= pg && k < npages; ++k) k = show_page(k, NULL);   // read up to it, as on the panel
         fprintf(stderr, "browse: %d pages\n", npages);
-        return dump_pgm(&doc, atoi(argv[2]) - 1, argv[4]);
+        return dump_pgm(&doc, pg, argv[4]);
     }
     if (argc < 2 && !getenv("BROWSE_HOME")) execlp("web", "web", (char*)NULL);   // the start page (if there is none, NPR)
     int prompt = argc > 1 && !strcmp(argv[1], "--go"), home = getenv("BROWSE_HOME") != NULL;
@@ -975,6 +1163,13 @@ int main(int argc, char** argv) {
         }
         else if (c == 'r') { go(cur, page); if (page >= npages) page = npages ? npages - 1 : 0; continue; }
         else if (c == 'c') { ctl("\033]pbclear\007"); redraw = 1; }
+        else if (c == 'i' && npages) {   // pictures off / on
+            pictures_on = !pictures_on;
+            struct pos p0 = pages[page];
+            paginate(&doc); page = find_page(p0);
+            page = show_page(page, pictures_on ? "Pictures on" : "Pictures off");
+            continue;
+        }
         else if (c == 'q') break;
         if (!npages) continue;
         if (newpage < 0) newpage = 0;
@@ -982,8 +1177,7 @@ int main(int argc, char** argv) {
         if (newpage != page || redraw) {
             page = newpage;
             if (++turns % 8 == 0) ctl("\033]pbclear\007");   // every few turns, a clean refresh against ghosting
-            render(&doc, page, NULL);
-            flush_panel();
+            page = show_page(page, NULL);
         }
     }
     ctl("\033]pbgfx=0\007");

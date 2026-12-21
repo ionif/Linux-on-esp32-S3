@@ -189,12 +189,14 @@ userspace() {
     # web (paperboard/browser/web.c): browse's full-screen start page (bookmarks), as the games menu.
     (source "$exp/programs/env.sh" && "$CC" $CFLAGS -Os -Wall -Wextra -Wno-format-truncation "$repo/paperboard/browser/web.c" \
         -o "$exp/out/programs/web" -Wl,--gc-sections,-z,stack-size=16384)
-    # browse (paperboard/browser): reader web browser. Buildroot's compiler wrapper (its sysroot has
+    # browse (paperboard/browser): reader web browser, with its picture decoders (img/README.md). Buildroot's compiler wrapper (its sysroot has
     # libcurl + mbedTLS); the Xtensa tools need the ESP32-S3 core config to read its libraries.
     XTENSA_GNU_CONFIG="$base/xtensa-dynconfig/esp32s3.so" \
     "$base/build-buildroot-esp32s3_devkit_c1_16m/host/bin/xtensa-esp32s3-linux-uclibcfdpic-gcc" \
-        -Os -Wall -Wextra -Wno-format-truncation "$repo/paperboard/browser/browse.c" \
-        -o "$exp/out/programs/browse" -Wl,-z,stack-size=65536 -lcurl
+        -Os -Wall -Wextra -Wno-format-truncation -ffunction-sections -fdata-sections "$repo/paperboard/browser/browse.c" \
+        "$repo/paperboard/browser/img/tjpgd/tjpgd.c" "$repo/paperboard/browser/img/pngle/pngle.c" \
+        "$repo/paperboard/browser/img/pngle/miniz.c" "$repo/paperboard/browser/img/gifdec/gifdec.c" \
+        -o "$exp/out/programs/browse" -Wl,--gc-sections,-z,stack-size=65536 -lcurl -lm
     # lichess (paperboard/chess): play on lichess.org with the Board API; libcurl as browse.
     XTENSA_GNU_CONFIG="$base/xtensa-dynconfig/esp32s3.so" \
     "$base/build-buildroot-esp32s3_devkit_c1_16m/host/bin/xtensa-esp32s3-linux-uclibcfdpic-gcc" \
