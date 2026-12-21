@@ -13,6 +13,7 @@
 // next page.
 //   browse --go                   open with the address prompt (the start page's bar)
 //   browse (no address)           the start page, web, if it is installed
+//   chat                          IRC on Libera.Chat (chat.h; /usr/bin/chat is a link to browse)
 // Keys: space n j (down/right arrow) next page; b p k (up/left) previous; 0-9 + Enter follow link;
 //       g or / type a URL or search words + Enter (words go to DuckDuckGo lite); h or Backspace back (from the start page's first page: back to it); a bookmark this page
 //       (../common/bookmarks.h); i pictures off/on; c clean refresh; r reload; q or Ctrl-C quit.
@@ -1046,6 +1047,7 @@ static void message(const char* m) {   // a page with a few lines of text (loadi
 enum { K_SHIFT = 1, K_SYM = 2, K_GO = '\r', K_DEL = 127 };
 struct key { short x0, y0, x1, y1; int code; };
 static int kb_shift, kb_sym;
+static const char* kb_go_label = "Go";   // chat: Send
 static int kb_keys(struct key* k) {
     static const char* rows[2][4] = { { "1234567890", "qwertyuiop", "asdfghjkl", "zxcvbnm" },
                                       { "1234567890", "-/:;()&@\"'", ".,?!_=+#%", "*~<>[]|" } };
@@ -1087,7 +1089,7 @@ static void draw_keyboard(void) {
             line(cx - 2, cy - 5, cx + 8, cy + 5, 2); line(cx - 2, cy + 5, cx + 8, cy - 5, 2);
             break;
         case K_SYM: text_mid(&f_small, cx, cy + 5, kb_sym ? "abc" : "123", 80); break;
-        case K_GO: text_mid(&f_bold, cx, cy + 7, "Go", 80); break;
+        case K_GO: text_mid(&f_bold, cx, cy + 7, kb_go_label, 90); break;
         case ' ': text_mid(&f_small, cx, cy + 5, "space", 200); break;
         default:
             l[0] = (char)(kb_shift && k[i].code >= 'a' && k[i].code <= 'z' ? k[i].code - 32 : k[i].code);
@@ -1254,12 +1256,14 @@ static void go(const char* url, int page) {
     show_page(page, err[0] ? err : NULL);
 }
 
+#include "chat.h"   // IRC (chat_main), sharing the drawing, keyboard and panel code above
 const struct face* const browse_faces[5] = { &f_body, &f_bold, &f_small, &f_h1, &f_italic };   // for web.c
 int web_main(void);
 int main(int argc, char** argv) {
     const char* me = strrchr(argv[0], '/');
     me = me ? me + 1 : argv[0];
     if (!strcmp(me, "web") || (argc > 1 && !strcmp(argv[1], "--home"))) return web_main();   // the start page (web.c)
+    if (!strcmp(me, "chat") || (argc > 1 && !strcmp(argv[1], "--chat"))) return chat_main();   // IRC (chat.h)
     curl_global_init(CURL_GLOBAL_DEFAULT);
     char url[1024], final[1024], err[200];
     if (argc > 2 && !strcmp(argv[1], "--text")) {

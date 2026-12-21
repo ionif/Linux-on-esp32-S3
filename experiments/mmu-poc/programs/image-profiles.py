@@ -126,6 +126,7 @@ def pack(selected, output):
         install(PROGRAMS / 'poolstress', tree / 'usr/bin/poolstress')
         install(PROGRAMS / 'browse', tree / 'usr/bin/browse')   # reader web browser (paperboard/browser)
         (tree / 'usr/bin/web').symlink_to('browse')   # browse's start page (paperboard/browser/web.c, linked into browse)
+        (tree / 'usr/bin/chat').symlink_to('browse')   # IRC on Libera.Chat (paperboard/browser/chat.h, part of browse)
         install(PROGRAMS / 'lichess', tree / 'usr/bin/lichess')   # chess on lichess.org (paperboard/chess)
         install(REPO / 'paperboard/browser/roots.pem', tree / 'usr/share/browse/roots.pem', 0o644)
         install(REPO / 'paperboard/browser/LICENSE_OFL.txt', tree / 'usr/share/licenses/noto-fonts/OFL.txt', 0o644)
