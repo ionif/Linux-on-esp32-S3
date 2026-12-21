@@ -192,6 +192,11 @@ userspace() {
     "$base/build-buildroot-esp32s3_devkit_c1_16m/host/bin/xtensa-esp32s3-linux-uclibcfdpic-gcc" \
         -Os -Wall -Wextra -Wno-format-truncation "$repo/paperboard/browser/browse.c" \
         -o "$exp/out/programs/browse" -Wl,-z,stack-size=65536 -lcurl
+    # lichess (paperboard/chess): play on lichess.org with the Board API; libcurl as browse.
+    XTENSA_GNU_CONFIG="$base/xtensa-dynconfig/esp32s3.so" \
+    "$base/build-buildroot-esp32s3_devkit_c1_16m/host/bin/xtensa-esp32s3-linux-uclibcfdpic-gcc" \
+        -Os -Wall -Wextra "$repo/paperboard/chess/lichess.c" \
+        -o "$exp/out/programs/lichess" -Wl,-z,stack-size=65536 -lcurl
     # poolstress forks: link the NOMMU fork backend (libfork) like the other forking programs.
     (source "$exp/programs/env.sh" && "$CC" $CFLAGS -O2 -Wall -Wextra "$repo/paperboard/linux/poolstress.c" \
         -o "$exp/out/programs/poolstress" $LDFLAGS $LIBS)

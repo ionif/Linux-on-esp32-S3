@@ -125,6 +125,7 @@ def pack(selected, output):
         install(PROGRAMS / 'pooltest', tree / 'usr/bin/pooltest')
         install(PROGRAMS / 'poolstress', tree / 'usr/bin/poolstress')
         install(PROGRAMS / 'browse', tree / 'usr/bin/browse')   # reader web browser (paperboard/browser)
+        install(PROGRAMS / 'lichess', tree / 'usr/bin/lichess')   # chess on lichess.org (paperboard/chess)
         install(REPO / 'paperboard/browser/roots.pem', tree / 'usr/share/browse/roots.pem', 0o644)
         install(REPO / 'paperboard/browser/LICENSE_OFL.txt', tree / 'usr/share/licenses/noto-fonts/OFL.txt', 0o644)
         install(REPO / 'paperboard/linux/soak.sh', tree / 'usr/bin/soak')
