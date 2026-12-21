@@ -36,7 +36,7 @@ export CC flags d obj
 fast="r_draw r_plane r_segs r_bsp r_main r_things m_fixed"
 export fast
 printf '%s\n' $objs | xargs -P "${JOBS:-8}" -I{} sh -c 'o=; case " $fast " in *" {} "*) o=-O2;; esac; "$CC" $flags $o -c "$d/{}.c" -o "$obj/{}.o"'
-"$CC" $flags -O2 -Wall -Wextra -I"$d" -DPB_OK_YES_VAR=messageToPrint -c "$here/doomgeneric_papers3.c" -o "$obj/doomgeneric_papers3.o"
+"$CC" $flags -O2 -Wall -Wextra -I"$d" -DPB_OK_YES_VAR=messageToPrint -DPB_DOOM_STATE -c "$here/doomgeneric_papers3.c" -o "$obj/doomgeneric_papers3.o"
 # Doom recurses through the BSP while rendering: a bigger stack than the 64 KiB default.
 "$CC" $CFLAGS -Wl,--gc-sections,-z,stack-size=131072 "$obj"/*.o -o "$out" -lm
 "${CC%gcc}strip" "$out"

@@ -52,6 +52,12 @@
 #include "doomkeys.h"
 #include "i_video.h"
 #include "m_controls.h"
+#ifdef PB_DOOM_STATE   // Doom itself (build-doom.sh): the controls stay hidden on the title screen and its demos
+#include "doomstat.h"
+#define CONTROLS_SHOWN() (menuactive || (gamestate!=GS_DEMOSCREEN && !demoplayback))
+#else
+#define CONTROLS_SHOWN() 1
+#endif
 
 #define W 960                // the screen held sideways
 #define H 540
@@ -460,10 +466,12 @@ static void text(const char* s,int cx,int cy,int sc) {
 }
 static void update_overlay(void) {
     static unsigned drawn=~0u;
-    static int dcx=-1,dcy,dkx,dky;
-    if(drawn==pad_down && dcx==stick_cx && dcy==stick_cy && dkx==knob_x && dky==knob_y)return;
-    drawn=pad_down;dcx=stick_cx;dcy=stick_cy;dkx=knob_x;dky=knob_y;
+    static int dcx=-1,dcy,dkx,dky,dshown=-1;
+    int shown=CONTROLS_SHOWN()!=0;
+    if(drawn==pad_down && dcx==stick_cx && dcy==stick_cy && dkx==knob_x && dky==knob_y && dshown==shown)return;
+    drawn=pad_down;dcx=stick_cx;dcy=stick_cy;dkx=knob_x;dky=knob_y;dshown=shown;
     memset(ovl,0,OH*sizeof(*ovl));memset(ovl_mask,0,OH*sizeof(*ovl_mask));
+    if(!shown)return;   // title screen: the whole picture, no controls
     ring(stick_cx/2,stick_cy/2,STICK_R/2,2);
     ring(knob_x/2,knob_y/2,KNOB_R/2,stick_on?4:2);
     for(unsigned i=0;i<sizeof(rbtn)/sizeof(rbtn[0]);++i) {   // a held button gets a thicker ring
@@ -786,6 +794,7 @@ static void touches(int n,const int* px,const int* py) {
     for(int i=0;i<n;++i) {
         nf[i].x=x[i];nf[i].y=y[i];
         if(from[i]>=0){nf[i].role=fing[from[i]].role;nf[i].mask=fing[from[i]].mask;}
+        else if(!CONTROLS_SHOWN()){nf[i].role=F_TAB;nf[i].mask=1u<<ID_ESC;}   // no controls: any tap opens the menu
         else if(y[i]<TAB_H){nf[i].role=F_TAB;nf[i].mask=tab_mask(x[i]);}
         else if(x[i]<SPLIT_X && !had_stick){nf[i].role=F_STICK;nf[i].mask=0;had_stick=1;
             stick_cx=x[i];stick_cy=y[i];}   // the stick starts where the thumb lands
