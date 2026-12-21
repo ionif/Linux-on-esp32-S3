@@ -6,7 +6,7 @@
 // the touch keyboard). Below it the bookmarks as cards, 8 to a page (2 x 4): a big mark made from the
 // name, the name and the site. Tap a card to read that page in browse; when browse quits (q), this
 // page comes back. In browse, a bookmarks the page being read. The arrows at the bottom turn pages.
-// QUIT (top right), q from a keyboard, or Ctrl-C returns to the shell.
+// The close button (top right, ../common/closebtn.h), q from a keyboard, or Ctrl-C returns to the shell.
 // Bookmarks: see ../common/bookmarks.h (CARD/bookmarks.txt, or ~/.bookmarks; one per line).
 // Touch: ESC]pbtouch=1 ("ESC G T n x y..." on stdin, upright coordinates); a tap acts on lift.
 // Env: WEB_EPD=FILE writes the panel stream to FILE (testing on a host), WEB_DUMP=FILE writes the
@@ -33,6 +33,7 @@ extern const struct face* const browse_faces[5];   // body, bold, small, h1, ita
 #define f_h1 (*browse_faces[3])
 #define f_italic (*browse_faces[4])
 #include "../common/bookmarks.h"
+#include "../common/closebtn.h"
 
 #define W 960                   // panel buffer, landscape rows as in Doom's flush (see px)
 #define H 540
@@ -173,11 +174,9 @@ static int nbm;
 #define CDX 262
 #define CDY 188
 #define BAR_X0 14
-#define BAR_Y0 22
-#define BAR_X1 414
-#define BAR_Y1 86
-#define QUIT_X0 426
-#define QUIT_X1 526
+#define BAR_Y0 (CLOSE_CY - 26)  // level with the close button (../common/closebtn.h)
+#define BAR_X1 440
+#define BAR_Y1 (CLOSE_CY + 26)
 #define ARROW_Y0 884
 #define ARROW_Y1 944
 #define PREV_X0 14
@@ -235,10 +234,9 @@ static void draw_page(int pressed) {      // pressed: what is under the finger (
     rect(0,0,PW,PH,0);
     int pb=pressed==HIT_BAR, pq=pressed==HIT_QUIT;
     if(pb)round_fill(BAR_X0,BAR_Y0,BAR_X1,BAR_Y1,16,1);else round_box(BAR_X0,BAR_Y0,BAR_X1,BAR_Y1,16,2);
-    magnifier(BAR_X0+32,BAR_Y0+29,!pb);
-    ftext(&f_body,BAR_X0+60,BAR_Y0+39,"Search or type a URL",!pb,1);
-    if(pq)round_fill(QUIT_X0,BAR_Y0,QUIT_X1,BAR_Y1,16,1);else round_box(QUIT_X0,BAR_Y0,QUIT_X1,BAR_Y1,16,2);
-    ftext(&f_bold,(QUIT_X0+QUIT_X1-text_w(&f_bold,"Quit",1))/2,BAR_Y0+39,"Quit",!pq,1);
+    magnifier(BAR_X0+32,CLOSE_CY-2,!pb);
+    ftext(&f_body,BAR_X0+60,CLOSE_CY+7,"Search or type a URL",!pb,1);
+    close_draw(px,pq);
     if(page>=npages())page=npages()-1;
     if(page<0)page=0;
     for(int k=0;k<PER_PAGE;++k) {
@@ -268,8 +266,8 @@ static void draw_page(int pressed) {      // pressed: what is under the finger (
 }
 static int hit(int x,int y) {
     if(y<BAR_Y1+10) {
+        if(close_hit(x,y))return HIT_QUIT;
         if(x>=BAR_X0&&x<BAR_X1)return HIT_BAR;
-        if(x>=QUIT_X0-4)return HIT_QUIT;
         return -1;
     }
     if(y>=ARROW_Y0-12) {

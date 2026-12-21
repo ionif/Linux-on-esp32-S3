@@ -9,7 +9,7 @@
 // Touch (full screen, ESC]pbgfx=3 + pbtouch=1): tap a link to follow it; tap the right two thirds of
 // the page, or swipe up or left, for the next page; the left third, or swipe down or right, for the previous one.
 // Top bar: back, the page's title (tap: type an address; browse's own keyboard shows only then),
-// home (the start page) or quit. Bottom bar: previous page, bookmark, page number, pictures on/off,
+// and the close button (../common/closebtn.h: back to the start page, or the shell). Bottom bar: previous page, bookmark, page number, pictures on/off,
 // next page.
 //   browse --go                   open with the address prompt (the start page's bar)
 //   browse (no address)           the start page, web, if it is installed
@@ -20,6 +20,7 @@
 // Environment: BROWSE_CA (CA bundle, default /usr/share/browse/roots.pem: mkroots.py), BROWSE_INSECURE=1 (no TLS checks).
 #define _GNU_SOURCE
 #include "../common/bookmarks.h"
+#include "../common/closebtn.h"
 #include <ctype.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -931,17 +932,15 @@ static void text_mid(const struct face* f, int cx, int base, const char* s, int 
     int w = text_w(f, s, s + strlen(s));
     text_fit(f, cx - (w < maxw ? w : maxw) / 2, base, s, maxw);
 }
-static int can_back, browse_home;   // the top bar's back and home buttons
+static int can_back, browse_home;   // the top bar's back button; closing goes to the start page
+static void bdot(int x, int y, int ink) { if (ink) px(x, y); else unpx(x, y); }
 static void top_bar(const char* title) {
     clear_area(0, 0, W, BAR); hline(0, W, BAR - 1);
-    int cy = BAR / 2;
+    int cy = CLOSE_CY;
     if (can_back) { line(48, cy - 13, 35, cy, 3); line(35, cy, 48, cy + 13, 3); }
-    round_box(84, 12, 456, 60, 24, 2);
-    text_fit(&f_bold, 104, cy + 7, title, 332);
-    if (browse_home) {   // a house: back to the start page
-        line(484, cy + 1, 498, cy - 13, 3); line(498, cy - 13, 512, cy + 1, 3);
-        line(488, cy - 2, 488, cy + 14, 3); line(508, cy - 2, 508, cy + 14, 3); line(488, cy + 14, 508, cy + 14, 3);
-    } else { line(488, cy - 11, 508, cy + 11, 3); line(488, cy + 11, 508, cy - 11, 3); }   // quit
+    round_box(84, cy - 24, 448, cy + 24, 24, 2);
+    text_fit(&f_bold, 104, cy + 7, title, 324);
+    close_draw(bdot, 0);   // ../common/closebtn.h: back to the start page (or the shell)
 }
 static int bar_page, bar_pages;
 static void bottom_bar(const char* status) {
@@ -1378,7 +1377,8 @@ int main(int argc, char** argv) {
                 } else c = 0;
                 if (!c) continue;
             } else {
-                if (tapy < BAR) c = tapx < 82 ? 'h' : tapx < 458 ? 'g' : 'q';
+                if (close_hit(tapx, tapy)) c = 'q';
+                else if (tapy < BAR) c = tapx < 82 ? 'h' : 'g';
                 else if (tapy >= H - FOOT) c = tapx < 90 ? 'p' : tapx < 180 ? 'a' : tapx < 360 ? 0 : tapx < 450 ? 'i' : 'n';
                 else if ((follow = link_at(tapx, tapy)) < 0) c = tapx < W / 3 ? 'p' : 'n';
                 if (!c && follow < 0) continue;
