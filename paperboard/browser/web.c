@@ -1,5 +1,6 @@
 // web - the start page of browse, full screen on the PaperS3 panel (held upright, 540x960, USB at the
-// bottom), laid out like the games menu.
+// bottom), laid out like the games menu. Linked into browse: /usr/bin/web is a link to browse, which
+// runs web_main() when started as web (or as browse --home), so both use one copy of the fonts.
 //
 // At the top, a bar: tap it to type an address or search words (browse opens with its prompt, over
 // the touch keyboard). Below it the bookmarks as cards, 8 to a page (2 x 4): a big mark made from the
@@ -22,10 +23,15 @@
 #include <sys/wait.h>
 #include <termios.h>
 #include <unistd.h>
-#pragma GCC diagnostic push
-#pragma GCC diagnostic ignored "-Wunused-const-variable"
-#include "fonts.h"                      // browse's Noto Sans faces (4-bit coverage)
-#pragma GCC diagnostic pop
+// browse's Noto Sans faces (4-bit coverage, fonts.h): web is linked into browse and uses its copy.
+struct glyph { uint16_t cp; int8_t adv, x0, y0; uint8_t w, h; uint32_t off; };   // as in fonts.h
+struct face { int asc, desc, line, n; const struct glyph* g; const uint8_t* bits; };
+extern const struct face* const browse_faces[5];   // body, bold, small, h1, italic (browse.c)
+#define f_body (*browse_faces[0])
+#define f_bold (*browse_faces[1])
+#define f_small (*browse_faces[2])
+#define f_h1 (*browse_faces[3])
+#define f_italic (*browse_faces[4])
 #include "../common/bookmarks.h"
 
 #define W 960                   // panel buffer, landscape rows as in Doom's flush (see px)
@@ -321,7 +327,8 @@ static void run_browse(const char* arg) {   // a bookmark's address, or --go for
 
 static int two(const unsigned char* p){return ((p[0]-'0')<<6)|(p[1]-'0');}
 
-int main(void) {
+int web_main(void);
+int web_main(void) {   // browse runs this when started as web (or browse --home)
     signal(SIGINT,on_signal);signal(SIGTERM,on_signal);signal(SIGHUP,on_signal);
     setenv("BROWSE_HOME","1",1);              // browse: h on its first page comes back here
     nbm=bm_load(bm);

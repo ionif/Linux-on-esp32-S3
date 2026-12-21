@@ -1070,7 +1070,12 @@ static void go(const char* url, int page) {
     show_page(page, err[0] ? err : NULL);
 }
 
+const struct face* const browse_faces[5] = { &f_body, &f_bold, &f_small, &f_h1, &f_italic };   // for web.c
+int web_main(void);
 int main(int argc, char** argv) {
+    const char* me = strrchr(argv[0], '/');
+    me = me ? me + 1 : argv[0];
+    if (!strcmp(me, "web") || (argc > 1 && !strcmp(argv[1], "--home"))) return web_main();   // the start page (web.c)
     curl_global_init(CURL_GLOBAL_DEFAULT);
     char url[1024], final[1024], err[200];
     if (argc > 2 && !strcmp(argv[1], "--text")) {
