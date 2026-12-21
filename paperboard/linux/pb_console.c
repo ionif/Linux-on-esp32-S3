@@ -153,6 +153,13 @@ static const int e_data_pins[8]={6,14,7,12,9,11,8,10};
 // 8-bit mode. ESC]pbshift=N: each row starts N bytes (4 px each) earlier (N<0) or later (N>0), -4..4;
 // the row buffers have zero margins for it. ESC]pbgates=N: bare gate pulses at frame start (1..3).
 static volatile int e_shift=0, e_gates=2;
+// ESC]pbstl=N, fast path only: the source driver's start pulse (XSTL, GPIO13) is the i80 bus's
+// chip-select (0, low while a row's bytes go out). epdiy drives it from the LCD data-enable signal
+// (high during the data). 1: a plain GPIO, high during each row's bytes; 2: low during them, high
+// between rows. The band at the top edge (the first bytes of each row are never taken) may be this.
+static volatile int e_stl=0;
+static uint32_t e_stl_cs_sel;   // GPIO13's output select as esp_lcd left it (the CS signal)
+static int e_stl_now=-1;
 #define E_MARGIN 16
 // Pixel mode: pbgfx=1 keeps PaperBoy's 480-px window, centered, so programs drawing 480 px wide are
 // unchanged; pbgfx=2 takes all 540 px (same planes, no extra memory).
@@ -318,7 +325,11 @@ static int e_find_lcd_dma(void) {
     return -1;
 }
 static IRAM_ATTR void e_wait_dma(void) {
-    if(e_mode&1){while(!(LCD_CAM.lc_dma_int_raw.val&2)){}}   // bit 1: lcd_trans_done
+    if(e_mode&1){
+        while(!(LCD_CAM.lc_dma_int_raw.val&2)){}   // bit 1: lcd_trans_done
+        if(e_stl==1)REG_WRITE(GPIO_OUT_W1TC_REG,1u<<E_SDCE);   // the row's bytes are out: end the pulse
+        else if(e_stl==2)REG_WRITE(GPIO_OUT_W1TS_REG,1u<<E_SDCE);
+    }
     else{while(!e_dma_done){}}
 }
 static IRAM_ATTR void e_send(const uint8_t* row) {
@@ -334,6 +345,14 @@ static IRAM_ATTR void e_send(const uint8_t* row) {
         dma_descriptor_t* d=&e_dsc[zero?2:row==e_buf[0]?0:1];
         d->dw0.owner=DMA_DESCRIPTOR_BUFFER_OWNER_DMA;
         if(!zero)d->buffer=(void*)(row-e_shift);
+        if(e_stl!=e_stl_now) {   // route GPIO13: the CS signal back, or a plain output
+            volatile uint32_t* sel=(volatile uint32_t*)(GPIO_FUNC0_OUT_SEL_CFG_REG+4*E_SDCE);
+            if(e_stl_now<=0)e_stl_cs_sel=*sel;
+            *sel=e_stl?0x100u:e_stl_cs_sel;   // 0x100: SIG_GPIO_OUT_IDX
+            e_stl_now=e_stl;
+        }
+        if(e_stl==1)REG_WRITE(GPIO_OUT_W1TS_REG,1u<<E_SDCE);
+        else if(e_stl==2)REG_WRITE(GPIO_OUT_W1TC_REG,1u<<E_SDCE);
         LCD_CAM.lc_dma_int_clr.val=2;
         GDMA.channel[e_dma_ch].out.link.addr=(uint32_t)d;
         GDMA.channel[e_dma_ch].out.link.start=1;
@@ -1566,6 +1585,7 @@ static bool pb_control(const uint8_t* d,size_t n) {
     else if(m>6 && !memcmp(p,"touch=",6)){if(e_gfx)tp_raw=pb_num(d,10,n-1)!=0;}
     else if(m>5 && !memcmp(p,"tilt=",5)){if(e_gfx)tp_tilt=pb_num(d,9,n-1)!=0;}
     else if(m>6 && !memcmp(p,"shift=",6)){bool neg=d[10]=='-';int v=pb_num(d,neg?11:10,n-1);v=neg?-v:v;if(v>=-4&&v<=4){e_shift=v;req_clear=true;if(e_task)xTaskNotifyGive(e_task);}}
+    else if(m>4 && !memcmp(p,"stl=",4)){int v=pb_num(d,8,n-1);if(v>=0&&v<=2){e_stl=v;req_clear=true;if(e_task)xTaskNotifyGive(e_task);}}
     else if(m>6 && !memcmp(p,"gates=",6)){int v=pb_num(d,10,n-1);if(v>=1&&v<=3){e_gates=v;req_clear=true;if(e_task)xTaskNotifyGive(e_task);}}
     else if(m>4 && !memcmp(p,"eng=",4)){eng_wanted=pb_num(d,8,n-1)!=0;if(eng_wanted&&!e_on)e_tried=false;}
     return true;
