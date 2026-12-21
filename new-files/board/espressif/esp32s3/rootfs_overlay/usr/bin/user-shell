@@ -20,6 +20,13 @@ if [ "$#" -eq 0 ] && [ -t 0 ] && [ -z "${PAPERBOARD_MIRROR_ACTIVE-}" ] &&
     esac
 fi
 [ -z "${PAPERBOARD_MIRROR_ACTIVE-}" ] || [ "$#" -ne 0 ] || pack_memory
+# The panel's shell starts on the home screen, once per boot (/tmp is in RAM). Terminal, q or Ctrl-C
+# leaves it for the shell; `home` brings it back. /etc/paperboard-no-home turns this off.
+if [ -n "${PAPERBOARD_MIRROR_ACTIVE-}" ] && [ "$#" -eq 0 ] && [ ! -e /tmp/.home-shown ] &&
+   [ ! -e /etc/paperboard-no-home ] && [ -x /usr/bin/home ]; then
+    : > /tmp/.home-shown
+    /usr/bin/home
+fi
 pref=
 if [ -n "${HOME-}" ] && [ -r "$HOME/.shell" ]; then
     read -r pref < "$HOME/.shell" 2>/dev/null || pref=

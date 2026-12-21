@@ -155,6 +155,13 @@ def run(cmds, per_cmd=20.0):
     for c in cmds:
         if not c.strip():
             continue
+        if c == '^C':   # a bare Ctrl-C: leaves the home screen (or any program) for the shell
+            s.write(b'\x03')
+            time.sleep(2.0)
+            s.write(b'\r')
+            time.sleep(0.5)
+            s.read(65536)
+            continue
         s.write((c + f'; echo {marker}\r').encode())
         buf = b''
         end = time.time() + per_cmd
