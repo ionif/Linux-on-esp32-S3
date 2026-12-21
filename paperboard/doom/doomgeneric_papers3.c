@@ -28,7 +28,7 @@
 // regular 4x4 pattern instead, which is much quicker; standing still gets the sharp error
 // diffusion again. DOOM_DITHER=sharp or fast keeps to one.
 //
-// Environment: DOOM_DETAIL=low, DOOM_SECONDS (quit after that many, for timing), DOOM_GAMMA (default 0.8, after the levels stretch; lower = brighter), DOOM_FRAME_MS,
+// Environment: DOOM_STICK_DEAD (default 30), DOOM_STICK_RUN (85), DOOM_DETAIL=low, DOOM_SECONDS (quit after that many, for timing), DOOM_GAMMA (default 0.8, after the levels stretch; lower = brighter), DOOM_FRAME_MS,
 // DOOM_DRIVE_MS, DOOM_HOLD_MS, DOOM_PROFILE (1: per-stage conversion times at exit). At exit Doom prints frame and timing counts to stderr and /tmp/doom.stats.
 // Defaults: without -iwad Doom runs in /home/doom (DOOMWADDIR) and finds the IWAD there; the zone is
 // 2048 KiB in all unless -kb or -mb is given (no MMU: -kb takes it in chunks of up to 1 MB; see
@@ -106,6 +106,9 @@ static unsigned char gamma_lut[GAMMA_STEPS+1];   // t in 0..1 (x GAMMA_STEPS) ->
 static unsigned frame_ms=120, hold_ms=180, last_frame;
 static unsigned settle_ms=400, run_seconds;
 static int dither_mode;                  // 0 auto, 1 always sharp, 2 always fast
+// The thumb stick (screen pixels; DOOM_STICK_DEAD / DOOM_STICK_RUN try others without rebuilding).
+static int stick_dead=30;   // closer to the centre than this: no movement
+static int stick_run=85;    // pushed further forward or back than this: run as well (not for turning)
 static uint32_t moved_at;                // last time a movement button was down
 static int ever_moved;
 static struct timespec t_start;
@@ -167,6 +170,8 @@ void DG_Init(void) {
     if((e=getenv("DOOM_PROFILE")))prof=atoi(e)!=0;
     if((e=getenv("DOOM_SETTLE_MS")))settle_ms=(unsigned)atoi(e);
     if((e=getenv("DOOM_SECONDS")))run_seconds=(unsigned)atoi(e);
+    if((e=getenv("DOOM_STICK_DEAD")))stick_dead=atoi(e);
+    if((e=getenv("DOOM_STICK_RUN")))stick_run=atoi(e);
     if((e=getenv("DOOM_DITHER")))dither_mode=!strcmp(e,"sharp")?1:!strcmp(e,"fast")?2:0;
     if((e=getenv("DOOM_GREY"))&&atoi(e)) {
         gfb=calloc(H,sizeof(*gfb));gshown=calloc(H,sizeof(*gshown));sb_gbits=calloc(PIC_H-SB_OUT,sizeof(*sb_gbits));
@@ -377,10 +382,9 @@ static inline uint32_t widen(uint32_t x) {
 #endif
 enum { ID_UP=0,ID_DOWN=1,ID_LEFT=2,ID_RIGHT=3,ID_FIRE=4,ID_USE=5,ID_RUN=8,ID_ESC=9,ID_ENTER=10,ID_MAP=11,
        ID_YES=12,ID_WPN=13 };
-#define STICK_R 84          // the stick's ring; the knob stops at its edge and drags the ring along
+#define STICK_R 100         // the stick's ring; the knob stops at its edge and drags the ring along
 #define KNOB_R 30
-#define STICK_DEAD 16       // closer to the centre than this: no movement
-#define STICK_RUN 63        // further than this: run as well
+// Tuning: stick_dead, stick_run (near the top, read in DG_Init).
 #define STICK_X0 130        // where the ring rests with no thumb on it
 #define STICK_Y0 325
 #define TAB_H 64            // touches above this are the tabs
@@ -747,15 +751,16 @@ static unsigned stick_keys(int x,int y) {
         dx=x-stick_cx;dy=y-stick_cy;d2=(long)dx*dx+(long)dy*dy;
     }
     knob_x=x;knob_y=y;
-    if(d2<(long)STICK_DEAD*STICK_DEAD)return 0;
-    // 8 directions: a key is on when its axis is within 67.5 degrees of the push (sin 22.5 = 0.383).
-    double d=sqrt((double)d2), t=0.383*d;
+    if(d2<(long)stick_dead*stick_dead)return 0;
+    // 8 directions: a key is on when its axis is within 60 degrees of the push (sin 30 = 0.5), so
+    // only pushes 30-60 degrees off straight are diagonals; mostly-forward stays forward.
+    double d=sqrt((double)d2), t=0.5*d;
     unsigned m=0;
     if(dy<-t)m|=1u<<ID_UP;
     if(dy>t)m|=1u<<ID_DOWN;
     if(dx<-t)m|=1u<<ID_LEFT;
     if(dx>t)m|=1u<<ID_RIGHT;
-    if(d>STICK_RUN)m|=1u<<ID_RUN;
+    if(dy<-stick_run||dy>stick_run)m|=1u<<ID_RUN;
     return m;
 }
 static void touches(int n,const int* px,const int* py) {
