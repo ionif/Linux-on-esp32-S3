@@ -17,9 +17,9 @@
 // CHAT_SECONDS=N (quit after N seconds).
 
 #include <stdarg.h>
-#define CH_WIN 12            // windows: 0 is the server
-#define CH_LINES 160         // kept a window
-#define CH_LINE 512
+#define CH_WIN 8             // windows: 0 is the server
+#define CH_LINES 80          // kept a window (at most ~275 KB in all; ~100 bytes a line is usual)
+#define CH_LINE 400
 #define IN_H 64              // the field at the bottom
 struct ch_line { char who[32]; char kind; char text[]; };   // kind: 'm' message, 'a' /me, 'n' notice/info
 struct ch_win { char name[64]; struct ch_line* l[CH_LINES]; int n, first, unread, back; };
@@ -206,8 +206,9 @@ static void ch_line_in(char* l) {   // one line from the server
     if (isdigit((unsigned char)cmd[0])) {
         int num = atoi(cmd);
         if (num == 1) { ch_registered = 1; ch_info(0, "Connected as %s", na ? args[0] : ch_nick); if (na) snprintf(ch_nick, sizeof(ch_nick), "%s", args[0]);
-                        for (int i = 0; i < ch_njoins; ++i) ch_send("JOIN %s", ch_joins[i]);
-                        if (!ch_njoins) { ch_info(0, "Tap the bar above for channels, or type /join #channel"); }
+                        for (int i = 1; i < ch_nw; ++i) if (chw[i]->name[0] == '#') ch_send("JOIN %s", chw[i]->name);   // after a drop
+                        for (int i = 0; i < ch_njoins; ++i) if (ch_find(ch_joins[i]) < 0) ch_send("JOIN %s", ch_joins[i]);
+                        if (!ch_njoins && ch_nw < 2) { ch_info(0, "Tap the bar above for channels, or type /join #channel"); }
                         ch_dirty = 2; return; }
         if (num == 433 && !ch_registered) {   // the nick is taken: another
             size_t n = strlen(ch_nick);
