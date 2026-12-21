@@ -14,12 +14,13 @@
 // When the reports say the panel takes frames at once (ESC G ., per-pixel drive) every rendered
 // frame is converted. Without reports (older firmware) frames are converted every DOOM_FRAME_MS (default 120), and at
 // once after a key or pad event.
-// Touch buttons are drawn over it: a row at the top and an arrow cross at the bottom left.
+// Touch controls are drawn over it, see-through: a floating thumb stick at the left, FIRE / USE / WPN
+// at the right, ESC / MAP / OK tabs at the top (layout D in ui-mockups/).
 //
-// Input: stdin (the epd-shell PTY when started from the panel, or the USB console). Doom turns the
-// top row into a game pad (ESC]pbpad=1): held buttons, press and release reported by core 0
-// as ESC G <'a'+id> / ESC G <'A'+id>, several at once. Plain keys (USB console, or the keyboard if
-// the pad is off) are still accepted; each is held for DOOM_HOLD_MS (default 180) and released.
+// Input: stdin (the epd-shell PTY when started from the panel, or the USB console). Core 0 sends
+// where the fingers are (ESC]pbtouch=1: ESC G T n, then n x (x y), at most 2) and this file turns
+// them into held keys (touches()). Plain keys (USB console) are still accepted; each is held for
+// DOOM_HOLD_MS (default 180) and released.
 //   arrows move/turn  f fire  space use/open  , . strafe  Enter menu select  Esc menu  Tab map
 //   1-7 weapons  y n menu answers; any other printable key goes through as itself.
 //
@@ -185,8 +186,8 @@ void DG_Init(void) {
     signal(SIGINT,on_signal);signal(SIGTERM,on_signal);signal(SIGHUP,on_signal);
     ctl("\033]pbgfx=3\007");   // full screen, starts white; shown[] matches
     if(grey)ctl("\033]pbgrey=1\007");   // 4 levels, 1-scan grey push (the engine waits for pixel drive)
-    ctl("\033]pbpad=1\007");
-    ctl("\033]pbgfxack=1\007");   // frame reports for pacing (ignored by older firmware)   // game pad along the top (pbgfx=0 at exit restores the keyboard)
+    ctl("\033]pbtouch=1\007");   // finger positions (pbgfx=0 at exit restores the keyboard)
+    ctl("\033]pbgfxack=1\007");   // frame reports for pacing (ignored by older firmware)
 }
 
 static void build_luma(void) {
@@ -363,30 +364,44 @@ static inline uint32_t widen(uint32_t x) {
     x=(x|(x<<2))&0x33333333u;x=(x|(x<<1))&0x55555555u;
     return x*3;
 }
-// Buttons over the picture: a row along the top and an arrow cross at the bottom left, above the
-// status bar. Screen pixels and pad ids as in pb_console.c fullpad_hit(); a held button is drawn
-// inverted.
+// Controls over the picture (layout D, ui-mockups/): a floating thumb stick at the left, FIRE with
+// USE and WPN around it at the right, small ESC / MAP / OK tabs at the top. All see-through: black
+// outlines with a white edge so they show on dark and light parts of the picture. Screen pixels of
+// the sideways screen; drawn at half resolution. Ids are the old game-pad ids (pb_console.c
+// pad_names), so the key table, the "moving" test and the stats stay as they were.
 #ifndef PB_LABEL_USE                    // a game may name these two for what its keys do (build-quake.sh)
 #define PB_LABEL_USE "USE"
 #endif
 #ifndef PB_LABEL_MAP
 #define PB_LABEL_MAP "MAP"
 #endif
-static const struct { short x0,y0,x1,y1; unsigned char id; const char* label; } buttons[]={
-    {0,0,112,88,9,"ESC"},{112,0,224,88,10,"ENT"},{224,0,320,88,12,"Y"},{320,0,432,88,11,PB_LABEL_MAP},
-    {432,0,544,88,13,"WPN"},{544,0,720,88,5,PB_LABEL_USE},{720,0,960,88,4,"FIRE"},
-    {98,174,188,264,0,"^"},{8,264,98,354,2,"<"},{188,264,278,354,3,">"},{98,354,188,444,1,"v"}};
+enum { ID_UP=0,ID_DOWN=1,ID_LEFT=2,ID_RIGHT=3,ID_FIRE=4,ID_USE=5,ID_RUN=8,ID_ESC=9,ID_ENTER=10,ID_MAP=11,
+       ID_YES=12,ID_WPN=13 };
+#define STICK_R 84          // the stick's ring; the knob stops at its edge and drags the ring along
+#define KNOB_R 30
+#define STICK_DEAD 16       // closer to the centre than this: no movement
+#define STICK_RUN 63        // further than this: run as well
+#define STICK_X0 130        // where the ring rests with no thumb on it
+#define STICK_Y0 325
+#define TAB_H 64            // touches above this are the tabs
+#define SPLIT_X 480         // below the tabs: left of this the stick, right of it the buttons
+static const struct { short x,y,r; unsigned char id; const char* label; } rbtn[]={
+    {868,352,80,ID_FIRE,"FIRE"},{728,396,44,ID_USE,PB_LABEL_USE},{896,214,42,ID_WPN,"WPN"}};
+static const struct { short x,w; unsigned char id; const char* label; } tabs[]={
+    {8,86,ID_ESC,"ESC"},{104,86,ID_MAP,PB_LABEL_MAP},{866,86,ID_ENTER,"OK"}};
+#define TAB_Y 8
+#define TAB_HT 42
 static unsigned pad_down;                // held pad ids
+static int stick_on, stick_cx=STICK_X0, stick_cy=STICK_Y0, knob_x=STICK_X0, knob_y=STICK_Y0;
 static const struct { char c; unsigned char col[5]; } font[]={   // 5x7, bit 0 = top
-    {'<',{0x08,0x14,0x22,0x41,0x00}},{'>',{0x00,0x41,0x22,0x14,0x08}},
-    {'^',{0x04,0x02,0x7f,0x02,0x04}},{'v',{0x10,0x20,0x7f,0x20,0x10}},
     {'A',{0x7e,0x11,0x11,0x11,0x7e}},{'C',{0x3e,0x41,0x41,0x41,0x22}},{'E',{0x7f,0x49,0x49,0x49,0x41}},
     {'F',{0x7f,0x09,0x09,0x09,0x01}},{'I',{0x00,0x41,0x7f,0x41,0x00}},{'J',{0x20,0x40,0x41,0x3f,0x01}},
-    {'M',{0x7f,0x02,0x0c,0x02,0x7f}},
-    {'N',{0x7f,0x04,0x08,0x10,0x7f}},{'P',{0x7f,0x09,0x09,0x09,0x06}},{'R',{0x7f,0x09,0x19,0x29,0x46}},
+    {'K',{0x7f,0x08,0x14,0x22,0x41}},{'M',{0x7f,0x02,0x0c,0x02,0x7f}},
+    {'N',{0x7f,0x04,0x08,0x10,0x7f}},{'O',{0x3e,0x41,0x41,0x41,0x3e}},{'P',{0x7f,0x09,0x09,0x09,0x06}},
+    {'R',{0x7f,0x09,0x19,0x29,0x46}},
     {'S',{0x46,0x49,0x49,0x49,0x31}},{'T',{0x01,0x01,0x7f,0x01,0x01}},{'U',{0x3f,0x40,0x40,0x40,0x3f}},
     {'W',{0x3f,0x40,0x38,0x40,0x3f}},{'Y',{0x07,0x08,0x70,0x08,0x07}}};
-// The buttons at half resolution: ovl = their pixels, ovl_mask = where they cover the picture.
+// The controls at half resolution: ovl = their pixels, ovl_mask = where they cover the picture.
 #ifdef PB_SMALL_FB
 static uint32_t (*ovl)[OW/32], (*ovl_mask)[OW/32];
 // Each under 32 KB, mapped on its own (malloc would gather them into a big block).
@@ -402,28 +417,60 @@ static void alloc_overlay(void) {
 #else
 static uint32_t ovl[OH][OW/32], ovl_mask[OH][OW/32];
 #endif
+// A pixel of the overlay: black always wins over the white edge, so edges never cut a line.
 static void ovl_px(int x,int y,int on) {
     if(x<0||x>=OW||y<0||y>=OH)return;
     uint32_t m=1u<<(x&31);
+    if(!on && (ovl_mask[y][x>>5]&m) && (ovl[y][x>>5]&m))return;
     ovl_mask[y][x>>5]|=m;
     if(on)ovl[y][x>>5]|=m;else ovl[y][x>>5]&=~m;
 }
+// A ring (half-resolution centre and radius): black line w wide, 1-pixel white edge on both sides.
+static void ring(int cx,int cy,int r,int w) {
+    int ro=r+w/2+1, ri=r-(w+1)/2-1;   // outer and inner edge of the white
+    for(int pass=0;pass<2;++pass)
+        for(int y=cy-ro;y<=cy+ro;++y)for(int x=cx-ro;x<=cx+ro;++x) {
+            int d2=(x-cx)*(x-cx)+(y-cy)*(y-cy);
+            if(pass==0 && d2<=ro*ro && d2>=ri*ri)ovl_px(x,y,0);
+            if(pass==1 && d2<=(ro-1)*(ro-1) && d2>=(ri+1)*(ri+1))ovl_px(x,y,1);
+        }
+}
+static void rect_line(int x0,int y0,int x1,int y1,int w) {   // outline, w black, white edge
+    for(int y=y0-1;y<y1+1;++y)for(int x=x0-1;x<x1+1;++x)
+        if(!(x>=x0+w+1&&x<x1-w-1&&y>=y0+w+1&&y<y1-w-1))ovl_px(x,y,0);
+    for(int y=y0;y<y1;++y)for(int x=x0;x<x1;++x)
+        if(!(x>=x0+w&&x<x1-w&&y>=y0+w&&y<y1-w))ovl_px(x,y,1);
+}
+// Text centred on (cx,cy), dots sc pixels square, black with a white edge.
+static void text(const char* s,int cx,int cy,int sc) {
+    int len=(int)strlen(s), tx=cx-((6*len-1)*sc)/2, ty=cy-(7*sc)/2;
+    for(int pass=0;pass<2;++pass)
+        for(int k=0;k<len;++k)for(unsigned f=0;f<sizeof(font)/sizeof(font[0]);++f) {
+            if(font[f].c!=s[k])continue;
+            for(int cx_=0;cx_<5;++cx_)for(int cy_=0;cy_<7;++cy_)if(font[f].col[cx_]>>cy_&1) {
+                int x=tx+(6*k+cx_)*sc, y=ty+cy_*sc;
+                if(pass==0){for(int a=-1;a<=sc;++a)for(int b=-1;b<=sc;++b)ovl_px(x+a,y+b,0);}
+                else for(int a=0;a<sc;++a)for(int b=0;b<sc;++b)ovl_px(x+a,y+b,1);
+            }
+        }
+}
 static void update_overlay(void) {
     static unsigned drawn=~0u;
-    if(drawn==pad_down)return;
-    drawn=pad_down;
-    for(unsigned i=0;i<sizeof(buttons)/sizeof(buttons[0]);++i) {
-        int x0=buttons[i].x0/2,y0=buttons[i].y0/2,x1=buttons[i].x1/2,y1=buttons[i].y1/2;
-        int held=(pad_down>>buttons[i].id)&1;
-        for(int y=y0;y<y1;++y)for(int x=x0;x<x1;++x)
-            ovl_px(x,y,y<y0+2||y>=y1-2||x<x0+1||x>=x1-1?1:held);
-        int len=(int)strlen(buttons[i].label), sc=len>1?2:3;
-        int tx=x0+(x1-x0-(6*len-1)*sc)/2, ty=y0+(y1-y0-7*sc)/2;
-        for(int k=0;k<len;++k)for(unsigned f=0;f<sizeof(font)/sizeof(font[0]);++f) {
-            if(font[f].c!=buttons[i].label[k])continue;
-            for(int cx=0;cx<5;++cx)for(int cy=0;cy<7;++cy)if(font[f].col[cx]>>cy&1)
-                for(int a=0;a<sc;++a)for(int b=0;b<sc;++b)ovl_px(tx+(6*k+cx)*sc+a,ty+cy*sc+b,!held);
-        }
+    static int dcx=-1,dcy,dkx,dky;
+    if(drawn==pad_down && dcx==stick_cx && dcy==stick_cy && dkx==knob_x && dky==knob_y)return;
+    drawn=pad_down;dcx=stick_cx;dcy=stick_cy;dkx=knob_x;dky=knob_y;
+    memset(ovl,0,OH*sizeof(*ovl));memset(ovl_mask,0,OH*sizeof(*ovl_mask));
+    ring(stick_cx/2,stick_cy/2,STICK_R/2,2);
+    ring(knob_x/2,knob_y/2,KNOB_R/2,stick_on?4:2);
+    for(unsigned i=0;i<sizeof(rbtn)/sizeof(rbtn[0]);++i) {   // a held button gets a thicker ring
+        int held=(pad_down>>rbtn[i].id)&1, r=rbtn[i].r/2;
+        ring(rbtn[i].x/2,rbtn[i].y/2,r,held?5:2);
+        text(rbtn[i].label,rbtn[i].x/2,rbtn[i].y/2,r>=35?3:2);
+    }
+    for(unsigned i=0;i<sizeof(tabs)/sizeof(tabs[0]);++i) {
+        int held=(pad_down>>tabs[i].id)&1 || (tabs[i].id==ID_ENTER && (pad_down>>ID_YES&1));
+        rect_line(tabs[i].x/2,TAB_Y/2,(tabs[i].x+tabs[i].w)/2,(TAB_Y+TAB_HT)/2,held?3:1);
+        text(tabs[i].label,(tabs[i].x+tabs[i].w/2)/2,(TAB_Y+TAB_HT/2)/2,2);
     }
 }
 // Screen row y of the picture, with the buttons laid over it, into fb.
@@ -646,40 +693,154 @@ static unsigned char map_char(unsigned char c) {
 // Game-pad button ids (pb_console.c pad_names) -> Doom keys.
 static const unsigned char pad_keys[14]={KEY_UPARROW,KEY_DOWNARROW,KEY_LEFTARROW,KEY_RIGHTARROW,KEY_FIRE,
     KEY_USE,KEY_STRAFE_L,KEY_STRAFE_R,KEY_RSHIFT,KEY_ESCAPE,KEY_ENTER,KEY_TAB,'y',']'};
-static void pad_event(unsigned char c) {
-    int down=c>='a'&&c<'a'+14, id=down?c-'a':c-'A';
-    if(id<0||id>=14)return;
-    if((1u<<id)&0xCF){moved_at=DG_GetTicksMs();ever_moved=1;}   // press or release of a movement button
+static void set_pad(int id,int down) {
+    if(((pad_down>>id)&1)==(unsigned)down)return;
+    if((1u<<id)&0xCF){moved_at=DG_GetTicksMs();ever_moved=1;}   // press or release of a movement key
     if(down)pad_down|=1u<<id;else pad_down&=~(1u<<id);
-    if(id==13)key_nextweapon=']';   // vanilla leaves next-weapon unbound; bind it on first use
+    if(id==ID_WPN)key_nextweapon=']';   // vanilla leaves next-weapon unbound; bind it on first use
     push(down,pad_keys[id]);
 }
-static void read_input(void) {
-    unsigned char buf[64];
-    ssize_t n;
-    while((n=read(STDIN_FILENO,buf,sizeof(buf)))>0) {
-        for(ssize_t i=0;i<n;++i) {
-            if(buf[i]==0x1b) {
-                if(i+2<n && buf[i+1]=='G') {
-                    unsigned char c=buf[i+2];
-                    if(c=='!'||c=='.') {   // the panel started driving our frame (or had nothing to do)
-                        paced=1;in_flight=0;free_run=c=='.';
-                        ready_at=DG_GetTicksMs()+(c=='!'?drive_ms:0);
-                    } else pad_event(c);
-                    i+=2;continue;
-                }
-                if(i+2<n && (buf[i+1]=='[' || buf[i+1]=='O')) {
-                    unsigned char k=0;
-                    switch(buf[i+2]){case 'A':k=KEY_UPARROW;break;case 'B':k=KEY_DOWNARROW;break;
-                                     case 'C':k=KEY_RIGHTARROW;break;case 'D':k=KEY_LEFTARROW;break;}
-                    if(k){press(k);i+=2;continue;}
-                }
-                press(KEY_ESCAPE);continue;
-            }
-            if(buf[i]==3){restore();exit(0);}   // Ctrl-C (ISIG is off)
-            press(map_char(buf[i]));
-        }
+static void pad_event(unsigned char c) {   // the firmware's own pad (ESC]pbpad=1), if a program asks for it
+    int down=c>='a'&&c<'a'+14, id=down?c-'a':c-'A';
+    if(id>=0&&id<14)set_pad(id,down);
+}
+// ---- touch (ESC]pbtouch=1): where the fingers are, at most 2, turned into the controls above ----
+// OK answers a yes/no question with 'y' and is Enter otherwise. The game says whether a question is
+// up: PB_OK_YES_VAR names its global for that (Doom messageToPrint, Heretic askforquit); with
+// PB_OK_BOTH (Quake, whose menus ignore 'y') OK sends both; otherwise it is Enter alone (Wolfenstein
+// answers its questions with FIRE).
+#ifdef PB_OK_YES_VAR
+extern int PB_OK_YES_VAR;
+#define OK_YES() (PB_OK_YES_VAR!=0)
+#else
+#define OK_YES() 0
+#endif
+enum { F_NONE,F_STICK,F_BTN,F_TAB };
+static struct { int x,y,role; unsigned mask; } fing[2];
+static int nfing;
+static int nearest_button(int x,int y) {   // the right-hand button the touch is nearest, by radius
+    int best=0;long bd=-1;
+    for(unsigned i=0;i<sizeof(rbtn)/sizeof(rbtn[0]);++i) {
+        long dx=x-rbtn[i].x,dy=y-rbtn[i].y, d=(dx*dx+dy*dy)*10000/((long)rbtn[i].r*rbtn[i].r);
+        if(bd<0||d<bd){bd=d;best=(int)i;}
     }
+    return rbtn[best].id;
+}
+static unsigned tab_mask(int x) {
+    for(unsigned i=0;i<sizeof(tabs)/sizeof(tabs[0]);++i)
+        if(x>=tabs[i].x-12 && x<tabs[i].x+tabs[i].w+12) {
+            if(tabs[i].id!=ID_ENTER)return 1u<<tabs[i].id;
+#ifdef PB_OK_BOTH
+            return 1u<<ID_YES|1u<<ID_ENTER;
+#else
+            return OK_YES()?1u<<ID_YES:1u<<ID_ENTER;
+#endif
+        }
+    return 0;
+}
+static unsigned stick_keys(int x,int y) {
+    int dx=x-stick_cx, dy=y-stick_cy;
+    long d2=(long)dx*dx+(long)dy*dy;
+    if(d2>(long)STICK_R*STICK_R) {   // past the ring: drag the ring along so reversing is quick
+        double d=sqrt((double)d2), k=STICK_R/d;
+        stick_cx=x-(int)lrint(dx*k);stick_cy=y-(int)lrint(dy*k);
+        dx=x-stick_cx;dy=y-stick_cy;d2=(long)dx*dx+(long)dy*dy;
+    }
+    knob_x=x;knob_y=y;
+    if(d2<(long)STICK_DEAD*STICK_DEAD)return 0;
+    // 8 directions: a key is on when its axis is within 67.5 degrees of the push (sin 22.5 = 0.383).
+    double d=sqrt((double)d2), t=0.383*d;
+    unsigned m=0;
+    if(dy<-t)m|=1u<<ID_UP;
+    if(dy>t)m|=1u<<ID_DOWN;
+    if(dx<-t)m|=1u<<ID_LEFT;
+    if(dx>t)m|=1u<<ID_RIGHT;
+    if(d>STICK_RUN)m|=1u<<ID_RUN;
+    return m;
+}
+static void touches(int n,const int* px,const int* py) {
+    int x[2],y[2],from[2]={-1,-1};
+    for(int i=0;i<n;++i){x[i]=py[i];y[i]=539-px[i];}   // portrait panel -> the sideways screen
+    // Which old finger each new touch is: the nearest (both ways round tried for two).
+    #define D2(i,j) ((long)(x[i]-fing[j].x)*(x[i]-fing[j].x)+(long)(y[i]-fing[j].y)*(y[i]-fing[j].y))
+    const long near=250L*250;
+    if(n==2&&nfing==2){
+        if(D2(0,0)+D2(1,1)<=D2(0,1)+D2(1,0)){from[0]=0;from[1]=1;}else{from[0]=1;from[1]=0;}
+        for(int i=0;i<2;++i)if(D2(i,from[i])>near)from[i]=-1;
+    } else if(nfing==1) {
+        int best=-1;long bd=near;
+        for(int i=0;i<n;++i)if(D2(i,0)<=bd){bd=D2(i,0);best=i;}
+        if(best>=0)from[best]=0;
+    } else if(nfing==2&&n==1) from[0]=D2(0,0)<=D2(0,1)?(D2(0,0)<=near?0:-1):(D2(0,1)<=near?1:-1);
+    #undef D2
+    int had_stick=0;
+    for(int i=0;i<n;++i)if(from[i]>=0&&fing[from[i]].role==F_STICK)had_stick=1;
+    typeof(fing) nf={{0}};
+    unsigned m=0;
+    int stick=0;
+    for(int i=0;i<n;++i) {
+        nf[i].x=x[i];nf[i].y=y[i];
+        if(from[i]>=0){nf[i].role=fing[from[i]].role;nf[i].mask=fing[from[i]].mask;}
+        else if(y[i]<TAB_H){nf[i].role=F_TAB;nf[i].mask=tab_mask(x[i]);}
+        else if(x[i]<SPLIT_X && !had_stick){nf[i].role=F_STICK;nf[i].mask=0;had_stick=1;
+            stick_cx=x[i];stick_cy=y[i];}   // the stick starts where the thumb lands
+        else if(x[i]<SPLIT_X){nf[i].role=F_NONE;nf[i].mask=0;}   // a second thumb on the stick side
+        else {nf[i].role=F_BTN;nf[i].mask=0;}
+        if(nf[i].role==F_BTN && y[i]>=TAB_H && x[i]>=SPLIT_X-80)nf[i].mask=1u<<nearest_button(x[i],y[i]);
+        if(nf[i].role==F_STICK){nf[i].mask=stick_keys(x[i],y[i]);stick=1;}
+        m|=nf[i].mask;
+    }
+    memcpy(fing,nf,sizeof(fing));nfing=n;
+    stick_on=stick;
+    if(!stick){stick_cx=knob_x=STICK_X0;stick_cy=knob_y=STICK_Y0;}
+    for(int id=0;id<14;++id)if(((pad_down^m)>>id)&1 && !(m>>id&1))set_pad(id,0);   // releases first
+    for(int id=0;id<14;++id)if(((pad_down^m)>>id)&1)set_pad(id,1);
+}
+static int two(const unsigned char* p){return ((p[0]-'0')<<6)|(p[1]-'0');}
+static void read_input(void) {
+    static unsigned char buf[256];
+    static int len;
+    static uint32_t partial_at;   // when an unfinished escape sequence was left in buf
+    ssize_t r;
+    while(len<(int)sizeof(buf) && (r=read(STDIN_FILENO,buf+len,sizeof(buf)-(size_t)len))>0){len+=(int)r;partial_at=DG_GetTicksMs();}
+    int i=0;
+    while(i<len) {
+        unsigned char c=buf[i];
+        if(c!=0x1b) {
+            if(c==3){restore();exit(0);}   // Ctrl-C (ISIG is off)
+            press(map_char(c));++i;continue;
+        }
+        int have=len-i;
+        if(have>=2 && buf[i+1]!='G' && buf[i+1]!='[' && buf[i+1]!='O'){press(KEY_ESCAPE);++i;continue;}
+        if(have<3)break;
+        if(buf[i+1]=='G') {
+            unsigned char g=buf[i+2];
+            if(g=='T') {   // ESC G T n, then n x (x y), two characters each
+                if(have<4)break;
+                int n=buf[i+3]-'0';
+                if(n<0||n>2){i+=4;continue;}
+                if(have<4+4*n)break;
+                int tx[2],ty[2];
+                for(int f=0;f<n;++f){tx[f]=two(buf+i+4+4*f);ty[f]=two(buf+i+6+4*f);}
+                touches(n,tx,ty);
+                i+=4+4*n;continue;
+            }
+            if(g=='!'||g=='.') {   // the panel started driving our frame (or had nothing to do)
+                paced=1;in_flight=0;free_run=g=='.';
+                ready_at=DG_GetTicksMs()+(g=='!'?drive_ms:0);
+            } else pad_event(g);
+            i+=3;continue;
+        }
+        unsigned char k=0;
+        switch(buf[i+2]){case 'A':k=KEY_UPARROW;break;case 'B':k=KEY_DOWNARROW;break;
+                         case 'C':k=KEY_RIGHTARROW;break;case 'D':k=KEY_LEFTARROW;break;}
+        if(k){press(k);i+=3;}else{press(KEY_ESCAPE);++i;}
+    }
+    if(i>0){memmove(buf,buf+i,(size_t)(len-i));len-=i;}
+    // A lone Esc key (USB console) never gets the rest of a sequence: 60 ms with nothing more read
+    // and it is just Esc.
+    if(len && buf[0]==0x1b && len<3 && DG_GetTicksMs()-partial_at>60){press(KEY_ESCAPE);memmove(buf,buf+1,(size_t)--len);}
+    if(len==sizeof(buf))len=0;   // garbage: start again
 }
 int DG_GetKey(int* pressed,unsigned char* key) {
     read_input();
