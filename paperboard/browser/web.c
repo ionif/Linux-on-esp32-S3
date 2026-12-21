@@ -22,8 +22,10 @@
 #include <sys/wait.h>
 #include <termios.h>
 #include <unistd.h>
-#define PB_FONT_STORAGE
-#include "../common/font8x8_basic.h"
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wunused-const-variable"
+#include "fonts.h"                      // browse's Noto Sans faces (4-bit coverage)
+#pragma GCC diagnostic pop
 #include "../common/bookmarks.h"
 
 #define W 960                   // panel buffer, landscape rows as in Doom's flush (see px)
@@ -52,17 +54,73 @@ static void px(int x,int y,int black) {   // upright x, y
     if(black)fb[ly][lx>>5]|=1u<<(lx&31);else fb[ly][lx>>5]&=~(1u<<(lx&31));
 }
 static void rect(int x0,int y0,int x1,int y1,int black){for(int y=y0;y<y1;++y)for(int x=x0;x<x1;++x)px(x,y,black);}
-static void box(int x0,int y0,int x1,int y1,int t) {
-    rect(x0,y0,x1,y0+t,1);rect(x0,y1-t,x1,y1,1);rect(x0,y0,x0+t,y1,1);rect(x1-t,y0,x1,y1,1);
+// Rounded rectangles: filled, or an outline t thick. Corners are quarter circles of radius r.
+static int in_round(int x,int y,int x0,int y0,int x1,int y1,int r) {
+    if(x<x0||x>=x1||y<y0||y>=y1)return 0;
+    int dx=x<x0+r?x0+r-x:x>=x1-r?x-(x1-1-r):0, dy=y<y0+r?y0+r-y:y>=y1-r?y-(y1-1-r):0;
+    return dx*dx+dy*dy<=r*r;
 }
-static int text(int x,int y,int sc,const char* s,int black,int max_chars) {   // returns end x
-    for(int n=0;*s && n<max_chars;++s,++n,x+=8*sc) {
-        unsigned char c=(unsigned char)*s;
-        if(c>=128)c='?';
-        for(int r=0;r<8;++r)for(int b=0;b<8;++b)
-            if(font8x8_basic[c][r]>>b&1)rect(x+b*sc,y+r*sc,x+(b+1)*sc,y+(r+1)*sc,black);
+static void round_fill(int x0,int y0,int x1,int y1,int r,int black) {
+    for(int y=y0;y<y1;++y)for(int x=x0;x<x1;++x)if(in_round(x,y,x0,y0,x1,y1,r))px(x,y,black);
+}
+static void round_box(int x0,int y0,int x1,int y1,int r,int t) {
+    for(int y=y0;y<y1;++y)for(int x=x0;x<x1;++x)
+        if(in_round(x,y,x0,y0,x1,y1,r)&&!in_round(x,y,x0+t,y0+t,x1-t,y1-t,r-t))px(x,y,1);
+}
+// Text in browse's faces, UTF-8. scale 2 doubles a face, sampling its coverage smoothly (the marks).
+static const struct glyph* glyph(const struct face* f,unsigned cp) {
+    int lo=0,hi=f->n-1;
+    while(lo<=hi){int m=(lo+hi)/2;if(f->g[m].cp==cp)return &f->g[m];if(f->g[m].cp<cp)lo=m+1;else hi=m-1;}
+    return cp=='?'?NULL:glyph(f,'?');
+}
+static unsigned next_cp(const char** s) {
+    const unsigned char* u=(const unsigned char*)*s;
+    unsigned c=*u++;
+    if(c>=0xc0&&c<0xe0&&*u)c=(c&31)<<6|(*u++&63);
+    else if(c>=0xe0&&c<0xf0&&u[0]&&u[1]){c=(c&15)<<12|(u[0]&63)<<6|(u[1]&63);u+=2;}
+    else if(c>=0x80){while((*u&0xc0)==0x80)++u;c='?';}
+    *s=(const char*)u;
+    return c;
+}
+static int cov(const struct face* f,const struct glyph* g,int x,int y) {   // 0..15, 0 outside
+    if(x<0||y<0||x>=g->w||y>=g->h)return 0;
+    return f->bits[g->off+y*((g->w+1)/2)+x/2]>>(x&1?0:4)&15;
+}
+static int text_w(const struct face* f,const char* s,int sc) {
+    int w=0;
+    while(*s){const struct glyph* g=glyph(f,next_cp(&s));if(g)w+=g->adv*sc;}
+    return w;
+}
+static int ftext(const struct face* f,int x,int base,const char* s,int black,int sc) {   // returns end x
+    while(*s) {
+        const struct glyph* g=glyph(f,next_cp(&s));
+        if(!g)continue;
+        for(int y=0;y<g->h*sc;++y)for(int xx=0;xx<g->w*sc;++xx) {
+            int v;
+            if(sc==1)v=cov(f,g,xx,y);
+            else {   // bilinear, in 1/sc steps
+                int fx=(2*xx+1-sc)*8/sc, fy=(2*y+1-sc)*8/sc;   // 16ths of a source pixel, centre-aligned
+                int ix=fx>>4,iy=fy>>4,ax=fx&15,ay=fy&15;
+                if(fx<0){ix=-1;ax=16+fx;} if(fy<0){iy=-1;ay=16+fy;}
+                v=(cov(f,g,ix,iy)*(16-ax)*(16-ay)+cov(f,g,ix+1,iy)*ax*(16-ay)+cov(f,g,ix,iy+1)*(16-ax)*ay+cov(f,g,ix+1,iy+1)*ax*ay)>>8;
+            }
+            if(v>=7)px(x+g->x0*sc+xx,base+g->y0*sc+y,black);
+        }
+        x+=g->adv*sc;
     }
     return x;
+}
+// Text cut to a width, with an ellipsis if it had to be cut.
+static void ftext_fit(const struct face* f,int x,int base,const char* s,int black,int maxw) {
+    char b[160];
+    snprintf(b,sizeof(b),"%s",s);
+    if(text_w(f,b,1)<=maxw){ftext(f,x,base,b,black,1);return;}
+    int ew=text_w(f,"\xe2\x80\xa6",1);
+    size_t n=strlen(b);
+    while(n>0){--n;while(n>0&&((unsigned char)b[n]&0xc0)==0x80)--n;b[n]=0;if(text_w(f,b,1)+ew<=maxw)break;}
+    while(n>0&&b[n-1]==' ')b[--n]=0;
+    strcat(b,"\xe2\x80\xa6");
+    ftext(f,x,base,b,black,1);
 }
 static void flush(void) {   // changed rows to the panel as column packets, as Doom does
     unsigned char pkt[MAXPKT];
@@ -102,25 +160,24 @@ static void dump(const char* path) {
 static struct bookmark bm[BM_MAX];
 static int nbm;
 #define PER_PAGE 8
-#define CX0 13                  // cards: 2 x 4, as the games menu
-#define CY0 104
+#define CX0 14                  // cards: 2 x 4
+#define CY0 116
 #define CW 250
-#define CH 190
-#define CDX 264
-#define CDY 198
-#define MARK_H 120              // the mark's area at the top of a card
+#define CH 176
+#define CDX 262
+#define CDY 188
 #define BAR_X0 14
-#define BAR_Y0 14
-#define BAR_X1 392
-#define BAR_Y1 72
-#define QUIT_X0 404
+#define BAR_Y0 22
+#define BAR_X1 414
+#define BAR_Y1 86
+#define QUIT_X0 426
 #define QUIT_X1 526
-#define ARROW_Y0 904
-#define ARROW_Y1 952
-#define PREV_X0 13
-#define PREV_X1 103
-#define NEXT_X0 437
-#define NEXT_X1 527
+#define ARROW_Y0 884
+#define ARROW_Y1 944
+#define PREV_X0 14
+#define PREV_X1 124
+#define NEXT_X0 416
+#define NEXT_X1 526
 #define HIT_BAR -2
 #define HIT_QUIT -3
 #define HIT_PREV -5             // (-1 nothing, -4 no tap yet: see main)
@@ -132,8 +189,13 @@ static void card_rect(int i,int* x0,int* y0,int* x1,int* y1) {
     *x0=CX0+(i%2)*CDX;*y0=CY0+(i/2)*CDY;*x1=*x0+CW;*y1=*y0+CH;
 }
 // The mark: a short all-capitals first word as it is (NPR, LWN, CNN), else the initials of the words
-// (Hacker News: HN), or the first letter of a single word (Wikipedia: W).
-static void mark_of(const char* name,char* m,size_t n) {
+// (Hacker News: HN), or the first letter of a single word (Wikipedia: W). A long name (a saved page's
+// title, more than 3 words) gets its site's first letter instead.
+static void site_of(const char* url,char* out,size_t n);
+static void mark_of(const char* name,const char* url,char* m,size_t n) {
+    int words=0;
+    for(const char* s=name;*s;){while(*s==' ')++s;if(*s)++words;while(*s&&*s!=' ')++s;}
+    if(words>3){char site[60];site_of(url,site,sizeof(site));m[0]=(char)toupper((unsigned char)site[0]);m[1]=0;return;}
     size_t k=0,fw=strcspn(name," ");
     int caps=fw>=2&&fw<=4;
     for(size_t i=0;i<fw;++i)if(!isupper((unsigned char)name[i])&&!isdigit((unsigned char)name[i]))caps=0;
@@ -153,22 +215,24 @@ static void site_of(const char* url,char* out,size_t n) {   // the host, without
     if(l>=n)l=n-1;
     memcpy(out,s,l);out[l]=0;
 }
-static void arrow(int x0,int x1,int left,int on) {
-    box(x0,ARROW_Y0,x1,ARROW_Y1,on?4:1);
+static void arrow(int x0,int x1,int left,int on,int pressed) {
     if(!on)return;
+    if(pressed)round_fill(x0,ARROW_Y0,x1,ARROW_Y1,14,1);else round_box(x0,ARROW_Y0,x1,ARROW_Y1,14,2);
     int cx=(x0+x1)/2,cy=(ARROW_Y0+ARROW_Y1)/2;
-    for(int d=0;d<=12;++d){int x=left?cx-12+d*2:cx+12-d*2;rect(left?x:x-1,cy-d,left?x+2:x+1,cy+d+1,1);}
+    for(int d=0;d<=11;++d){int x=left?cx-9+d*2:cx+9-d*2;rect(left?x:x-1,cy-d,left?x+2:x+1,cy+d+1,!pressed);}
+}
+static void magnifier(int cx,int cy,int black) {
+    for(int y=-11;y<=11;++y)for(int x=-11;x<=11;++x){int d=x*x+y*y;if(d<=100&&d>=58)px(cx+x,cy+y,black);}
+    for(int k=0;k<9;++k)rect(cx+7+k,cy+7+k,cx+10+k,cy+10+k,black);
 }
 static void draw_page(int pressed) {      // pressed: what is under the finger (a bookmark or HIT_*), or -1
     rect(0,0,PW,PH,0);
-    // The bar
-    if(pressed==HIT_BAR)rect(BAR_X0,BAR_Y0,BAR_X1,BAR_Y1,1);
-    box(BAR_X0,BAR_Y0,BAR_X1,BAR_Y1,4);
-    text(BAR_X0+16,BAR_Y0+21,2,"Search or type a URL",pressed!=HIT_BAR,21);
-    if(pressed==HIT_QUIT)rect(QUIT_X0,BAR_Y0,QUIT_X1,BAR_Y1,1);
-    box(QUIT_X0,BAR_Y0,QUIT_X1,BAR_Y1,4);
-    text(QUIT_X0+17,BAR_Y0+17,3,"QUIT",pressed!=HIT_QUIT,4);
-    text(18,82,2,note?note:"in browse, a bookmarks a page",1,31);
+    int pb=pressed==HIT_BAR, pq=pressed==HIT_QUIT;
+    if(pb)round_fill(BAR_X0,BAR_Y0,BAR_X1,BAR_Y1,16,1);else round_box(BAR_X0,BAR_Y0,BAR_X1,BAR_Y1,16,2);
+    magnifier(BAR_X0+32,BAR_Y0+29,!pb);
+    ftext(&f_body,BAR_X0+60,BAR_Y0+39,"Search or type a URL",!pb,1);
+    if(pq)round_fill(QUIT_X0,BAR_Y0,QUIT_X1,BAR_Y1,16,1);else round_box(QUIT_X0,BAR_Y0,QUIT_X1,BAR_Y1,16,2);
+    ftext(&f_bold,(QUIT_X0+QUIT_X1-text_w(&f_bold,"Quit",1))/2,BAR_Y0+39,"Quit",!pq,1);
     if(page>=npages())page=npages()-1;
     if(page<0)page=0;
     for(int k=0;k<PER_PAGE;++k) {
@@ -176,26 +240,25 @@ static void draw_page(int pressed) {      // pressed: what is under the finger (
         if(g>=nbm)break;
         int x0,y0,x1,y1;card_rect(k,&x0,&y0,&x1,&y1);
         int inv=g==pressed;
-        box(x0,y0,x1,y1,3);
-        if(inv)rect(x0+3,y0+3,x1-3,y1-3,1);
-        char m[8];mark_of(bm[g].name,m,sizeof(m));
-        int ml=(int)strlen(m),sc=ml<=2?8:6;   // the mark, centred in its area
-        text(x0+CW/2-ml*4*sc,y0+(MARK_H-8*sc)/2+6,sc,m,!inv,ml);
-        rect(x0+12,y0+MARK_H,x1-12,y0+MARK_H+2,!inv);
-        const char* name=bm[g].name;
-        int len=(int)strlen(name),fit=(CW-18)/16;
-        text(x0+10,y0+MARK_H+12,len<=9?3:2,name,!inv,len<=9?len:fit);
-        char site[40];site_of(bm[g].url,site,sizeof(site));
-        text(x0+10,y0+MARK_H+(len<=9?44:38),1,site,!inv,28);
+        if(inv)round_fill(x0,y0,x1,y1,18,1);else round_box(x0,y0,x1,y1,18,2);
+        char m[8];mark_of(bm[g].name,bm[g].url,m,sizeof(m));
+        ftext(&f_h1,x0+(CW-text_w(&f_h1,m,2))/2,y0+82,m,!inv,2);
+        ftext_fit(&f_bold,x0+18,y0+130,bm[g].name,!inv,CW-36);
+        char site[60];site_of(bm[g].url,site,sizeof(site));
+        ftext_fit(&f_small,x0+18,y0+154,site,!inv,CW-36);
     }
     int n=npages();
     if(n>1) {
-        char line[16];
-        arrow(PREV_X0,PREV_X1,1,page>0);
-        arrow(NEXT_X0,NEXT_X1,0,page<n-1);
-        snprintf(line,sizeof(line),"%d / %d",page+1,n);
-        text(PW/2-(int)strlen(line)*12,ARROW_Y0+12,3,line,1,9);
+        char line[24];
+        arrow(PREV_X0,PREV_X1,1,page>0,pressed==HIT_PREV);
+        arrow(NEXT_X0,NEXT_X1,0,page<n-1,pressed==HIT_NEXT);
+        snprintf(line,sizeof(line),"%d of %d",page+1,n);
+        ftext(&f_bold,(PW-text_w(&f_bold,line,1))/2,ARROW_Y0+38,line,1,1);
+    } else {
+        const char* h=note?note:"Press a while reading to bookmark a page";
+        ftext(&f_small,(PW-text_w(&f_small,h,1))/2,ARROW_Y0+36,h,1,1);
     }
+    if(n>1&&note)ftext(&f_small,(PW-text_w(&f_small,note,1))/2,ARROW_Y0-12,note,1,1);
 }
 static int hit(int x,int y) {
     if(y<BAR_Y1+10) {
