@@ -68,7 +68,8 @@ def log(seconds, path=None):
 def wait_boot(seconds=120):
     """Return once Linux is up. The boot log is often lost (the USB console drops output while the
     host is not reading, and the port goes away during the reset), so after 20 s also ask: a Return
-    every 5 s, and a shell prompt in reply means it booted. A Return is harmless to init and to the ROM."""
+    every 5 s, and a shell prompt in reply means it booted. A Return is harmless to init and to the ROM.
+    From 40 s the Return comes after a Ctrl-C, which leaves the home screen the board boots into."""
     start = time.time()
     end = start + seconds
     buf = b''
@@ -84,7 +85,9 @@ def wait_boot(seconds=120):
             if time.time() >= next_poke:
                 next_poke = time.time() + 5
                 buf = buf[-64:]
-                s.write(b'\r')
+                # From 40 s (boot is done by then) a Ctrl-C first: the panel's shell starts on the home
+                # screen, which answers nothing; Ctrl-C leaves it for the prompt.
+                s.write(b'\x03\r' if time.time() >= start + 40 else b'\r')
         except Exception:
             s = None
             continue
