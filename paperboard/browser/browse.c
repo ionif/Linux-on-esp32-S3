@@ -6,10 +6,14 @@
 // page furniture are dropped; headings, paragraphs, lists, quotes, code and links are kept, laid out
 // in pages (no scrolling: one refresh per page turn suits e-paper). Inside <main>/<article> only that
 // part is shown. No JavaScript, no CSS. Links get small numbers; type the number and Enter to follow.
+//   browse --go                   open with the address prompt (the start page's bar)
+//   browse (no address)           the start page, web, if it is installed
 // Keys: space n j (down/right arrow) next page; b p k (up/left) previous; 0-9 + Enter follow link;
-//       g or / type a URL or search words + Enter (words go to DuckDuckGo lite); h or Backspace back; c clean refresh; r reload; q or Ctrl-C quit.
+//       g or / type a URL or search words + Enter (words go to DuckDuckGo lite); h or Backspace back (from the start page's first page: back to it); a bookmark this page
+//       (../common/bookmarks.h); c clean refresh; r reload; q or Ctrl-C quit.
 // Environment: BROWSE_CA (CA bundle, default /usr/share/browse/roots.pem: mkroots.py), BROWSE_INSECURE=1 (no TLS checks).
 #define _GNU_SOURCE
+#include "../common/bookmarks.h"
 #include <ctype.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -84,10 +88,11 @@ struct parser {
     int type, depth, style, emitted, link, linkvis, space, pre, quote, intitle, titlen;
     int lists, ol[8], olc[8];
     int cell;                          // inside a table cell: block tags become spaces
-    char prefix[16];
+    char prefix[24];
     int main_depth;
     char skipname[16]; int skip;       // skipping an element (and same-name nesting)
     int latin1;
+    char score[12]; int scoring;       // a thread's comment score, moved onto its author line
 };
 
 static void put_bytes(struct parser* p, const void* s, size_t n) {
@@ -108,7 +113,7 @@ static void flush_block(struct parser* p) {
             grow(&d->b, &d->cap, d->n + 8 + p->tn);
             unsigned char* h = (unsigned char*)d->b + d->n;
             h[0] = (unsigned char)(p->pre ? B_PRE : p->type == B_P && p->quote ? B_QUOTE : p->type);
-            h[1] = (unsigned char)p->depth;
+            h[1] = (unsigned char)(p->quote && !p->pre && p->type == B_P ? (p->lists + p->quote - 1 < 5 ? p->lists + p->quote - 1 : 5) : p->depth);
             h[2] = p->main_depth > 0 ? BF_MAIN : 0;
             h[3] = 0;
             uint32_t n = (uint32_t)p->tn;
@@ -264,6 +269,7 @@ static const char* furniture[] = {   // class/id words of page furniture (reader
     "newsletter", "subscribe", "comment", "breadcrumb", "skip", "editsection", "noprint", "navbox",
     "catlinks", "mw-jump", "dropdown", "sr-only", "visually-hidden", "screen-reader", "popup", "modal", "toolbar",
 };
+static int keep_comments;   // on a discussion thread (/comments/ in the address) comments are the page
 static int is_furniture(const char* tag) {
     char v[512], low[512];
     for (int k = 0; k < 2; ++k) {
@@ -272,12 +278,13 @@ static int is_furniture(const char* tag) {
         for (; v[i]; ++i) low[i] = (char)tolower((unsigned char)v[i]);
         low[i] = 0;
         for (size_t j = 0; j < sizeof(furniture) / sizeof(furniture[0]); ++j)
-            if (strstr(low, furniture[j])) return 1;
+            if (strstr(low, furniture[j]) && !(keep_comments && !strcmp(furniture[j], "comment"))) return 1;
     }
     return 0;
 }
 
 static void handle_tag(struct parser* p) {
+    char v2[64];
     char* tg = p->tag;
     tg[p->tl] = 0;
     int close = tg[0] == '/';
@@ -310,6 +317,19 @@ static void handle_tag(struct parser* p) {
         return;
     }
     if (is(name, "table tr")) { p->cell = 0; emit_block(p, B_P); p->depth = p->lists; return; }
+    if (keep_comments && !strcmp(name, "p") && !close && attr(tg, "class", v2, sizeof(v2)) && strstr(v2, "comment_score")) {
+        emit_block(p, B_P); p->scoring = 1; return;                      // Redlib: the score sits apart...
+    }
+    if (p->scoring && close && !strcmp(name, "p")) {
+        size_t a = 0, n = 0;
+        while (a < p->tn && p->t[a] == ' ') a++;
+        while (a < p->tn && n < sizeof(p->score) - 1 && p->t[a] != ' ') p->score[n++] = p->t[a++];
+        p->score[n] = 0; p->tn = 0; p->space = 0; p->scoring = 0; return;
+    }
+    if (keep_comments && !strcmp(name, "summary") && !close && p->score[0]) {   // ...put it before the author
+        emit_block(p, B_P); p->depth = p->lists;
+        snprintf(p->prefix, sizeof(p->prefix), "%s \xe2\x80\xa2 ", p->score); p->score[0] = 0; return;
+    }
     if (is(name, "p div section header figure figcaption dl address details summary center fieldset caption")) {
         if (p->cell) { if (p->tn) p->space = 1; return; }   // a table row reads as one line
         emit_block(p, B_P); p->depth = p->lists; return;
@@ -444,6 +464,7 @@ static int is_ddg(const char* url) {
 static int load(struct doc* d, const char* url, char* final_url, size_t fsz, char* err, size_t esz) {
     static struct parser p;
     memset(&p, 0, sizeof(p));
+    keep_comments = strstr(url, "/comments/") != NULL;
     doc_free(d);
     p.d = d; p.link = -1;
     struct fetch f = { .p = &p };
@@ -723,7 +744,7 @@ static int layout_page(const struct doc* d, struct pos* ps, int draw) {
                     if (u[i].link >= 0) { hline(x, xe, base + 2); if (i + 1 < nu && u[i + 1].link == u[i].link && !u[i + 1].marker) hline(xe, xe + u[i + 1].space, base + 2); }
                     x = xe;
                 }
-                if (type == B_QUOTE) vline(indent - 10, y, y + lh);
+                if (type == B_QUOTE) for (int k = 0; k <= depth; ++k) vline(MARGIN + 18 * (k + 1) - 10, y, y + lh);   // a bar per level
                 if (type == B_H1 && s >= e) hline(MARGIN, W - MARGIN, y + lh - 3);
             }
             (void)brk;
@@ -884,6 +905,8 @@ int main(int argc, char** argv) {
         fprintf(stderr, "browse: %d pages\n", npages);
         return dump_pgm(&doc, atoi(argv[2]) - 1, argv[4]);
     }
+    if (argc < 2 && !getenv("BROWSE_HOME")) execlp("web", "web", (char*)NULL);   // the start page (if there is none, NPR)
+    int prompt = argc > 1 && !strcmp(argv[1], "--go"), home = getenv("BROWSE_HOME") != NULL;
     fd = open("/dev/epd", O_WRONLY);
     if (fd < 0) { perror("browse: /dev/epd"); return 1; }
     if (isatty(STDIN_FILENO) && !tcgetattr(STDIN_FILENO, &saved)) {
@@ -892,12 +915,17 @@ int main(int argc, char** argv) {
     }
     signal(SIGINT, on_sig); signal(SIGTERM, on_sig); signal(SIGHUP, on_sig);
     ctl("\033]pbgfx=1\007");
-    normalize(argc > 1 ? argv[1] : "text.npr.org", url, sizeof(url));
-    snprintf(hist[0], sizeof(hist[0]), "%s", url); nhist = 1;
-    go(url, 0);
     int page = 0, turns = 0;
     char num[8] = ""; int nn = 0;
     char typed[512] = ""; int typing = 0, tl = 0;
+    if (prompt) {   // nothing loaded yet: the prompt on a blank window; Esc goes back
+        nhist = 0; typing = 1;
+        memset(fb, 0, sizeof(fb)); footer("Go to or search: _", ""); flush_panel();
+    } else {
+        normalize(argc > 1 ? argv[1] : "text.npr.org", url, sizeof(url));
+        snprintf(hist[0], sizeof(hist[0]), "%s", url); nhist = 1;
+        go(url, 0);
+    }
     while (!stop) {
         unsigned char c;
         ssize_t r = read(STDIN_FILENO, &c, 1);
@@ -905,8 +933,8 @@ int main(int argc, char** argv) {
         int newpage = page, redraw = 0;
         if (c == 3) break;
         if (typing) {
-            if (c == '\r' || c == '\n') { typing = 0; typed[tl] = 0; if (tl) { if (strchr(typed, ' ') || (!strchr(typed, '.') && !strstr(typed, "://"))) search_url(typed, url, sizeof(url)); else normalize(typed, url, sizeof(url)); hpage[nhist - 1] = page; if (nhist < HIST) nhist++; else memmove(hist, hist + 1, sizeof(hist[0]) * (HIST - 1)); snprintf(hist[nhist - 1], sizeof(hist[0]), "%s", url); go(url, 0); page = 0; } else redraw = 1; }
-            else if (c == 27) { typing = 0; redraw = 1; }
+            if (c == '\r' || c == '\n') { typing = 0; typed[tl] = 0; if (tl) { if (strchr(typed, ' ') || (!strchr(typed, '.') && !strstr(typed, "://"))) search_url(typed, url, sizeof(url)); else normalize(typed, url, sizeof(url)); if (nhist) hpage[nhist - 1] = page; if (nhist < HIST) nhist++; else memmove(hist, hist + 1, sizeof(hist[0]) * (HIST - 1)); snprintf(hist[nhist - 1], sizeof(hist[0]), "%s", url); go(url, 0); page = 0; } else if (!nhist) break; else redraw = 1; }
+            else if (c == 27) { typing = 0; if (!nhist) break; redraw = 1; }
             else if (c == 127 || c == 8) { if (tl) tl--; }
             else if (c >= ' ' && tl < (int)sizeof(typed) - 1) typed[tl++] = (char)c;
             if (typing) { typed[tl] = 0; char s[600]; snprintf(s, sizeof(s), "Go to or search: %s_", typed); if (npages) { render(&doc, page, s); } else { memset(fb, 0, sizeof(fb)); footer(s, ""); } flush_panel(); continue; }
@@ -937,6 +965,13 @@ int main(int argc, char** argv) {
         else if (c == 'h' || c == 127 || c == 8) {
             if (nn) { nn = 0; num[0] = 0; redraw = 1; }
             else if (nhist > 1) { nhist--; go(hist[nhist - 1], hpage[nhist - 1]); page = npages ? hpage[nhist - 1] : 0; if (page >= npages) page = npages - 1; continue; }
+            else if (home) break;   // back past the first page: the start page
+        }
+        else if (c == 'a' && cur[0]) {
+            int r2 = bm_add(cur, doc.title[0] ? doc.title : cur);
+            const char* s = r2 < 0 ? "Could not save the bookmark" : r2 ? "Already bookmarked" : "Bookmarked";
+            if (npages) { render(&doc, page, s); flush_panel(); }
+            continue;
         }
         else if (c == 'r') { go(cur, page); if (page >= npages) page = npages ? npages - 1 : 0; continue; }
         else if (c == 'c') { ctl("\033]pbclear\007"); redraw = 1; }

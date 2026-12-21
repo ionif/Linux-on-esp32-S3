@@ -186,6 +186,9 @@ userspace() {
         -O2 -Wall -Wextra "$repo/paperboard/linux/cpubench.c" -o "$exp/out/programs/cpubench"
     "$base/crosstool-NG/builds/xtensa-esp32s3-linux-uclibcfdpic/bin/xtensa-esp32s3-linux-uclibcfdpic-gcc" \
         -O2 -Wall -Wextra "$repo/paperboard/linux/pooltest.c" -o "$exp/out/programs/pooltest"
+    # web (paperboard/browser/web.c): browse's full-screen start page (bookmarks), as the games menu.
+    (source "$exp/programs/env.sh" && "$CC" $CFLAGS -Os -Wall -Wextra -Wno-format-truncation "$repo/paperboard/browser/web.c" \
+        -o "$exp/out/programs/web" -Wl,--gc-sections,-z,stack-size=16384)
     # browse (paperboard/browser): reader web browser. Buildroot's compiler wrapper (its sysroot has
     # libcurl + mbedTLS); the Xtensa tools need the ESP32-S3 core config to read its libraries.
     XTENSA_GNU_CONFIG="$base/xtensa-dynconfig/esp32s3.so" \
