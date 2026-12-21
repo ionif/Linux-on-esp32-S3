@@ -148,6 +148,12 @@ static const int e_data_pins[8]={6,14,7,12,9,11,8,10};
 // again onto two more rows (two streaks through the prompt, whose '#' is on that edge).
 #define E_PRE 0
 #define E_POST 2
+// Edge alignment knobs (user's photo, 2026-12-21: a ~4 px strip at one edge and a line at another keep
+// what epdiy drew at boot, so the engine never drives them). epdiy sends a dummy byte before each row in
+// 8-bit mode. ESC]pbshift=N: each row starts N bytes (4 px each) earlier (N<0) or later (N>0), -4..4;
+// the row buffers have zero margins for it. ESC]pbgates=N: bare gate pulses at frame start (1..3).
+static volatile int e_shift=0, e_gates=2;
+#define E_MARGIN 16
 // Pixel mode: pbgfx=1 keeps PaperBoy's 480-px window, centered, so programs drawing 480 px wide are
 // unchanged; pbgfx=2 takes all 540 px (same planes, no extra memory).
 #define GFX_W 480
@@ -327,6 +333,7 @@ static IRAM_ATTR void e_send(const uint8_t* row) {
         if(zero && e_shifted_zero && (e_mode&2)){++e_rows_skipped;return;}
         dma_descriptor_t* d=&e_dsc[zero?2:row==e_buf[0]?0:1];
         d->dw0.owner=DMA_DESCRIPTOR_BUFFER_OWNER_DMA;
+        if(!zero)d->buffer=(void*)(row-e_shift);
         LCD_CAM.lc_dma_int_clr.val=2;
         GDMA.channel[e_dma_ch].out.link.addr=(uint32_t)d;
         GDMA.channel[e_dma_ch].out.link.start=1;
@@ -336,7 +343,7 @@ static IRAM_ATTR void e_send(const uint8_t* row) {
         gpio_set_level(E_GDCK,0);gpio_set_level(E_SDLE,1);gpio_set_level(E_SDLE,0);gpio_set_level(E_GDCK,1);
         if(zero && e_shifted_zero && (e_mode&2)){++e_rows_skipped;return;}
         e_dma_done=false;
-        esp_lcd_panel_io_tx_color(e_io,-1,row,E_ROW_BYTES);
+        esp_lcd_panel_io_tx_color(e_io,-1,row==e_zero?row:row-e_shift,E_ROW_BYTES);
     }
     e_shifted_zero=zero;
     e_cyc_tx+=esp_cpu_get_cycle_count()-c1;++e_rows_sent;
@@ -416,8 +423,9 @@ static esp_err_t e_bus_init(void) {
     if(err!=ESP_OK)return err;
     if((err=e_io_init())!=ESP_OK)return err;
     for(int i=0;i<2;++i) {
-        e_buf[i]=heap_caps_aligned_calloc(16,1,E_ROW_BYTES+16,MALLOC_CAP_DMA);
-        if(!e_buf[i])return ESP_ERR_NO_MEM;
+        uint8_t* raw=heap_caps_aligned_calloc(16,1,E_MARGIN+E_ROW_BYTES+16+E_MARGIN,MALLOC_CAP_DMA);   // zero margins: pbshift
+        if(!raw)return ESP_ERR_NO_MEM;
+        e_buf[i]=raw+E_MARGIN;
     }
     e_zero=heap_caps_aligned_calloc(16,1,E_ROW_BYTES+16,MALLOC_CAP_DMA);
     return e_zero?ESP_OK:ESP_ERR_NO_MEM;
@@ -520,7 +528,7 @@ static void e_frame_start(void) {
     gpio_set_level(E_GDCK,1);esp_rom_delay_us(7);gpio_set_level(E_GDSP,0);esp_rom_delay_us(10);
     gpio_set_level(E_GDCK,0);gpio_set_level(E_GDCK,1);esp_rom_delay_us(8);gpio_set_level(E_GDSP,1);
     esp_rom_delay_us(10);gpio_set_level(E_GDCK,0);
-    for(int i=0;i<2;++i){gpio_set_level(E_GDCK,1);gpio_set_level(E_GDCK,0);}
+    for(int i=0;i<e_gates;++i){gpio_set_level(E_GDCK,1);gpio_set_level(E_GDCK,0);}
     for(int i=0;i<E_PRE;++i)e_send(e_zero);
 }
 static void e_frame_end(void) {
@@ -1557,6 +1565,8 @@ static bool pb_control(const uint8_t* d,size_t n) {
     else if(m>4 && !memcmp(p,"pad=",4)){if(e_gfx||!pb_num(d,8,n-1))req_pad=pb_num(d,8,n-1)!=0;}
     else if(m>6 && !memcmp(p,"touch=",6)){if(e_gfx)tp_raw=pb_num(d,10,n-1)!=0;}
     else if(m>5 && !memcmp(p,"tilt=",5)){if(e_gfx)tp_tilt=pb_num(d,9,n-1)!=0;}
+    else if(m>6 && !memcmp(p,"shift=",6)){bool neg=d[10]=='-';int v=pb_num(d,neg?11:10,n-1);v=neg?-v:v;if(v>=-4&&v<=4){e_shift=v;req_clear=true;if(e_task)xTaskNotifyGive(e_task);}}
+    else if(m>6 && !memcmp(p,"gates=",6)){int v=pb_num(d,10,n-1);if(v>=1&&v<=3){e_gates=v;req_clear=true;if(e_task)xTaskNotifyGive(e_task);}}
     else if(m>4 && !memcmp(p,"eng=",4)){eng_wanted=pb_num(d,8,n-1)!=0;if(eng_wanted&&!e_on)e_tried=false;}
     return true;
 }
