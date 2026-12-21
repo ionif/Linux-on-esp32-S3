@@ -122,6 +122,7 @@ def pack(selected, output):
         install(PROGRAMS / 'games', tree / 'usr/bin/games')   # game menu (paperboard/linux/games.c)
         install(PROGRAMS / 'pbfilm', tree / 'usr/bin/pbfilm')   # film player (paperboard/film)
         install(PROGRAMS / 'cpubench', tree / 'usr/bin/cpubench')
+        install(PROGRAMS / 'battery', tree / 'usr/bin/battery')   # battery percent (paperboard/linux/battery.c)
         install(PROGRAMS / 'pooltest', tree / 'usr/bin/pooltest')
         install(PROGRAMS / 'poolstress', tree / 'usr/bin/poolstress')
         install(PROGRAMS / 'browse', tree / 'usr/bin/browse')   # reader web browser (paperboard/browser)

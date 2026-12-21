@@ -184,6 +184,9 @@ userspace() {
         -o "$exp/out/programs/games" -Wl,--gc-sections,-z,stack-size=16384)
     "$base/crosstool-NG/builds/xtensa-esp32s3-linux-uclibcfdpic/bin/xtensa-esp32s3-linux-uclibcfdpic-gcc" \
         -O2 -Wall -Wextra "$repo/paperboard/linux/cpubench.c" -o "$exp/out/programs/cpubench"
+    # battery: percent, mV and charging from the SAR ADC through /dev/mem (paperboard/common/battery.h)
+    "$base/crosstool-NG/builds/xtensa-esp32s3-linux-uclibcfdpic/bin/xtensa-esp32s3-linux-uclibcfdpic-gcc" \
+        -Os -Wall -Wextra "$repo/paperboard/linux/battery.c" -o "$exp/out/programs/battery"
     "$base/crosstool-NG/builds/xtensa-esp32s3-linux-uclibcfdpic/bin/xtensa-esp32s3-linux-uclibcfdpic-gcc" \
         -O2 -Wall -Wextra "$repo/paperboard/linux/pooltest.c" -o "$exp/out/programs/pooltest"
     # browse (paperboard/browser): reader web browser, with its picture decoders (img/README.md) and its
