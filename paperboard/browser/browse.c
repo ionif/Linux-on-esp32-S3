@@ -14,6 +14,7 @@
 //   browse --go                   open with the address prompt (the start page's bar)
 //   browse (no address)           the start page, web, if it is installed
 //   chat                          IRC on Libera.Chat (chat.h; /usr/bin/chat is a link to browse)
+//   home                          the home screen: apps as icons (home.h; /usr/bin/home is a link to browse)
 // Keys: space n j (down/right arrow) next page; b p k (up/left) previous; 0-9 + Enter follow link;
 //       g or / type a URL or search words + Enter (words go to DuckDuckGo lite); h or Backspace back (from the start page's first page: back to it); a bookmark this page
 //       (../common/bookmarks.h); i pictures off/on; c clean refresh; r reload; q or Ctrl-C quit.
@@ -645,7 +646,12 @@ static void search_url(const char* q, char* out, size_t sz) {
 #define FBSZ ((size_t)W * NB)
 static unsigned char (*fb)[NB], (*shown)[NB];   // W columns of H bits, 1 = black (allocated, 2 x 64,800 B)
 static int dither;   // drawing light: only every other pixel (placeholder text)
-static void px(int x, int y) { if ((unsigned)x < W && (unsigned)y < H && !(dither && (x + y) & 1)) fb[x][y >> 3] |= (unsigned char)(1u << (y & 7)); }
+static int ink_white;   // drawing white on black (home's dark icons, its status bar)
+static void px(int x, int y) {
+    if ((unsigned)x < W && (unsigned)y < H && !(dither && (x + y) & 1)) {
+        if (ink_white) fb[x][y >> 3] &= (unsigned char)~(1u << (y & 7)); else fb[x][y >> 3] |= (unsigned char)(1u << (y & 7));
+    }
+}
 static void unpx(int x, int y) { if ((unsigned)x < W && (unsigned)y < H) fb[x][y >> 3] &= (unsigned char)~(1u << (y & 7)); }
 static void hline(int x0, int x1, int y) { for (int x = x0; x < x1; ++x) px(x, y); }
 static void vline(int x, int y0, int y1) { for (int y = y0; y < y1; ++y) px(x, y); }
@@ -1257,6 +1263,7 @@ static void go(const char* url, int page) {
 }
 
 #include "chat.h"   // IRC (chat_main), sharing the drawing, keyboard and panel code above
+#include "home.h"   // the home screen (home_main), the same way
 const struct face* const browse_faces[5] = { &f_body, &f_bold, &f_small, &f_h1, &f_italic };   // for web.c
 int web_main(void);
 int main(int argc, char** argv) {
@@ -1264,6 +1271,7 @@ int main(int argc, char** argv) {
     me = me ? me + 1 : argv[0];
     if (!strcmp(me, "web") || (argc > 1 && !strcmp(argv[1], "--home"))) return web_main();   // the start page (web.c)
     if (!strcmp(me, "chat") || (argc > 1 && !strcmp(argv[1], "--chat"))) return chat_main();   // IRC (chat.h)
+    if (!strcmp(me, "home") || (argc > 1 && !strcmp(argv[1], "--homescreen"))) return home_main();   // home screen (home.h)
     curl_global_init(CURL_GLOBAL_DEFAULT);
     char url[1024], final[1024], err[200];
     if (argc > 2 && !strcmp(argv[1], "--text")) {
