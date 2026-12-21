@@ -173,9 +173,12 @@ userspace() {
     # sand (paperboard/sand): falling-sand toy, full screen. Built like Doom, for the ESP32-S3 core.
     (source "$exp/programs/env.sh" && "$CC" $CFLAGS -O2 -Wall -Wextra "$repo/paperboard/sand/sim.c" \
         "$repo/paperboard/sand/sand.c" -o "$exp/out/programs/sand" -Wl,--gc-sections,-z,stack-size=32768)
-    # pbgb (paperboard/gb): Game Boy emulator on Peanut-GB (MIT, vendored peanut_gb.h), full screen in grey.
-    (source "$exp/programs/env.sh" && "$CC" $CFLAGS -O2 -Wall -Wextra "$repo/paperboard/gb/pbgb.c" \
-        -o "$exp/out/programs/pbgb" -Wl,--gc-sections,-z,stack-size=32768)
+    # pbgb (paperboard/gb): Game Boy and Game Boy Color emulator on gnuboy (GPL-2.0, vendored from
+    # Retro-Go in paperboard/gb/gnuboy), full screen in grey. 24 ROM banks (384 KB) in memory at most.
+    (source "$exp/programs/env.sh" && g="$repo/paperboard/gb/gnuboy" && "$CC" $CFLAGS -O2 -Wall -Wextra \
+        -DGNB_MAX_BANKS=24 "$repo/paperboard/gb/pbgb.c" "$g/cpu.c" "$g/gnuboy.c" "$g/hw.c" "$g/lcd.c" \
+        "$g/sound.c" -o "$exp/out/programs/pbgb" -Wl,--gc-sections,-z,stack-size=32768 \
+        && cp "$g/COPYING" "$exp/out/programs/gnuboy-COPYING")
     # games (paperboard/linux/games.c): full-screen menu that starts Doom, sand and Game Boy ROMs.
     (source "$exp/programs/env.sh" && "$CC" $CFLAGS -Os -Wall -Wextra "$repo/paperboard/linux/games.c" \
         -o "$exp/out/programs/games" -Wl,--gc-sections,-z,stack-size=16384)
