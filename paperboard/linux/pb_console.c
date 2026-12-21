@@ -31,6 +31,9 @@
 #include "terminal.h"
 #include "driver/gpio.h"
 #include "driver/i2c.h"
+#include "esp_adc/adc_oneshot.h"
+#include "esp_adc/adc_cali.h"
+#include "esp_adc/adc_cali_scheme.h"
 #include <stdlib.h>
 #include "interface.h"   // esp-hosted: interface_buffer_handle_t
 #include "adapter.h"     // esp-hosted: ESP_EPD_IF, PRIO_Q_MID
@@ -1787,15 +1790,52 @@ static void touch_send(const uint8_t* p,unsigned n) {
     memcpy(last,out,len);last_len=len;
     kb_emit(out,len);
 }
+// ---- battery, for Linux -----------------------------------------------------------------------
+// The PaperS3 measures its battery through a 1:2 divider on GPIO3 (ADC1 channel 2) and shows charging
+// on GPIO4 (low), as M5Unified reads them. Linux has no ADC driver, and driving the ADC from Linux
+// gave full scale: it needs the per-chip calibration that ESP-IDF loads from eFuse over the internal
+// I2C bus (ROM code). So core 0 measures here, every 30 s, with ESP-IDF's driver and curve-fitting
+// calibration, and leaves the result in RTC memory, where Linux finds it by its magic through
+// /dev/mem (paperboard/common/battery.h). Uncached, so Linux sees each write.
+#define PB_BAT_MAGIC 0x56424250u   // "PBBV"
+typedef struct { uint32_t magic, seq, mv, raw, charging, cal; } PbBattery;
+RTC_NOINIT_ATTR static volatile PbBattery pb_bat;
+static void bat_measure(void) {
+    static adc_oneshot_unit_handle_t unit;static adc_cali_handle_t cal;static bool tried;
+    if(!tried) {
+        tried=true;
+        adc_oneshot_unit_init_cfg_t ic={.unit_id=ADC_UNIT_1};
+        if(adc_oneshot_new_unit(&ic,&unit)!=ESP_OK){unit=NULL;return;}
+        adc_oneshot_chan_cfg_t cc={.atten=ADC_ATTEN_DB_11,.bitwidth=ADC_BITWIDTH_12};
+        if(adc_oneshot_config_channel(unit,ADC_CHANNEL_2,&cc)!=ESP_OK){adc_oneshot_del_unit(unit);unit=NULL;return;}
+        adc_cali_curve_fitting_config_t cf={.unit_id=ADC_UNIT_1,.chan=ADC_CHANNEL_2,.atten=ADC_ATTEN_DB_11,.bitwidth=ADC_BITWIDTH_12};
+        if(adc_cali_create_scheme_curve_fitting(&cf,&cal)!=ESP_OK)cal=NULL;
+        gpio_config_t g={.pin_bit_mask=1ULL<<4,.mode=GPIO_MODE_INPUT,.pull_up_en=GPIO_PULLUP_DISABLE,.pull_down_en=GPIO_PULLDOWN_DISABLE,.intr_type=GPIO_INTR_DISABLE};
+        gpio_config(&g);
+    }
+    if(!unit)return;
+    int sum=0,n=0,raw=0;
+    for(int i=0;i<16;++i)if(adc_oneshot_read(unit,ADC_CHANNEL_2,&raw)==ESP_OK){sum+=raw;++n;}
+    if(!n)return;
+    raw=sum/n;
+    int mv=0;
+    if(!cal || adc_cali_raw_to_voltage(cal,raw,&mv)!=ESP_OK)mv=raw*3100/4095;
+    pb_bat.raw=(uint32_t)raw;pb_bat.mv=(uint32_t)(mv*2);pb_bat.cal=cal!=NULL;
+    pb_bat.charging=gpio_get_level(4)==0;
+    pb_bat.seq=pb_bat.magic==PB_BAT_MAGIC?pb_bat.seq+1:1;
+    pb_bat.magic=PB_BAT_MAGIC;
+}
+
 static void touch_task(void* arg) {
     (void)arg;
     imu_init();
-    int64_t next_tilt=0,next_touch=0;
+    int64_t next_tilt=0,next_touch=0,next_bat=esp_timer_get_time()+2000000;
     bool down=false;
     int held=-1;int64_t next_repeat=0;
     for(;;) {
         vTaskDelay(pdMS_TO_TICKS(10));   // the GT911 reports at about 100 Hz
         if(tp_tilt && esp_timer_get_time()>=next_tilt){next_tilt=esp_timer_get_time()+100000;tilt_poll();}
+        if(esp_timer_get_time()>=next_bat){next_bat=esp_timer_get_time()+30000000;bat_measure();}
         if(gpio_get_level(TP_INT)!=0 && !down)continue;   // INT low = new sample pending
         uint8_t st=0;
         if(tp_read(TP_REG_STATUS,&st,1)!=ESP_OK){vTaskDelay(pdMS_TO_TICKS(500));continue;}
