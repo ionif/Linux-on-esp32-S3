@@ -1,4 +1,4 @@
-// browse - a reader web browser for the PaperS3 (Linux side; 480x432 pixel window, 1 bit per pixel).
+// browse - a reader web browser for the PaperS3 (Linux side; full screen 540x960 upright, 1 bit per pixel).
 //   browse [URL|FILE]             read pages on the panel
 //   browse --text URL|FILE        print the extracted content (debugging, works anywhere)
 //   browse --dump N URL|FILE OUT  write page N (from 1) as a PGM image (debugging, works anywhere)
@@ -6,6 +6,11 @@
 // page furniture are dropped; headings, paragraphs, lists, quotes, code and links are kept, laid out
 // in pages (no scrolling: one refresh per page turn suits e-paper). Inside <main>/<article> only that
 // part is shown. No JavaScript, no CSS. Links get small numbers; type the number and Enter to follow.
+// Touch (full screen, ESC]pbgfx=3 + pbtouch=1): tap a link to follow it; tap the right two thirds of
+// the page (or swipe left) for the next page, the left third (or swipe right) for the previous one.
+// Top bar: back, the page's title (tap: type an address; browse's own keyboard shows only then),
+// home (the start page) or quit. Bottom bar: previous page, bookmark, page number, pictures on/off,
+// next page.
 //   browse --go                   open with the address prompt (the start page's bar)
 //   browse (no address)           the start page, web, if it is installed
 // Keys: space n j (down/right arrow) next page; b p k (up/left) previous; 0-9 + Enter follow link;
@@ -624,19 +629,43 @@ static void search_url(const char* q, char* out, size_t sz) {
     out[n] = 0;
 }
 
-// ---- rendering: 1-bit portrait window, column-major (like gfxdemo) -------------------------------
-#define W 480
-#define H 432
+// ---- rendering: 1-bit, the whole panel upright (540x960), column-major (like gfxdemo) -----------
+#define W 540
+#define H 960
 #define NB (H / 8)
 #define MAXPKT 512
 #define HDR 10
-#define MARGIN 14
-#define TOP 8
-#define FOOT 20
-static unsigned char fb[W][NB], shown[W][NB];
-static void px(int x, int y) { if ((unsigned)x < W && (unsigned)y < H) fb[x][y >> 3] |= (unsigned char)(1u << (y & 7)); }
+#define MARGIN 22
+#define BAR 72                  // top bar: back, the page's title (tap to type an address), home
+#define FOOT 64                 // bottom bar: previous page, bookmark, page number, pictures, next page
+#define TOP (BAR + 14)
+#define FBSZ ((size_t)W * NB)
+static unsigned char (*fb)[NB], (*shown)[NB];   // W columns of H bits, 1 = black (allocated, 2 x 64,800 B)
+static int dither;   // drawing light: only every other pixel (placeholder text)
+static void px(int x, int y) { if ((unsigned)x < W && (unsigned)y < H && !(dither && (x + y) & 1)) fb[x][y >> 3] |= (unsigned char)(1u << (y & 7)); }
+static void unpx(int x, int y) { if ((unsigned)x < W && (unsigned)y < H) fb[x][y >> 3] &= (unsigned char)~(1u << (y & 7)); }
 static void hline(int x0, int x1, int y) { for (int x = x0; x < x1; ++x) px(x, y); }
 static void vline(int x, int y0, int y1) { for (int y = y0; y < y1; ++y) px(x, y); }
+static void clear_area(int x0, int y0, int x1, int y1) { for (int x = x0; x < x1; ++x) for (int y = y0; y < y1; ++y) unpx(x, y); }
+static void line(int x0, int y0, int x1, int y1, int t) {   // t pixels thick
+    int dx = abs(x1 - x0), sx = x0 < x1 ? 1 : -1, dy = -abs(y1 - y0), sy = y0 < y1 ? 1 : -1, err = dx + dy;
+    for (;;) {
+        for (int a = 0; a < t; ++a) for (int b2 = 0; b2 < t; ++b2) px(x0 + a - t / 2, y0 + b2 - t / 2);
+        if (x0 == x1 && y0 == y1) break;
+        int e2 = 2 * err;
+        if (e2 >= dy) { err += dy; x0 += sx; }
+        if (e2 <= dx) { err += dx; y0 += sy; }
+    }
+}
+static int in_round(int x, int y, int x0, int y0, int x1, int y1, int r) {
+    if (x < x0 || x >= x1 || y < y0 || y >= y1) return 0;
+    int dx = x < x0 + r ? x0 + r - x : x >= x1 - r ? x - (x1 - 1 - r) : 0, dy = y < y0 + r ? y0 + r - y : y >= y1 - r ? y - (y1 - 1 - r) : 0;
+    return dx * dx + dy * dy <= r * r;
+}
+static void round_box(int x0, int y0, int x1, int y1, int r, int t) {   // a rounded outline, t thick
+    for (int y = y0; y < y1; ++y) for (int x = x0; x < x1; ++x)
+        if (in_round(x, y, x0, y0, x1, y1, r) && !in_round(x, y, x0 + t, y0 + t, x1 - t, y1 - t, r > t ? r - t : 0)) px(x, y);
+}
 
 static const struct glyph* glyph(const struct face* f, unsigned cp) {
     int lo = 0, hi = f->n - 1;
@@ -721,10 +750,28 @@ static int img_box(int id, int aw, int ah, int avail, int maxh, int* w) {   // i
     *w = tw; return th;
 }
 
+// Where the links on the drawn page are, for taps.
+#define MAXLB 600
+struct lbox { short x0, y0, x1, y1; int id; };
+static struct lbox lb[MAXLB]; static int nlb;
+static void add_lbox(int id, int x0, int y0, int x1, int y1) {
+    if (id < 0) return;
+    if (nlb && lb[nlb - 1].id == id && lb[nlb - 1].y0 == y0 && x0 - lb[nlb - 1].x1 < 16) { if (x1 > lb[nlb - 1].x1) lb[nlb - 1].x1 = (short)x1; return; }
+    if (nlb < MAXLB) { struct lbox l = { (short)x0, (short)y0, (short)x1, (short)y1, id }; lb[nlb++] = l; }
+}
+static int link_at(int x, int y) {   // the link nearest the tap, within a finger's reach
+    int best = -1, bd = 20 * 20 + 1;
+    for (int i = 0; i < nlb; ++i) {
+        int dx = x < lb[i].x0 ? lb[i].x0 - x : x > lb[i].x1 ? x - lb[i].x1 : 0;
+        int dy = y < lb[i].y0 ? lb[i].y0 - y : y > lb[i].y1 ? y - lb[i].y1 : 0;
+        if (dx * dx + dy * dy < bd) { bd = dx * dx + dy * dy; best = lb[i].id; }
+    }
+    return best;
+}
 static char marker_txt[MAXUNITS][8];
 // Lay out one page from *ps; draw it if draw. Returns 1 if more content follows (next start in *ps).
 static int layout_page(const struct doc* d, struct pos* ps, int draw) {
-    int y = TOP, bottom = H - FOOT;
+    int y = TOP, bottom = H - FOOT - 8;
     uint32_t b = ps->blk, at = ps->at;
     int style = ps->style, link = ps->link, first = 1;
     while (b < d->n) {
@@ -759,10 +806,12 @@ static int layout_page(const struct doc* d, struct pos* ps, int draw) {
                     if (pics[id].st == PIC_SHOWN) {
                         int rb = (pw + 7) / 8;
                         for (int yy = 0; yy < ph; ++yy) for (int xx = 0; xx < pw; ++xx) if (pics[id].bits[yy * rb + xx / 8] & (0x80 >> (xx & 7))) px(x0 + xx, y + yy);
+                        add_lbox(lk, x0, y, x0 + pw, y + ph);
                     } else {   // not here yet: a dotted frame, and fetch it
                         for (int xx = 0; xx < pw; xx += 4) { px(x0 + xx, y); px(x0 + xx, y + ph - 1); }
                         for (int yy = 0; yy < ph; yy += 4) { px(x0, y + yy); px(x0 + pw - 1, y + yy); }
                         if (nwant < MAXWANT) { want[nwant] = id; want_avail[nwant] = avail; want_aw[nwant] = aw; nwant++; }
+                        add_lbox(lk, x0, y, x0 + pw, y + ph);
                     }
                     if (num[0]) draw_text(&f_small, x0 + pw + 3, y + ph - 2, num, num + strlen(num));
                 } else {   // off, or failed: its description
@@ -770,7 +819,7 @@ static int layout_page(const struct doc* d, struct pos* ps, int draw) {
                     const char* e2 = a + (n < (int)sizeof(a) ? n : (int)sizeof(a) - 1);
                     while (e2 > a && text_w(&f_italic, a, e2) > avail - 24) { --e2; while (e2 > a && ((unsigned char)*e2 & 0xc0) == 0x80) --e2; }
                     int xe = draw_text(&f_italic, ind, y + f_italic.asc, a, e2);
-                    if (num[0]) { hline(ind, xe, y + f_italic.asc + 2); draw_text(&f_small, xe + 1, y + f_italic.asc - 7, num, num + strlen(num)); }
+                    if (num[0]) { hline(ind, xe, y + f_italic.asc + 2); draw_text(&f_small, xe + 1, y + f_italic.asc - 7, num, num + strlen(num)); add_lbox(lk, ind, y, xe + 20, y + need); }
                 }
             }
             y += need; first = 0; b += 8 + len; at = 0; continue;
@@ -838,8 +887,9 @@ static int layout_page(const struct doc* d, struct pos* ps, int draw) {
                 int x = x0, base = y + asc;
                 for (int i = 0; i < nu; ++i) {
                     x += u[i].space;
-                    if (u[i].marker) { draw_text(u[i].f, x + 1, base - 7, u[i].s, u[i].e); x += u[i].w; continue; }
+                    if (u[i].marker) { draw_text(u[i].f, x + 1, base - 7, u[i].s, u[i].e); if (i > 0) add_lbox(u[i - 1].link, x, y, x + u[i].w, y + lh); x += u[i].w; continue; }
                     int xe = draw_text(u[i].f, x, base, u[i].s, u[i].e);
+                    add_lbox(u[i].link, x - (i > 0 && u[i - 1].link == u[i].link ? u[i].space : 0), y, xe, y + lh);
                     if (u[i].link >= 0) { hline(x, xe, base + 2); if (i + 1 < nu && u[i + 1].link == u[i].link && !u[i + 1].marker) hline(xe, xe + u[i + 1].space, base + 2); }
                     x = xe;
                 }
@@ -868,24 +918,66 @@ static void paginate(const struct doc* d) {
         if (!layout_page(d, &p, 0) || npages > 5000) break;
     }
 }
-static void footer(const char* left, const char* right) {
-    for (int x = 0; x < W; ++x) for (int y = H - FOOT; y < H; ++y) fb[x][y >> 3] &= (unsigned char)~(1u << (y & 7));
-    hline(MARGIN, W - MARGIN, H - FOOT + 1);
-    int base = H - 5;
-    int rw = text_w(&f_small, right, right + strlen(right));
-    // left text, cut to fit
-    const char* e = left + strlen(left);
-    while (e > left && text_w(&f_small, left, e) > W - 2 * MARGIN - rw - 12) { --e; while (e > left && ((unsigned char)*e & 0xc0) == 0x80) --e; }
-    draw_text(&f_small, MARGIN, base, left, e);
-    draw_text(&f_small, W - MARGIN - rw, base, right, right + strlen(right));
+static int text_fit(const struct face* f, int x, int base, const char* s, int maxw) {   // cut with "…"
+    const char* e = s + strlen(s);
+    if (text_w(f, s, e) <= maxw) return draw_text(f, x, base, s, e);
+    int ew = text_w(f, "\xe2\x80\xa6", "\xe2\x80\xa6" + 3);
+    while (e > s && text_w(f, s, e) + ew > maxw) { --e; while (e > s && ((unsigned char)*e & 0xc0) == 0x80) --e; }
+    x = draw_text(f, x, base, s, e);
+    return draw_text(f, x, base, "\xe2\x80\xa6", "\xe2\x80\xa6" + 3);
+}
+static void text_mid(const struct face* f, int cx, int base, const char* s, int maxw) {
+    int w = text_w(f, s, s + strlen(s));
+    text_fit(f, cx - (w < maxw ? w : maxw) / 2, base, s, maxw);
+}
+static int can_back, browse_home;   // the top bar's back and home buttons
+static void top_bar(const char* title) {
+    clear_area(0, 0, W, BAR); hline(0, W, BAR - 1);
+    int cy = BAR / 2;
+    if (can_back) { line(48, cy - 13, 35, cy, 3); line(35, cy, 48, cy + 13, 3); }
+    round_box(84, 12, 456, 60, 24, 2);
+    text_fit(&f_bold, 104, cy + 7, title, 332);
+    if (browse_home) {   // a house: back to the start page
+        line(484, cy + 1, 498, cy - 13, 3); line(498, cy - 13, 512, cy + 1, 3);
+        line(488, cy - 2, 488, cy + 14, 3); line(508, cy - 2, 508, cy + 14, 3); line(488, cy + 14, 508, cy + 14, 3);
+    } else { line(488, cy - 11, 508, cy + 11, 3); line(488, cy + 11, 508, cy - 11, 3); }   // quit
+}
+static int bar_page, bar_pages;
+static void bottom_bar(const char* status) {
+    clear_area(0, H - FOOT, W, H); hline(0, W, H - FOOT);
+    int cy = H - FOOT / 2;
+    if (bar_pages) {
+        if (bar_page > 0) { line(52, cy - 13, 39, cy, 3); line(39, cy, 52, cy + 13, 3); }
+        if (bar_page < bar_pages - 1) { line(W - 52, cy - 13, W - 39, cy, 3); line(W - 39, cy, W - 52, cy + 13, 3); }
+        int bx = 132;   // bookmark: a ribbon
+        line(bx - 10, cy - 14, bx + 10, cy - 14, 2); line(bx - 10, cy - 14, bx - 10, cy + 14, 2); line(bx + 10, cy - 14, bx + 10, cy + 14, 2);
+        line(bx - 10, cy + 14, bx, cy + 5, 2); line(bx, cy + 5, bx + 10, cy + 14, 2);
+        int ix = 408;   // pictures: a framed hill and sun, struck through when off
+        line(ix - 16, cy - 12, ix + 16, cy - 12, 2); line(ix - 16, cy + 12, ix + 16, cy + 12, 2);
+        line(ix - 16, cy - 12, ix - 16, cy + 12, 2); line(ix + 16, cy - 12, ix + 16, cy + 12, 2);
+        line(ix - 12, cy + 9, ix - 3, cy - 2, 2); line(ix - 3, cy - 2, ix + 4, cy + 5, 2); line(ix + 4, cy + 5, ix + 7, cy + 2, 2); line(ix + 7, cy + 2, ix + 12, cy + 9, 2);
+        for (int a = -2; a <= 2; ++a) for (int b2 = -2; b2 <= 2; ++b2) if (a * a + b2 * b2 <= 5) px(ix + 8 + a, cy - 6 + b2);
+        if (!pictures_on) { line(ix - 20, cy + 17, ix + 20, cy - 17, 3); }
+    }
+    char t[48]; const char* m = status && *status ? status : NULL;
+    if (!m && bar_pages) { snprintf(t, sizeof(t), "%d of %d", bar_page + 1, bar_pages); m = t; }
+    if (m) text_mid(&f_small, W / 2, cy + 5, m, 200);
+}
+static void draw_wrapped(const struct face* f, int x, int y, const char* s, int maxw, int maxlines) {   // by characters
+    const char* e = s + strlen(s);
+    for (int n = 0; s < e && n < maxlines; ++n, y += f->line) {
+        const char* c = s; int w = 0;
+        while (c < e) { const char* nx = c; next_cp(&nx, e); int gw = text_w(f, c, nx); if (w + gw > maxw && c > s) break; w += gw; c = nx; }
+        draw_text(f, x, y, s, c); s = c;
+    }
 }
 static void render(const struct doc* d, int page, const char* status) {
-    memset(fb, 0, sizeof(fb));
+    memset(fb, 0, FBSZ); nlb = 0;
     struct pos p = pages[page];
     layout_page(d, &p, 1);
-    char r[48];
-    snprintf(r, sizeof(r), "%d/%d", page + 1, npages);
-    footer(status && *status ? status : d->title[0] ? d->title : d->base, r);
+    top_bar(d->title[0] ? d->title : d->base);
+    bar_page = page; bar_pages = npages;
+    bottom_bar(status);
 }
 
 static int fd = -1;
@@ -920,11 +1012,80 @@ static void flush_panel(void) {   // send the changed columns (gfxdemo's packets
     }
     ctl("\033]pbsync\007");
 }
-static void message(const char* m) {   // a page with one line of text (loading, errors)
-    memset(fb, 0, sizeof(fb));
-    draw_text(&f_body, MARGIN, TOP + 40, m, m + strlen(m));
-    footer("browse", "");
+static void message(const char* m) {   // a page with a few lines of text (loading, errors)
+    memset(fb, 0, FBSZ); nlb = 0;
+    top_bar("");
+    bar_pages = 0; bottom_bar("");
+    draw_wrapped(&f_body, MARGIN, TOP + 30, m, W - 2 * MARGIN, 8);
     flush_panel();
+}
+
+// ---- browse's keyboard: full screen has no other; it shows only while typing ------------------------
+#define KH 62
+#define KY (H - 5 * KH - 10)
+enum { K_SHIFT = 1, K_SYM = 2, K_GO = '\r', K_DEL = 127 };
+struct key { short x0, y0, x1, y1; int code; };
+static int kb_shift, kb_sym;
+static int kb_keys(struct key* k) {
+    static const char* rows[2][4] = { { "1234567890", "qwertyuiop", "asdfghjkl", "zxcvbnm" },
+                                      { "1234567890", "-/:;()&@\"'", ".,?!_=+#%", "*~<>[]|" } };
+    int n = 0;
+    for (int r = 0; r < 4; ++r) {
+        const char* t = rows[kb_sym][r];
+        int len = (int)strlen(t), kw = 54, x = (W - len * kw) / 2, y = KY + r * KH;
+        if (r == 3) { struct key a = { 0, (short)y, 81, (short)(y + KH), K_SHIFT }; k[n++] = a; struct key d = { W - 81, (short)y, W, (short)(y + KH), K_DEL }; k[n++] = d; }
+        for (int i = 0; i < len; ++i) { struct key a = { (short)(x + i * kw), (short)y, (short)(x + (i + 1) * kw), (short)(y + KH), (unsigned char)t[i] }; k[n++] = a; }
+    }
+    int y = KY + 4 * KH;
+    struct key last[5] = { { 0, (short)y, 100, (short)(y + KH), K_SYM }, { 100, (short)y, 154, (short)(y + KH), '/' },
+                           { 154, (short)y, 386, (short)(y + KH), ' ' }, { 386, (short)y, 440, (short)(y + KH), '.' },
+                           { 440, (short)y, W, (short)(y + KH), K_GO } };
+    for (int i = 0; i < 5; ++i) k[n++] = last[i];
+    return n;
+}
+static int kb_hit(int x, int y) {
+    struct key k[48]; int n = kb_keys(k);
+    for (int i = 0; i < n; ++i) if (x >= k[i].x0 && x < k[i].x1 && y >= k[i].y0 && y < k[i].y1) return k[i].code;
+    return 0;
+}
+static void draw_keyboard(void) {
+    clear_area(0, KY - 8, W, H); hline(0, W, KY - 8);
+    struct key k[48]; int n = kb_keys(k);
+    for (int i = 0; i < n; ++i) {
+        int x0 = k[i].x0 + 3, y0 = k[i].y0 + 3, x1 = k[i].x1 - 3, y1 = k[i].y1 - 3, cx = (x0 + x1) / 2, cy = (y0 + y1) / 2;
+        round_box(x0, y0, x1, y1, 9, k[i].code == K_SHIFT && kb_shift ? 4 : 2);
+        char l[8] = "";
+        switch (k[i].code) {
+        case K_SHIFT:   // an up arrow
+            line(cx - 11, cy + 1, cx, cy - 11, 2); line(cx, cy - 11, cx + 11, cy + 1, 2);
+            line(cx - 11, cy + 1, cx - 5, cy + 1, 2); line(cx + 5, cy + 1, cx + 11, cy + 1, 2);
+            line(cx - 5, cy + 1, cx - 5, cy + 11, 2); line(cx + 5, cy + 1, cx + 5, cy + 11, 2); line(cx - 5, cy + 11, cx + 5, cy + 11, 2);
+            break;
+        case K_DEL:   // a tag with a cross
+            line(cx - 16, cy, cx - 7, cy - 11, 2); line(cx - 16, cy, cx - 7, cy + 11, 2);
+            line(cx - 7, cy - 11, cx + 15, cy - 11, 2); line(cx - 7, cy + 11, cx + 15, cy + 11, 2); line(cx + 15, cy - 11, cx + 15, cy + 11, 2);
+            line(cx - 2, cy - 5, cx + 8, cy + 5, 2); line(cx - 2, cy + 5, cx + 8, cy - 5, 2);
+            break;
+        case K_SYM: text_mid(&f_small, cx, cy + 5, kb_sym ? "abc" : "123", 80); break;
+        case K_GO: text_mid(&f_bold, cx, cy + 7, "Go", 80); break;
+        case ' ': text_mid(&f_small, cx, cy + 5, "space", 200); break;
+        default:
+            l[0] = (char)(kb_shift && k[i].code >= 'a' && k[i].code <= 'z' ? k[i].code - 32 : k[i].code);
+            text_mid(&f_body, cx, cy + 7, l, 40);
+        }
+    }
+}
+static void typing_bar(const char* typed) {   // the top bar while typing: the field, and Cancel
+    clear_area(0, 0, W, BAR); hline(0, W, BAR - 1);
+    round_box(12, 12, 444, 60, 24, 2);
+    int x = 32, maxw = 392;
+    if (*typed) {
+        const char* s = typed, * e = typed + strlen(typed);   // the end of what is typed, if it is long
+        while (text_w(&f_body, s, e) > maxw - 6) { next_cp(&s, e); }
+        x = draw_text(&f_body, x, 43, s, e);
+    } else { dither = 1; draw_text(&f_body, x + 4, 43, "Search or type a URL", "Search or type a URL" + 20); dither = 0; }
+    line(x + 1, 22, x + 1, 50, 2);   // the cursor
+    text_mid(&f_bold, 492, 43, "Cancel", 90);
 }
 
 // ---- debugging outputs -------------------------------------------------------------------------------
@@ -953,6 +1114,8 @@ static void print_text(const struct doc* d) {
 static int dump_pgm(const struct doc* d, int page, const char* out) {
     if (page < 0 || page >= npages) { fprintf(stderr, "browse: no page %d (%d pages)\n", page + 1, npages); return 1; }
     render(d, page, NULL);
+    const char* kb = getenv("BROWSE_KB");   // testing: the page with the keyboard up and this typed
+    if (kb) { kb_shift = getenv("BROWSE_KB_SHIFT") != NULL; kb_sym = getenv("BROWSE_KB_SYM") != NULL; typing_bar(kb); draw_keyboard(); }
     FILE* f = fopen(out, "wb");
     if (!f) { perror(out); return 1; }
     fprintf(f, "P5\n%d %d\n255\n", W, H);
@@ -1034,7 +1197,7 @@ static int show_page(int page, const char* status) {
             if (pics[id].st == PIC_SHOWN || pics[id].st == PIC_FAILED) continue;
             char url[2048], err[120] = "", msg[64];
             snprintf(msg, sizeof(msg), "Loading picture %d of %d", i + 1, nwant);
-            footer(msg, ""); if (fd >= 0) flush_panel();
+            bottom_bar(msg); if (fd >= 0) flush_panel();
             resolve(doc.base, doc.im + doc.ioff[id], url, sizeof(url));
             struct picture pc = { 0, 0, NULL };
             int ok = !fetch_pic(url, doc.base, err, sizeof(err)) && !pic_decode(PIC_FILE, want_avail[i], H - FOOT - TOP - 10, want_aw[i], &pc, err, sizeof(err));
@@ -1053,6 +1216,7 @@ static int show_page(int page, const char* status) {
 
 static void go(const char* url, int page) {
     char msg[1100], err[200], final[1024];
+    can_back = nhist > 1 || browse_home;
     snprintf(msg, sizeof(msg), "Loading %s", url);
     message(msg);
     if (load(&doc, url, final, sizeof(final), err, sizeof(err)) < 0) {
@@ -1086,6 +1250,9 @@ int main(int argc, char** argv) {
         for (int i = 0; i < doc.nl; ++i) { char a[2048]; resolve(doc.base, doc.lk + doc.loff[i], a, sizeof(a)); unwrap(a, sizeof(a)); printf("  %d: %s\n", i + 1, a); }
         return 0;
     }
+    fb = calloc(W, NB); shown = calloc(W, NB);
+    if (!fb || !shown) { fprintf(stderr, "browse: no memory for the screen\n"); return 1; }
+    browse_home = getenv("BROWSE_HOME") != NULL;
     if (argc > 4 && !strcmp(argv[1], "--dump")) {
         normalize(argv[3], url, sizeof(url));
         if (load(&doc, url, final, sizeof(final), err, sizeof(err)) < 0) { fprintf(stderr, "browse: %s\n", err); return 1; }
@@ -1099,21 +1266,25 @@ int main(int argc, char** argv) {
         return dump_pgm(&doc, pg, argv[4]);
     }
     if (argc < 2 && !getenv("BROWSE_HOME")) execlp("web", "web", (char*)NULL);   // the start page (if there is none, NPR)
-    int prompt = argc > 1 && !strcmp(argv[1], "--go"), home = getenv("BROWSE_HOME") != NULL;
+    int prompt = argc > 1 && !strcmp(argv[1], "--go"), home = browse_home;
     fd = open("/dev/epd", O_WRONLY);
     if (fd < 0) { perror("browse: /dev/epd"); return 1; }
     if (isatty(STDIN_FILENO) && !tcgetattr(STDIN_FILENO, &saved)) {
-        struct termios t = saved; t.c_lflag &= ~(ICANON | ECHO | ISIG); t.c_cc[VMIN] = 1; t.c_cc[VTIME] = 0;
+        struct termios t = saved; t.c_lflag &= ~(ICANON | ECHO | ISIG); t.c_iflag &= ~(ICRNL | IXON); t.c_cc[VMIN] = 1; t.c_cc[VTIME] = 0;
         raw = !tcsetattr(STDIN_FILENO, TCSANOW, &t);
     }
     signal(SIGINT, on_sig); signal(SIGTERM, on_sig); signal(SIGHUP, on_sig);
-    ctl("\033]pbgfx=1\007");
+    ctl("\033]pbgfx=3\007");   // full screen, white
+    ctl("\033]pbtouch=1\007");
     int page = 0, turns = 0;
     char num[8] = ""; int nn = 0;
     char typed[512] = ""; int typing = 0, tl = 0;
-    if (prompt) {   // nothing loaded yet: the prompt on a blank window; Esc goes back
-        nhist = 0; typing = 1;
-        memset(fb, 0, sizeof(fb)); footer("Go to or search: _", ""); flush_panel();
+    int tdown = 0, tsx = 0, tsy = 0, tlx = 0, tly = 0;   // the finger: where it went down, where it is
+#define SHOW_TYPING() do { typed[tl] = 0; if (npages) render(&doc, page, NULL); else { memset(fb, 0, FBSZ); nlb = 0; bar_pages = 0; bottom_bar(""); } \
+        typing_bar(typed); draw_keyboard(); flush_panel(); } while (0)
+    if (prompt) {   // nothing loaded yet: the keyboard on a blank page; Cancel goes back
+        nhist = 0; typing = 1; kb_shift = kb_sym = 0;
+        SHOW_TYPING();
     } else {
         normalize(argc > 1 ? argv[1] : "text.npr.org", url, sizeof(url));
         snprintf(hist[0], sizeof(hist[0]), "%s", url); nhist = 1;
@@ -1123,22 +1294,64 @@ int main(int argc, char** argv) {
         unsigned char c;
         ssize_t r = read(STDIN_FILENO, &c, 1);
         if (r <= 0) { if (r < 0 && errno == EINTR) continue; break; }
+        int follow = -1, tapx = -1, tapy = -1;
+        if (c == 27) {   // touch (ESC G T n xy..), an arrow key (ESC [ X) or Esc on its own
+            struct pollfd pf = { STDIN_FILENO, POLLIN, 0 };
+            unsigned char b1 = 0;
+            if (poll(&pf, 1, 60) == 1 && read(STDIN_FILENO, &b1, 1) != 1) break;
+            if (b1 == 'G') {
+                unsigned char h[2], xy[8];
+                if (read(STDIN_FILENO, h, 2) != 2) break;
+                int n = h[1] - '0';
+                if (h[0] != 'T' || n < 0 || n > 2) continue;
+                for (int got = 0; got < 4 * n;) { ssize_t k = read(STDIN_FILENO, xy + got, (size_t)(4 * n - got)); if (k <= 0) { stop = 1; break; } got += (int)k; }
+                if (stop) break;
+                if (n) {
+                    int x = (xy[0] - '0') << 6 | (xy[1] - '0'), y = (xy[2] - '0') << 6 | (xy[3] - '0');
+                    if (!tdown) { tdown = 1; tsx = x; tsy = y; }
+                    tlx = x; tly = y; continue;
+                }
+                if (!tdown) continue;
+                tdown = 0;
+                int dx = tlx - tsx, dy = tly - tsy;
+                if (!typing && abs(dx) > 80 && abs(dx) > 2 * abs(dy)) c = dx < 0 ? 'n' : 'p';   // a swipe turns the page
+                else { tapx = tsx; tapy = tsy; c = 0; }
+            } else if (b1 == '[') {
+                unsigned char b2;
+                if (read(STDIN_FILENO, &b2, 1) != 1) break;
+                if (typing) continue;
+                c = b2 == 'B' || b2 == 'C' ? 'n' : b2 == 'A' || b2 == 'D' ? 'p' : 0;
+                if (!c) continue;
+            } else if (b1) continue;
+        }
+        if (tapx >= 0) {   // a tap: what is under it
+            if (typing) {
+                if (tapy < BAR) c = tapx >= 450 ? 27 : 0;
+                else if (tapy >= KY - 8) {
+                    int k = kb_hit(tapx, tapy);
+                    if (k == K_SHIFT) { kb_shift = !kb_shift; draw_keyboard(); flush_panel(); continue; }
+                    if (k == K_SYM) { kb_sym = !kb_sym; kb_shift = 0; draw_keyboard(); flush_panel(); continue; }
+                    if (kb_shift && k >= 'a' && k <= 'z') { k -= 32; kb_shift = 0; draw_keyboard(); }
+                    c = (unsigned char)k;
+                } else c = 0;
+                if (!c) continue;
+            } else {
+                if (tapy < BAR) c = tapx < 82 ? 'h' : tapx < 458 ? 'g' : 'q';
+                else if (tapy >= H - FOOT) c = tapx < 90 ? 'p' : tapx < 180 ? 'a' : tapx < 360 ? 0 : tapx < 450 ? 'i' : 'n';
+                else if ((follow = link_at(tapx, tapy)) < 0) c = tapx < W / 3 ? 'p' : 'n';
+                if (!c && follow < 0) continue;
+            }
+        }
         int newpage = page, redraw = 0;
         if (c == 3) break;
         if (typing) {
-            if (c == '\r' || c == '\n') { typing = 0; typed[tl] = 0; if (tl) { if (strchr(typed, ' ') || (!strchr(typed, '.') && !strstr(typed, "://"))) search_url(typed, url, sizeof(url)); else normalize(typed, url, sizeof(url)); if (nhist) hpage[nhist - 1] = page; if (nhist < HIST) nhist++; else memmove(hist, hist + 1, sizeof(hist[0]) * (HIST - 1)); snprintf(hist[nhist - 1], sizeof(hist[0]), "%s", url); go(url, 0); page = 0; } else if (!nhist) break; else redraw = 1; }
-            else if (c == 27) { typing = 0; if (!nhist) break; redraw = 1; }
-            else if (c == 127 || c == 8) { if (tl) tl--; }
+            if (c == '\r' || c == '\n') { typing = 0; typed[tl] = 0; if (tl) { if (strchr(typed, ' ') || (!strchr(typed, '.') && !strstr(typed, "://"))) search_url(typed, url, sizeof(url)); else normalize(typed, url, sizeof(url)); if (nhist) hpage[nhist - 1] = page; if (nhist < HIST) nhist++; else memmove(hist, hist + 1, sizeof(hist[0]) * (HIST - 1)); snprintf(hist[nhist - 1], sizeof(hist[0]), "%s", url); go(url, 0); page = 0; continue; } else if (!nhist) break; else redraw = 1; }
+            else if (c == 27) { typing = 0; if (!nhist) break; if (!npages) { message(cur); continue; } redraw = 1; }
+            else if (c == 127 || c == 8) { if (tl) { --tl; while (tl && ((unsigned char)typed[tl] & 0xc0) == 0x80) --tl; } }
             else if (c >= ' ' && tl < (int)sizeof(typed) - 1) typed[tl++] = (char)c;
-            if (typing) { typed[tl] = 0; char s[600]; snprintf(s, sizeof(s), "Go to or search: %s_", typed); if (npages) { render(&doc, page, s); } else { memset(fb, 0, sizeof(fb)); footer(s, ""); } flush_panel(); continue; }
-        } else if (c >= '0' && c <= '9') {
-            if (nn < 6) num[nn++] = (char)c;
-            num[nn] = 0;
-            char s[64]; snprintf(s, sizeof(s), "Link %s_  (Enter to follow)", num);
-            if (npages) { render(&doc, page, s); flush_panel(); }
-            continue;
-        } else if ((c == '\r' || c == '\n') && nn) {
-            int id = atoi(num) - 1; nn = 0; num[0] = 0;
+            if (typing) { SHOW_TYPING(); continue; }
+        } else if (follow >= 0 || ((c == '\r' || c == '\n') && nn)) {
+            int id = follow >= 0 ? follow : atoi(num) - 1; nn = 0; num[0] = 0;
             if (id >= 0 && id < doc.nl) {
                 resolve(doc.base, doc.lk + doc.loff[id], url, sizeof(url));
                 unwrap(url, sizeof(url));
@@ -1148,13 +1361,16 @@ int main(int argc, char** argv) {
                 go(url, 0); page = 0; continue;
             }
             redraw = 1;
-        } else if (c == 27) {   // arrows: ESC [ A/B/C/D
-            unsigned char s2[2];
-            if (read(STDIN_FILENO, s2, 2) == 2 && s2[0] == '[') { if (s2[1] == 'B' || s2[1] == 'C') newpage++; else if (s2[1] == 'A' || s2[1] == 'D') newpage--; }
-            if (nn) { nn = 0; num[0] = 0; redraw = 1; }
-        } else if (c == ' ' || c == 'n' || c == 'j') newpage++;
+        } else if (c >= '0' && c <= '9') {
+            if (nn < 6) num[nn++] = (char)c;
+            num[nn] = 0;
+            char s[64]; snprintf(s, sizeof(s), "Link %s_  (Enter)", num);
+            if (npages) { render(&doc, page, s); flush_panel(); }
+            continue;
+        } else if (c == 27) { if (nn) { nn = 0; num[0] = 0; redraw = 1; } }
+        else if (c == ' ' || c == 'n' || c == 'j') newpage++;
         else if (c == 'b' || c == 'p' || c == 'k') newpage--;
-        else if (c == 'g' || c == '/') { typing = 1; tl = 0; typed[0] = 0; char s[32] = "Go to or search: _"; if (npages) render(&doc, page, s); else { memset(fb, 0, sizeof(fb)); footer(s, ""); } flush_panel(); continue; }
+        else if (c == 'g' || c == '/') { typing = 1; tl = 0; kb_shift = kb_sym = 0; SHOW_TYPING(); continue; }
         else if (c == 'h' || c == 127 || c == 8) {
             if (nn) { nn = 0; num[0] = 0; redraw = 1; }
             else if (nhist > 1) { nhist--; go(hist[nhist - 1], hpage[nhist - 1]); page = npages ? hpage[nhist - 1] : 0; if (page >= npages) page = npages - 1; continue; }
@@ -1185,6 +1401,7 @@ int main(int argc, char** argv) {
             page = show_page(page, NULL);
         }
     }
+    ctl("\033]pbtouch=0\007");
     ctl("\033]pbgfx=0\007");
     if (raw) tcsetattr(STDIN_FILENO, TCSANOW, &saved);
     curl_global_cleanup();
