@@ -7,7 +7,7 @@
 // in pages (no scrolling: one refresh per page turn suits e-paper). Inside <main>/<article> only that
 // part is shown. No JavaScript, no CSS. Links get small numbers; type the number and Enter to follow.
 // Touch (full screen, ESC]pbgfx=3 + pbtouch=1): tap a link to follow it; tap the right two thirds of
-// the page (or swipe left) for the next page, the left third (or swipe right) for the previous one.
+// the page, or swipe up or left, for the next page; the left third, or swipe down or right, for the previous one.
 // Top bar: back, the page's title (tap: type an address; browse's own keyboard shows only then),
 // home (the start page) or quit. Bottom bar: previous page, bookmark, page number, pictures on/off,
 // next page.
@@ -16,6 +16,7 @@
 // Keys: space n j (down/right arrow) next page; b p k (up/left) previous; 0-9 + Enter follow link;
 //       g or / type a URL or search words + Enter (words go to DuckDuckGo lite); h or Backspace back (from the start page's first page: back to it); a bookmark this page
 //       (../common/bookmarks.h); i pictures off/on; c clean refresh; r reload; q or Ctrl-C quit.
+// Testing: BROWSE_EPD=FILE (panel stream to FILE), BROWSE_DUMP=FILE (last screen as PGM on quit).
 // Environment: BROWSE_CA (CA bundle, default /usr/share/browse/roots.pem: mkroots.py), BROWSE_INSECURE=1 (no TLS checks).
 #define _GNU_SOURCE
 #include "../common/bookmarks.h"
@@ -963,6 +964,25 @@ static void bottom_bar(const char* status) {
     if (!m && bar_pages) { snprintf(t, sizeof(t), "%d of %d", bar_page + 1, bar_pages); m = t; }
     if (m) text_mid(&f_small, W / 2, cy + 5, m, 200);
 }
+// The scroll bar: a dotted track down the right edge, a thumb for the page shown. Drag it (or tap
+// it) to go to another page; while dragging only the thumb and the page number change.
+#define SB_X (W - 8)
+#define SB_Y0 TOP
+#define SB_Y1 (H - FOOT - 10)
+#define SB_ZONE (W - 36)        // touches from here right start on the bar
+static int sb_thumb_h(int n) { int h = (SB_Y1 - SB_Y0) / (n > 0 ? n : 1); return h < 36 ? 36 : h; }
+static void scroll_bar(int page, int n) {
+    clear_area(SB_X - 5, SB_Y0, W, SB_Y1);
+    if (n < 2) return;
+    for (int y = SB_Y0; y < SB_Y1; y += 3) px(SB_X, y);
+    int h = sb_thumb_h(n), y0 = SB_Y0 + (SB_Y1 - SB_Y0 - h) * page / (n - 1);
+    for (int y = y0; y < y0 + h; ++y) for (int x = SB_X - 3; x <= SB_X + 3; ++x) if (in_round(x, y, SB_X - 3, y0, SB_X + 4, y0 + h, 3)) px(x, y);
+}
+static int sb_page(int y, int n) {   // the page a finger at y points to
+    int h = sb_thumb_h(n), span = SB_Y1 - SB_Y0 - h;
+    int p = span > 0 ? ((y - SB_Y0 - h / 2) * (n - 1) + span / 2) / span : 0;
+    return p < 0 ? 0 : p >= n ? n - 1 : p;
+}
 static void draw_wrapped(const struct face* f, int x, int y, const char* s, int maxw, int maxlines) {   // by characters
     const char* e = s + strlen(s);
     for (int n = 0; s < e && n < maxlines; ++n, y += f->line) {
@@ -978,6 +998,7 @@ static void render(const struct doc* d, int page, const char* status) {
     top_bar(d->title[0] ? d->title : d->base);
     bar_page = page; bar_pages = npages;
     bottom_bar(status);
+    scroll_bar(page, npages);
 }
 
 static int fd = -1;
@@ -1267,8 +1288,9 @@ int main(int argc, char** argv) {
     }
     if (argc < 2 && !getenv("BROWSE_HOME")) execlp("web", "web", (char*)NULL);   // the start page (if there is none, NPR)
     int prompt = argc > 1 && !strcmp(argv[1], "--go"), home = browse_home;
-    fd = open("/dev/epd", O_WRONLY);
-    if (fd < 0) { perror("browse: /dev/epd"); return 1; }
+    const char* epd = getenv("BROWSE_EPD");   // testing on a host: the panel stream to a file
+    fd = epd ? open(epd, O_WRONLY | O_CREAT | O_TRUNC, 0644) : open("/dev/epd", O_WRONLY);
+    if (fd < 0) { perror(epd ? epd : "browse: /dev/epd"); return 1; }
     if (isatty(STDIN_FILENO) && !tcgetattr(STDIN_FILENO, &saved)) {
         struct termios t = saved; t.c_lflag &= ~(ICANON | ECHO | ISIG); t.c_iflag &= ~(ICRNL | IXON); t.c_cc[VMIN] = 1; t.c_cc[VTIME] = 0;
         raw = !tcsetattr(STDIN_FILENO, TCSANOW, &t);
@@ -1280,6 +1302,7 @@ int main(int argc, char** argv) {
     char num[8] = ""; int nn = 0;
     char typed[512] = ""; int typing = 0, tl = 0;
     int tdown = 0, tsx = 0, tsy = 0, tlx = 0, tly = 0;   // the finger: where it went down, where it is
+    int sb_drag = 0, sb_to = 0;   // dragging the scroll bar, to that page
 #define SHOW_TYPING() do { typed[tl] = 0; if (npages) render(&doc, page, NULL); else { memset(fb, 0, FBSZ); nlb = 0; bar_pages = 0; bottom_bar(""); } \
         typing_bar(typed); draw_keyboard(); flush_panel(); } while (0)
     if (prompt) {   // nothing loaded yet: the keyboard on a blank page; Cancel goes back
@@ -1308,13 +1331,32 @@ int main(int argc, char** argv) {
                 if (stop) break;
                 if (n) {
                     int x = (xy[0] - '0') << 6 | (xy[1] - '0'), y = (xy[2] - '0') << 6 | (xy[3] - '0');
-                    if (!tdown) { tdown = 1; tsx = x; tsy = y; }
-                    tlx = x; tly = y; continue;
+                    if (!tdown) { tdown = 1; tsx = x; tsy = y; sb_drag = !typing && npages > 1 && x >= SB_ZONE && y >= SB_Y0 - 10 && y < SB_Y1 + 10; sb_to = page; }
+                    tlx = x; tly = y;
+                    if (sb_drag) {   // follow the finger: thumb and page number only
+                        int to = sb_page(y, npages);
+                        if (to != sb_to) {
+                            sb_to = to; scroll_bar(to, npages);
+                            char m[40]; snprintf(m, sizeof(m), "Page %d of %d", to + 1, npages);
+                            bottom_bar(m); flush_panel();
+                        }
+                    }
+                    continue;
                 }
                 if (!tdown) continue;
                 tdown = 0;
+                if (sb_drag && abs(tly - tsy) < 12 && tsx < W - 18 && sb_to == page) sb_drag = 0;   // a tap beside the bar: a tap
+                if (sb_drag) {   // let go: that page
+                    sb_drag = 0;
+                    int to = sb_page(tly, npages);
+                    if (to == page) { render(&doc, page, NULL); flush_panel(); continue; }
+                    page = show_page(to, NULL);
+                    continue;
+                }
                 int dx = tlx - tsx, dy = tly - tsy;
-                if (!typing && abs(dx) > 80 && abs(dx) > 2 * abs(dy)) c = dx < 0 ? 'n' : 'p';   // a swipe turns the page
+                if (!typing && (abs(dx) > 40 || abs(dy) > 40))   // a swipe turns the page, as scrolling would:
+                    c = abs(dy) >= abs(dx) ? (dy < 0 ? 'n' : 'p') : (dx < 0 ? 'n' : 'p');   // up or left: on; down or right: back
+                else if (abs(dx) > 25 || abs(dy) > 25) continue;   // a finger that moved is not a tap
                 else { tapx = tsx; tapy = tsy; c = 0; }
             } else if (b1 == '[') {
                 unsigned char b2;
@@ -1402,6 +1444,10 @@ int main(int argc, char** argv) {
         }
     }
     ctl("\033]pbtouch=0\007");
+    if (getenv("BROWSE_DUMP")) {   // testing: the last screen as a PGM
+        FILE* f = fopen(getenv("BROWSE_DUMP"), "wb");
+        if (f) { fprintf(f, "P5\n%d %d\n255\n", W, H); for (int y = 0; y < H; ++y) for (int x = 0; x < W; ++x) fputc(fb[x][y >> 3] >> (y & 7) & 1 ? 0 : 255, f); fclose(f); }
+    }
     ctl("\033]pbgfx=0\007");
     if (raw) tcsetattr(STDIN_FILENO, TCSANOW, &saved);
     curl_global_cleanup();
