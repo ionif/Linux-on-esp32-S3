@@ -199,6 +199,12 @@ static int e_pix_pair;                 // engine task: push pairs since the last
 static int e_kick_frames(int n){int b=e_balance;while(b>0&&n<2*b+1)--b;return b;}
 static uint8_t e_tidycnt[E_WROWS];
 static bool e_untidy;
+// What changed since the last tidy: a bit per row and the outermost words, so the tidy covers only that
+// box (a clock ticking each second used to make the whole screen flicker 0.6 s later). 70 bytes.
+// e_tlo..e_thi: the words the running tidy covers.
+static uint8_t e_chg_rows[(E_WROWS+7)/8];
+static uint8_t e_clo=255,e_chi,e_tlo,e_thi=255;
+static inline void e_mark(int r,int w){e_chg_rows[r>>3]|=(uint8_t)(1u<<(r&7));if(w<e_clo)e_clo=(uint8_t)w;if(w>e_chi)e_chi=(uint8_t)w;}
 static int64_t e_last_change;
 static unsigned e_tidies;
 static uint32_t *eT,*eC,*eM;           // target, image the panel holds (1 = black), pixels in motion
@@ -428,8 +434,8 @@ static void e_row(int r,uint8_t* out,bool last,bool full,bool kick) {
     uint32_t *t=pT+r*sw,*c=pC+r*sw,*m=pM+r*sw;
     for(int w=0;w<sw;++w) {
         uint32_t tv=t[w], drv;
-        if(full) drv=(w==sw-1 && lastb<32)?(1u<<lastb)-1u:0xffffffffu;
-        else {drv=m[w]|(tv^c[w]);m[w]=last?0:drv;}
+        if(full) drv=(w<e_tlo||w>e_thi)?0:(w==sw-1 && lastb<32)?(1u<<lastb)-1u:0xffffffffu;
+        else {drv=m[w]|(tv^c[w]);m[w]=last?0:drv;if(drv)e_mark(r,w);}
         uint32_t blk=drv&tv, wht=drv&~tv;
         if(kick){uint32_t x=blk;blk=wht;wht=x;}   // balance: opposite first
         if(last)c[w]=tv;
@@ -452,6 +458,7 @@ static bool e_row_pix(int r,uint8_t* out,bool even) {
         uint32_t a0=q0[w],a1=q1[w],act=a0|a1,st=0;
         if(even) {   // idle (or turning round) and wrong: start toward the target with count k
             st=(turn?~0u:~act)&(e_pix_all?~0u:(t[w]^c[w]));
+            if(st)e_mark(r,w);
             c[w]=(c[w]&~st)|(t[w]&st);
             a0&=~st;a1&=~st;act&=~st;
             if(k&1)a0|=st;
@@ -979,7 +986,12 @@ static void e_task_fn(void* arg) {
             int64_t now=esp_timer_get_time();
             if(e_crumb_magic==E_CRUMB_MAGIC && now-e_started_us>5000000)e_crumb_magic=0;
             if(e_untidy && e_tidy_ms>0 && !e_grey && now-e_last_change>=(int64_t)e_tidy_ms*1000) {
-                e_untidy=false;++e_tidies;memset(e_tidycnt,e_tidy_frames,sizeof(e_tidycnt));
+                e_untidy=false;++e_tidies;
+                // Only the rows and words that changed (see e_mark); nothing marked: the whole window.
+                bool none=e_clo>e_chi;
+                e_tlo=none?0:e_clo;e_thi=none?255:e_chi;
+                for(int r=0;r<E_WROWS;++r)if(none || e_chg_rows[r>>3]>>(r&7)&1)e_tidycnt[r]=(uint8_t)e_tidy_frames;
+                memset(e_chg_rows,0,sizeof(e_chg_rows));e_clo=255;e_chi=0;
                 continue;
             }
             if(e_powered && (e_settle_left>0 || e_scan_idle)) {   // settle / hold with neutral frames
