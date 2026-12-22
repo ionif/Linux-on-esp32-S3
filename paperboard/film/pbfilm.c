@@ -8,7 +8,8 @@
 //   without a flash. -f: a flashing white/black/white clean there instead (cleaner, interrupts).
 //   -v: every 5 s, how long playback waited for data and how long the panel writes took (stderr).
 //   PBFILM_DEV=path writes the panel packets to a file (host tests).
-//   Keys (from /dev/tty): q or Ctrl-C quits, space pauses. Prints shown/skipped frames at the end.
+//   Keys (from /dev/tty): q or Ctrl-C quits, space pauses. Full screen shows the close button (top
+//   right); a tap anywhere there quits. Prints shown/skipped frames at the end.
 // Frames are XOR deltas in column order (see pbf-encode.c). Each one is applied to fb, and the
 // columns that differ from what the panel was last sent go out as "ESC _ p x" packets (as gfxdemo),
 // then ESC]pbsync. Paced by the clock: when behind (slow network, busy CPU), frames are applied
@@ -27,6 +28,7 @@
 #include <termios.h>
 #include <time.h>
 #include <unistd.h>
+#include "../common/closebtn.h"
 #define WW 540            // widest window (pbgfx=2, 3)
 #define WH 960            // tallest (pbgfx=3); 432 otherwise
 #define MAXPKT 512        // /dev/epd write limit
@@ -53,6 +55,22 @@ static int readn(int fd,void* p,size_t n) {   // 1 = got n bytes, 0 = end of fil
 }
 static unsigned long sent_bytes;
 // Send the columns x0..x1-1 that differ from shown, in runs trimmed to the changed bytes.
+// The close button over full-screen films (the user: every program shows an X). The frames are XOR
+// deltas applied to fb, so the x is stamped on just before a frame is sent and taken off after: the
+// panel keeps it, fb stays the film. In full screen a tap anywhere quits (the firmware types q).
+#define XB_X0 (CLOSE_CX-CLOSE_R-1)
+#define XB_W (2*CLOSE_R+3)
+#define XB_B0 ((CLOSE_CY-CLOSE_R-1)/8)
+#define XB_NB ((CLOSE_CY+CLOSE_R+1)/8-XB_B0+1)
+static unsigned char xb_saved[XB_W][XB_NB];
+static void xb_dot(int x,int y,int ink) {
+    unsigned char* b=&fb(x)[y>>3];unsigned char m=(unsigned char)(1u<<(y&7));
+    if(ink)*b|=m;else *b&=(unsigned char)~m;
+}
+static void xb_stamp(int on) {
+    for(int i=0;i<XB_W;++i){unsigned char* c=fb(XB_X0+i)+XB_B0;if(on)memcpy(xb_saved[i],c,XB_NB);else memcpy(c,xb_saved[i],XB_NB);}
+    if(on)close_draw(xb_dot,0);
+}
 static int flush(int x0,int x1) {
     unsigned char pkt[MAXPKT];
     int x=x0;
@@ -204,7 +222,10 @@ int main(int argc,char** argv) {
         if(pending_cut && clean_gap>0 && now()-last_clean>=clean_gap){ctl(flash?"\033]pbclear=3\007":"\033]pbrefresh\007");last_clean=now();++cleans;}
         pending_cut=0;
         double tf=now();
-        if(flush(ox,ox+w)){perror("write /dev/epd");err=1;break;}
+        if(full)xb_stamp(1);
+        int fe=full?flush(0,WW):flush(ox,ox+w);   // full screen: the x may lie outside the film
+        if(full)xb_stamp(0);
+        if(fe){perror("write /dev/epd");err=1;break;}
         ctl("\033]pbsync\007");
         flush_s+=now()-tf;
         ++sent;
@@ -215,7 +236,12 @@ int main(int argc,char** argv) {
         }
         idle_until(due);
     }
-    if(run && !stop && !err && !flush(ox,ox+w)){ctl("\033]pbsync\007");++sent;}   // frames skipped at the end
+    if(run && !stop && !err) {   // frames skipped at the end
+        if(full)xb_stamp(1);
+        int fe=full?flush(0,WW):flush(ox,ox+w);
+        if(full)xb_stamp(0);
+        if(!fe){ctl("\033]pbsync\007");++sent;}
+    }
     double dt=now()-t0;
     if(!stop && !err)nap(1.0);   // let the last frame settle
     ctl("\033]pbgfx=0\007");

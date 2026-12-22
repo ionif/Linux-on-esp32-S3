@@ -398,7 +398,13 @@ enum { ID_UP=0,ID_DOWN=1,ID_LEFT=2,ID_RIGHT=3,ID_FIRE=4,ID_USE=5,ID_RUN=8,ID_ESC
 static const struct { short x,y,r; unsigned char id; const char* label; } rbtn[]={
     {868,352,80,ID_FIRE,"FIRE"},{728,396,44,ID_USE,PB_LABEL_USE},{896,214,42,ID_WPN,"WPN"}};
 static const struct { short x,w; unsigned char id; const char* label; } tabs[]={
-    {8,86,ID_ESC,"ESC"},{104,86,ID_MAP,PB_LABEL_MAP},{866,86,ID_ENTER,"OK"}};
+    {8,86,ID_ESC,"ESC"},{104,86,ID_MAP,PB_LABEL_MAP},{770,86,ID_ENTER,"OK"}};
+// The close button (the user: every program shows an X so it can be left at any time): top right,
+// always shown, title screen included; a tap quits at once (the game is not saved).
+#define CLOSE_SX 922        // centre and radius, sideways-screen pixels
+#define CLOSE_SY 29
+#define CLOSE_SR 22
+#define CLOSE_HIT(x,y) ((x)>=872 && (y)<TAB_H)
 #define TAB_Y 8
 #define TAB_HT 42
 static unsigned pad_down;                // held pad ids
@@ -464,6 +470,15 @@ static void text(const char* s,int cx,int cy,int sc) {
             }
         }
 }
+static void close_mark(void) {   // a ring with an x, black with a white edge, at half resolution
+    int cx=CLOSE_SX/2, cy=CLOSE_SY/2;
+    ring(cx,cy,CLOSE_SR/2,2);
+    for(int pass=0;pass<2;++pass)
+        for(int t=-5;t<=5;++t)for(int w=-1;w<=1;++w) {
+            if(pass==0){for(int a=-1;a<=1;++a){ovl_px(cx+t+w+a,cy+t,0);ovl_px(cx+t+w+a,cy-t,0);}}
+            else{ovl_px(cx+t+w,cy+t,1);ovl_px(cx+t+w,cy-t,1);}
+        }
+}
 static void update_overlay(void) {
     static unsigned drawn=~0u;
     static int dcx=-1,dcy,dkx,dky,dshown=-1;
@@ -471,7 +486,8 @@ static void update_overlay(void) {
     if(drawn==pad_down && dcx==stick_cx && dcy==stick_cy && dkx==knob_x && dky==knob_y && dshown==shown)return;
     drawn=pad_down;dcx=stick_cx;dcy=stick_cy;dkx=knob_x;dky=knob_y;dshown=shown;
     memset(ovl,0,OH*sizeof(*ovl));memset(ovl_mask,0,OH*sizeof(*ovl_mask));
-    if(!shown)return;   // title screen: the whole picture, no controls
+    close_mark();       // always, so the game can be left from any screen
+    if(!shown)return;   // title screen: the whole picture, no controls but the close button
     ring(stick_cx/2,stick_cy/2,STICK_R/2,2);
     ring(knob_x/2,knob_y/2,KNOB_R/2,stick_on?4:2);
     for(unsigned i=0;i<sizeof(rbtn)/sizeof(rbtn[0]);++i) {   // a held button gets a thicker ring
@@ -794,6 +810,7 @@ static void touches(int n,const int* px,const int* py) {
     for(int i=0;i<n;++i) {
         nf[i].x=x[i];nf[i].y=y[i];
         if(from[i]>=0){nf[i].role=fing[from[i]].role;nf[i].mask=fing[from[i]].mask;}
+        else if(CLOSE_HIT(x[i],y[i])){restore();exit(0);}   // the close button
         else if(!CONTROLS_SHOWN()){nf[i].role=F_TAB;nf[i].mask=1u<<ID_ESC;}   // no controls: any tap opens the menu
         else if(y[i]<TAB_H){nf[i].role=F_TAB;nf[i].mask=tab_mask(x[i]);}
         else if(x[i]<SPLIT_X && !had_stick){nf[i].role=F_STICK;nf[i].mask=0;had_stick=1;

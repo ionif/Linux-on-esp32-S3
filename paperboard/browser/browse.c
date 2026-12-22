@@ -1103,17 +1103,18 @@ static void draw_keyboard(void) {
         }
     }
 }
-static void typing_bar(const char* typed) {   // the top bar while typing: the field, and Cancel
+static void typing_bar(const char* typed) {   // the top bar while typing: the field, Cancel, the close button
     clear_area(0, 0, W, BAR); hline(0, W, BAR - 1);
-    round_box(12, 12, 444, 60, 24, 2);
-    int x = 32, maxw = 392;
+    round_box(12, 12, 370, 60, 24, 2);
+    int x = 32, maxw = 318;
     if (*typed) {
         const char* s = typed, * e = typed + strlen(typed);   // the end of what is typed, if it is long
         while (text_w(&f_body, s, e) > maxw - 6) { next_cp(&s, e); }
         x = draw_text(&f_body, x, 43, s, e);
     } else { dither = 1; draw_text(&f_body, x + 4, 43, "Search or type a URL", "Search or type a URL" + 20); dither = 0; }
     line(x + 1, 22, x + 1, 50, 2);   // the cursor
-    text_mid(&f_bold, 492, 43, "Cancel", 90);
+    text_mid(&f_bold, 421, 43, "Cancel", 96);
+    close_draw(bdot, 0);   // always shown (the user): quits from the keyboard too
 }
 
 // ---- debugging outputs -------------------------------------------------------------------------------
@@ -1379,7 +1380,8 @@ int main(int argc, char** argv) {
         }
         if (tapx >= 0) {   // a tap: what is under it
             if (typing) {
-                if (tapy < BAR) c = tapx >= 450 ? 27 : 0;
+                if (close_hit(tapx, tapy)) c = 3;   // the close button: quit, as q does
+                else if (tapy < BAR) c = tapx >= 374 ? 27 : 0;
                 else if (tapy >= KY - 8) {
                     int k = kb_hit(tapx, tapy);
                     if (k == K_SHIFT) { kb_shift = !kb_shift; draw_keyboard(); flush_panel(); continue; }
