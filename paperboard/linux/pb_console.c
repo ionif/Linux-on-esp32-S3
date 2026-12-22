@@ -40,6 +40,7 @@
 extern QueueHandle_t to_host_queue[MAX_PRIORITY_QUEUES];
 #define PB_FONT_STORAGE   // second copy of the 8x8 font stays in flash (terminal.c keeps one in DRAM)
 #include "font8x8_basic.h"
+#include "kblayout.h"   // ../common/kblayout.h: the keys, shared with browse and chat
 #include "pb_grey.h"
 
 static PbTerminal current,shown;
@@ -578,7 +579,7 @@ static void e_neutral_frame(void) {
 #define KB_HW (KB_W/2)
 #define KB_HB (KB_H/2/8)
 #define KB_TOP 24
-#define KB_ROW_H 96
+#define KB_ROW_H 120                 // four rows of kblayout.h (24 px above, 24 below)
 #define KB_DRAW_FRAMES 10   // balanced: the first half opposite (see kb_row)
 #define KB_KEY_FRAMES 4
 // Switching between the keyboard and the game pad first flashes the keyboard area white, black,
@@ -589,7 +590,7 @@ static uint8_t kb_bmp[KB_HW][KB_HB];          // 1 = black; [portrait x/2][portr
 enum { K_CHAR, K_SHIFT, K_CTRL, K_SYM, K_BKSP, K_ENTER, K_TAB, K_ESC, K_SPACE, K_LEFT, K_DOWN, K_UP, K_RIGHT, K_PAD };
 typedef struct { int16_t x,y,w,h; uint8_t kind,row,col; } KbKey;
 static KbKey kb_keys[48];
-static int kb_nkeys, kb_layer;               // layer 0 lower, 1 upper (one-shot Shift), 2 symbols
+static int kb_nkeys, kb_layer;               // KBL_ABC, KBL_UPPER (one-shot Shift), KBL_123, KBL_SYM
 static bool kb_ctrl, kb_enabled;
 // Game pad (ESC]pbpad=1 BEL, pixel mode only): the keyboard area becomes held buttons. Each button
 // sends ESC G <'a'+id> when a finger lands on it and ESC G <'A'+id> when the last finger leaves it;
@@ -601,10 +602,6 @@ static volatile bool kb_pad;                       // the pad layout is active
 static volatile int req_pad=-1;              // layout switch requested (engine task applies it)
 static volatile uint32_t pad_touch;          // buttons under fingers now (touch task)
 static uint32_t pad_held;                    // buttons reported to Linux as held (engine task)
-static const char* const kb_chars[3][4]={
-    {"1234567890","qwertyuiop","asdfghjkl","zxcvbnm"},
-    {"!@#$%^&*()","QWERTYUIOP","ASDFGHJKL","ZXCVBNM"},
-    {"`~-_=+[]{}","\\|;:'\",./?","<>()@#$%&","!^*_,.?"}};
 static volatile int kb_req_key=-1;
 static int kb_hl=-1;
 static int64_t kb_hl_until;
@@ -632,22 +629,11 @@ static void pad_layout(void) {   // portrait keyboard area 480 x 528 on the 480 
     kb_add_box(168,440,152,80,7);
     kb_add_box(328,440,148,80,8);               // run
 }
-static void kb_layout(void) {
+static void kb_layout(void) {   // ../common/kblayout.h, the same keys as browse and chat
+    static const uint8_t kinds[]={[KBK_CHAR]=K_CHAR,[KBK_SHIFT]=K_SHIFT,[KBK_BKSP]=K_BKSP,[KBK_LAYER]=K_SYM,
+        [KBK_CTRL]=K_CTRL,[KBK_ESC]=K_ESC,[KBK_SPACE]=K_SPACE,[KBK_TAB]=K_TAB,[KBK_ENTER]=K_ENTER};
     kb_nkeys=0;
-    for(int r=0;r<2;++r) for(int i=0;i<10;++i) kb_add(i*48,KB_TOP+r*KB_ROW_H,48,K_CHAR,(uint8_t)r,(uint8_t)i);
-    int y=KB_TOP+2*KB_ROW_H;
-    for(int i=0;i<9;++i) kb_add(i*48,y,48,K_CHAR,2,(uint8_t)i);
-    kb_add(432,y,48,K_ENTER,2,9);
-    y+=KB_ROW_H;
-    kb_add(0,y,72,K_SHIFT,3,0);
-    for(int i=0;i<7;++i) kb_add(72+i*48,y,48,K_CHAR,3,(uint8_t)i);
-    kb_add(408,y,72,K_BKSP,3,8);
-    y+=KB_ROW_H;
-    static const uint8_t bottom[]={K_CTRL,K_ESC,K_TAB,K_SYM};
-    for(int i=0;i<4;++i) kb_add(i*48,y,48,bottom[i],4,(uint8_t)i);
-    kb_add(192,y,96,K_SPACE,4,4);
-    static const uint8_t arrows[]={K_LEFT,K_DOWN,K_UP,K_RIGHT};
-    for(int i=0;i<4;++i) kb_add(288+i*48,y,48,arrows[i],4,(uint8_t)(5+i));
+    for(int i=0;i<KBL_NKEYS;++i){const KblKey* k=&kbl_keys[i];kb_add(k->x,KB_TOP+k->row*KB_ROW_H,k->w,kinds[k->kind],k->row,k->col);}
     for(int v=0;v<16;++v){uint8_t d=0;for(int i=0;i<4;++i)if(v>>i&1)d|=(uint8_t)(3u<<(2*i));kb_dbl[v]=d;}
 }
 static void kb_set(int hx,int hy,int on) {
@@ -655,33 +641,52 @@ static void kb_set(int hx,int hy,int on) {
     uint8_t m=(uint8_t)(1u<<(hy&7));
     if(on)kb_bmp[hx][hy>>3]|=m;else kb_bmp[hx][hy>>3]&=(uint8_t)~m;
 }
-static const char* kb_label(const KbKey* k,char* buf) {
-    switch(k->kind) {
-    case K_CHAR: buf[0]=kb_chars[kb_layer][k->row][k->col];buf[1]=0;return buf;
-    case K_SHIFT: return "Sh"; case K_CTRL: return "Ct"; case K_SYM: return kb_layer==2?"ab":"#+";
-    case K_BKSP: return "Bk"; case K_ENTER: return "En"; case K_TAB: return "Tb"; case K_ESC: return "Es";
-    case K_SPACE: return ""; case K_LEFT: return "<"; case K_DOWN: return "v"; case K_UP: return "^";
-    case K_RIGHT: return ">";
-    default: return pad_names[k->kind-K_PAD];
-    }
+static const KblKey* kb_lk(const KbKey* k) {   // the kblayout.h key behind a keyboard key
+    for(int i=0;i<KBL_NKEYS;++i)if(kbl_keys[i].row==k->row&&kbl_keys[i].col==k->col&&KB_SX(kbl_keys[i].x)==k->x)return &kbl_keys[i];
+    return &kbl_keys[0];
 }
-// Draw one key at half resolution: 2-px gap, 1-px border, centered 8x8 label (16x16 on the panel).
+static void kb_line(int x0,int y0,int x1,int y1,int on) {   // half resolution, 1 px (2 on the panel)
+    int dx=x1>x0?x1-x0:x0-x1, dy=y1>y0?y0-y1:y1-y0, sx=x0<x1?1:-1, sy=y0<y1?1:-1, e=dx+dy;
+    for(;;){kb_set(x0,y0,on);if(x0==x1&&y0==y1)break;int e2=2*e;if(e2>=dy){e+=dy;x0+=sx;}if(e2<=dx){e+=dx;y0+=sy;}}
+}
+// Draw one key at half resolution: 2-px gap, 1-px border with cut corners, the label centered (8x8
+// glyphs, 16x16 on the panel; 7-px steps so "Ctrl" fits). Latched keys and Enter are filled.
 static void kb_draw_key(int i,bool inv) {
     const KbKey* k=&kb_keys[i];
     int x0=k->x/2+1, y0=k->y/2+1, x1=(k->x+k->w)/2-1, y1=(k->y+k->h)/2-1;
-    bool latched=(k->kind==K_SHIFT&&kb_layer==1)||(k->kind==K_CTRL&&kb_ctrl)||(k->kind==K_SYM&&kb_layer==2);
-    bool fill=inv^latched;
+    bool fill;
+    if(k->kind>=K_PAD) fill=false;
+    else fill=inv^(kbl_latched(kb_layer,kb_ctrl,kb_lk(k))||k->kind==K_ENTER);
     for(int hx=x0;hx<x1;++hx) for(int hy=y0;hy<y1;++hy) {
-        bool border=hx==x0||hx==x1-1||hy==y0||hy==y1-1;
+        int ex=hx-x0<x1-1-hx?hx-x0:x1-1-hx, ey=hy-y0<y1-1-hy?hy-y0:y1-1-hy;
+        if(ex+ey<2)continue;                                  // the cut corners
+        bool border=ex==0||ey==0||ex+ey==2;
         kb_set(hx,hy,border?1:fill);
     }
-    char buf[2];const char* lab=kb_label(k,buf);
-    if(k->kind>=K_PAD)fill=inv;   // pad: dark while held
-    int n=(int)strlen(lab), lx=(x0+x1)/2-n*4, ly=(y0+y1)/2-4;
-    for(int c=0;c<n;++c) {
-        unsigned ch=(unsigned char)lab[c];if(ch>=128)ch='?';
-        for(int gy=0;gy<8;++gy) for(int gx=0;gx<8;++gx)
-            if((font8x8_basic[ch][gy]>>gx)&1) kb_set(lx+c*8+gx,ly+gy,!fill);
+    int cx=(x0+x1)/2, cy=(y0+y1)/2, ink=!fill;
+    const char* lab; char buf[2];
+    if(k->kind>=K_PAD){lab=pad_names[k->kind-K_PAD];if(inv){ink=0;for(int hx=x0+1;hx<x1-1;++hx)for(int hy=y0+1;hy<y1-1;++hy)kb_set(hx,hy,1);}}
+    else lab=kbl_label(kb_layer,kb_lk(k),buf);
+    if(lab) {
+        int n=(int)strlen(lab), adv=n>1?7:8, lx=cx-(n*adv)/2, ly=cy-4;
+        for(int c=0;c<n;++c) {
+            unsigned ch=(unsigned char)lab[c];if(ch>=128)ch='?';
+            for(int gy=0;gy<8;++gy) for(int gx=0;gx<8;++gx)
+                if((font8x8_basic[ch][gy]>>gx)&1) kb_set(lx+c*adv+gx,ly+gy,ink);
+        }
+    } else if(k->kind==K_SHIFT) {   // an up arrow
+        kb_line(cx-6,cy,cx,cy-6,ink);kb_line(cx,cy-6,cx+6,cy,ink);kb_line(cx-6,cy,cx-3,cy,ink);kb_line(cx+3,cy,cx+6,cy,ink);
+        kb_line(cx-3,cy,cx-3,cy+6,ink);kb_line(cx+3,cy,cx+3,cy+6,ink);kb_line(cx-3,cy+6,cx+3,cy+6,ink);
+    } else if(k->kind==K_BKSP) {   // a tag with a cross
+        kb_line(cx-9,cy,cx-4,cy-6,ink);kb_line(cx-9,cy,cx-4,cy+6,ink);kb_line(cx-4,cy-6,cx+8,cy-6,ink);
+        kb_line(cx-4,cy+6,cx+8,cy+6,ink);kb_line(cx+8,cy-6,cx+8,cy+6,ink);kb_line(cx-1,cy-3,cx+5,cy+3,ink);kb_line(cx-1,cy+3,cx+5,cy-3,ink);
+    } else if(k->kind==K_ENTER) {   // a return arrow
+        kb_line(cx+7,cy-7,cx+7,cy+2,ink);kb_line(cx+7,cy+2,cx-7,cy+2,ink);kb_line(cx-7,cy+2,cx-3,cy-2,ink);kb_line(cx-7,cy+2,cx-3,cy+6,ink);
+    } else {   // the 123 layer's arrows
+        int a=kbl_chars[kb_layer][k->row][k->col], dx=a==KBA_LEFT?-1:a==KBA_RIGHT?1:0, dy=a==KBA_UP?-1:a==KBA_DOWN?1:0;
+        kb_line(cx-6*dx,cy-6*dy,cx+6*dx,cy+6*dy,ink);
+        kb_line(cx+6*dx,cy+6*dy,cx+6*dx-4*dx+4*dy,cy+6*dy-4*dy+4*dx,ink);
+        kb_line(cx+6*dx,cy+6*dy,cx+6*dx-4*dx-4*dy,cy+6*dy-4*dy-4*dx,ink);
     }
 }
 // Changed-pixel redraws. kb_shown: what the panel holds (or is being pushed to); kb_drv: pixels still
@@ -787,14 +792,14 @@ static void kb_press(int i) {
     char out[4];size_t n=0;bool redraw=false;
     switch(k->kind) {
     case K_CHAR: {
-        char c=kb_chars[kb_layer][k->row][k->col];
+        char c=kbl_chars[kb_layer][k->row][k->col];
+        if(c>=KBA_LEFT&&c<=KBA_RIGHT){out[n++]=0x1b;out[n++]='[';out[n++]="DBAC"[c-KBA_LEFT];break;}   // 123's arrows
         if(kb_ctrl){c=(char)(c&0x1f);kb_ctrl=false;redraw=true;}
         out[n++]=c;
-        if(kb_layer==1){kb_layer=0;redraw=true;}
+        if(kb_layer==KBL_UPPER){kb_layer=KBL_ABC;redraw=true;}
         break;
     }
-    case K_SHIFT: kb_layer=kb_layer==1?0:1;redraw=true;break;
-    case K_SYM: kb_layer=kb_layer==2?0:2;redraw=true;break;
+    case K_SHIFT: case K_SYM: kb_layer=kbl_next_layer(kb_layer,kb_lk(k));redraw=true;break;
     case K_CTRL: kb_ctrl=!kb_ctrl;redraw=true;break;
     case K_BKSP: out[n++]=0x7f;break;
     case K_ENTER: out[n++]='\r';break;

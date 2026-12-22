@@ -419,10 +419,10 @@ static void ch_dump(void) {
 static void ch_tap(int x, int y) {
     if (close_hit(x, y)) { stop = 1; return; }
     if (ch_typing && y >= KY - 8) {
-        int k = kb_hit(x, y);
-        if (k == K_SHIFT) { kb_shift = !kb_shift; ch_dirty = 2; return; }
-        if (k == K_SYM) { kb_sym = !kb_sym; kb_shift = 0; ch_dirty = 2; return; }
-        if (kb_shift && k >= 'a' && k <= 'z') { k -= 32; kb_shift = 0; }
+        int k = kb_tap(x, y);   // ../common/kblayout.h, the terminal's keys
+        if (k < 0) { ch_dirty = 2; return; }
+        if (k == 3) { stop = 1; return; }                      // Ctrl-C: quit, as in the shell
+        if (k == 27) { ch_typing = 0; ch_dirty = 2; return; }  // Esc: the keyboard away
         if (k == K_DEL) { if (ch_tl) { --ch_tl; while (ch_tl && ((unsigned char)ch_typed[ch_tl] & 0xc0) == 0x80) --ch_tl; } }
         else if (k == K_GO) {
             ch_typed[ch_tl] = 0;
@@ -434,13 +434,13 @@ static void ch_tap(int x, int y) {
         ch_dirty = 2; return;
     }
     int ib = ch_area_bottom();
-    if (y >= ib && y < ib + IN_H) { if (!ch_typing) { ch_typing = 1; kb_shift = kb_sym = 0; } ch_dirty = 2; return; }
+    if (y >= ib && y < ib + IN_H) { if (!ch_typing) { ch_typing = 1; kb_reset(KBL_ABC); } ch_dirty = 2; return; }
     if (y < BAR) { if (x < 200) { ch_list = !ch_list; ch_typing = 0; ch_dirty = 2; } return; }
     if (ch_typing) { ch_typing = 0; ch_dirty = 2; return; }   // a tap on the messages: the keyboard away
     if (ch_list) {
         int h = ch_list_hit(y);
         if (h >= 0) { ch_cur = h; ch_list = 0; chw[h]->back = 0; }
-        else if (h == -1) { ch_typing = 1; kb_shift = 0; kb_sym = 1; snprintf(ch_typed, sizeof(ch_typed), "/join #"); ch_tl = 7; }
+        else if (h == -1) { ch_typing = 1; kb_reset(KBL_ABC); snprintf(ch_typed, sizeof(ch_typed), "/join #"); ch_tl = 7; }
         else if (h <= -2 && h > -100) { if (ch_up) ch_send("JOIN %s", ch_suggest[-2 - h]); else ch_info(0, "Not connected"); }
         ch_dirty = 2;
     }

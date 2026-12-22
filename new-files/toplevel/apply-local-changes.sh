@@ -72,7 +72,7 @@ esp-hosted)
         if [ -f "$LOCAL/paperboard/linux/bmi270_config.h" ]; then
             cp "$LOCAL/paperboard/linux/bmi270_config.h" esp/esp_driver/network_adapter/main/
         fi
-        cp "$LOCAL/paperboard/common/terminal.c" "$LOCAL/paperboard/common/font8x8_basic.h" esp/esp_driver/network_adapter/main/
+        cp "$LOCAL/paperboard/common/terminal.c" "$LOCAL/paperboard/common/font8x8_basic.h" "$LOCAL/paperboard/common/kblayout.h" esp/esp_driver/network_adapter/main/
         cp "$LOCAL/paperboard/common/terminal.h" esp/esp_driver/network_adapter/main/include/
         git add esp/esp_driver/network_adapter/components/epdiy
 		git add esp/esp_driver/network_adapter/main/ \

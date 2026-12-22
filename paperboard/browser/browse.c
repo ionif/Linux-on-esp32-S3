@@ -23,6 +23,7 @@
 #define _GNU_SOURCE
 #include "../common/bookmarks.h"
 #include "../common/closebtn.h"
+#include "../common/kblayout.h"
 #include <ctype.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -1048,59 +1049,69 @@ static void message(const char* m) {   // a page with a few lines of text (loadi
 }
 
 // ---- browse's keyboard: full screen has no other; it shows only while typing ------------------------
-#define KH 62
-#define KY (H - 5 * KH - 10)
-enum { K_SHIFT = 1, K_SYM = 2, K_GO = '\r', K_DEL = 127 };
-struct key { short x0, y0, x1, y1; int code; };
-static int kb_shift, kb_sym;
+// The on-screen keyboard: ../common/kblayout.h, the same keys as the terminal's (core 0). Four rows of
+// big keys; Shift is one-shot; Ctrl applies to the next key (Ctrl-C quits); Esc cancels; Tab and the
+// 123 layer's arrows do nothing in a one-line field.
+#define KH 82
+#define KY (H - 4 * KH - 10)
+enum { K_GO = '\r', K_DEL = 127 };
+static int kb_layer, kb_ctrl;
 static const char* kb_go_label = "Go";   // chat: Send
-static int kb_keys(struct key* k) {
-    static const char* rows[2][4] = { { "1234567890", "qwertyuiop", "asdfghjkl", "zxcvbnm" },
-                                      { "1234567890", "-/:;()&@\"'", ".,?!_=+#%", "*~<>[]|" } };
-    int n = 0;
-    for (int r = 0; r < 4; ++r) {
-        const char* t = rows[kb_sym][r];
-        int len = (int)strlen(t), kw = 54, x = (W - len * kw) / 2, y = KY + r * KH;
-        if (r == 3) { struct key a = { 0, (short)y, 81, (short)(y + KH), K_SHIFT }; k[n++] = a; struct key d = { W - 81, (short)y, W, (short)(y + KH), K_DEL }; k[n++] = d; }
-        for (int i = 0; i < len; ++i) { struct key a = { (short)(x + i * kw), (short)y, (short)(x + (i + 1) * kw), (short)(y + KH), (unsigned char)t[i] }; k[n++] = a; }
-    }
-    int y = KY + 4 * KH;
-    struct key last[5] = { { 0, (short)y, 100, (short)(y + KH), K_SYM }, { 100, (short)y, 154, (short)(y + KH), '/' },
-                           { 154, (short)y, 386, (short)(y + KH), ' ' }, { 386, (short)y, 440, (short)(y + KH), '.' },
-                           { 440, (short)y, W, (short)(y + KH), K_GO } };
-    for (int i = 0; i < 5; ++i) k[n++] = last[i];
-    return n;
+static void kb_rect(const KblKey* k, int* x0, int* y0, int* x1, int* y1) {
+    *x0 = k->x * W / 480; *x1 = (k->x + k->w) * W / 480; *y0 = KY + k->row * KH; *y1 = *y0 + KH;
 }
-static int kb_hit(int x, int y) {
-    struct key k[48]; int n = kb_keys(k);
-    for (int i = 0; i < n; ++i) if (x >= k[i].x0 && x < k[i].x1 && y >= k[i].y0 && y < k[i].y1) return k[i].code;
+static void kb_reset(int layer) { kb_layer = layer; kb_ctrl = 0; }
+// A tap at x, y: the character it types (Ctrl applied), K_GO, K_DEL, 27 (Esc), '\t', 0 for nothing,
+// or -1 when only the keyboard changed (a layer or Ctrl: redraw it).
+static int kb_tap(int x, int y) {
+    for (int i = 0; i < KBL_NKEYS; ++i) {
+        const KblKey* k = &kbl_keys[i]; int x0, y0, x1, y1; kb_rect(k, &x0, &y0, &x1, &y1);
+        if (x < x0 || x >= x1 || y < y0 || y >= y1) continue;
+        int nl = kbl_next_layer(kb_layer, k);
+        if (nl >= 0) { kb_layer = nl; return -1; }
+        int c;
+        switch (k->kind) {
+        case KBK_CTRL: kb_ctrl = !kb_ctrl; return -1;
+        case KBK_ESC: return 27;
+        case KBK_TAB: return '\t';
+        case KBK_BKSP: return K_DEL;
+        case KBK_ENTER: return K_GO;
+        case KBK_SPACE: c = ' '; break;
+        default: c = (unsigned char)kbl_char(kb_layer, k); if (c < ' ') return 0;   // an arrow
+        }
+        if (kb_layer == KBL_UPPER) kb_layer = KBL_ABC;
+        if (kb_ctrl) { kb_ctrl = 0; c &= 0x1f; }
+        return c;
+    }
     return 0;
 }
 static void draw_keyboard(void) {
     clear_area(0, KY - 8, W, H); hline(0, W, KY - 8);
-    struct key k[48]; int n = kb_keys(k);
-    for (int i = 0; i < n; ++i) {
-        int x0 = k[i].x0 + 3, y0 = k[i].y0 + 3, x1 = k[i].x1 - 3, y1 = k[i].y1 - 3, cx = (x0 + x1) / 2, cy = (y0 + y1) / 2;
-        round_box(x0, y0, x1, y1, 9, k[i].code == K_SHIFT && kb_shift ? 4 : 2);
-        char l[8] = "";
-        switch (k[i].code) {
-        case K_SHIFT:   // an up arrow
-            line(cx - 11, cy + 1, cx, cy - 11, 2); line(cx, cy - 11, cx + 11, cy + 1, 2);
-            line(cx - 11, cy + 1, cx - 5, cy + 1, 2); line(cx + 5, cy + 1, cx + 11, cy + 1, 2);
-            line(cx - 5, cy + 1, cx - 5, cy + 11, 2); line(cx + 5, cy + 1, cx + 5, cy + 11, 2); line(cx - 5, cy + 11, cx + 5, cy + 11, 2);
-            break;
-        case K_DEL:   // a tag with a cross
-            line(cx - 16, cy, cx - 7, cy - 11, 2); line(cx - 16, cy, cx - 7, cy + 11, 2);
-            line(cx - 7, cy - 11, cx + 15, cy - 11, 2); line(cx - 7, cy + 11, cx + 15, cy + 11, 2); line(cx + 15, cy - 11, cx + 15, cy + 11, 2);
-            line(cx - 2, cy - 5, cx + 8, cy + 5, 2); line(cx - 2, cy + 5, cx + 8, cy - 5, 2);
-            break;
-        case K_SYM: text_mid(&f_small, cx, cy + 5, kb_sym ? "abc" : "123", 80); break;
-        case K_GO: text_mid(&f_bold, cx, cy + 7, kb_go_label, 90); break;
-        case ' ': text_mid(&f_small, cx, cy + 5, "space", 200); break;
-        default:
-            l[0] = (char)(kb_shift && k[i].code >= 'a' && k[i].code <= 'z' ? k[i].code - 32 : k[i].code);
-            text_mid(&f_body, cx, cy + 7, l, 40);
+    for (int i = 0; i < KBL_NKEYS; ++i) {
+        const KblKey* k = &kbl_keys[i]; int x0, y0, x1, y1; kb_rect(k, &x0, &y0, &x1, &y1);
+        x0 += 3; y0 += 3; x1 -= 3; y1 -= 3;
+        int cx = (x0 + x1) / 2, cy = (y0 + y1) / 2;
+        int dark = kbl_latched(kb_layer, kb_ctrl, k) || k->kind == KBK_ENTER;   // filled, drawn in white
+        round_box(x0, y0, x1, y1, 10, dark ? KH : 2);
+        ink_white = dark;
+        char b[2]; const char* l = kbl_label(kb_layer, k, b);
+        if (l) text_mid(strlen(l) > 1 ? &f_bold : &f_body, cx, cy + 8, l, x1 - x0 - 6);
+        else if (k->kind == KBK_SHIFT) {   // an up arrow
+            line(cx - 13, cy + 1, cx, cy - 13, 2); line(cx, cy - 13, cx + 13, cy + 1, 2);
+            line(cx - 13, cy + 1, cx - 6, cy + 1, 2); line(cx + 6, cy + 1, cx + 13, cy + 1, 2);
+            line(cx - 6, cy + 1, cx - 6, cy + 13, 2); line(cx + 6, cy + 1, cx + 6, cy + 13, 2); line(cx - 6, cy + 13, cx + 6, cy + 13, 2);
+        } else if (k->kind == KBK_BKSP) {   // a tag with a cross
+            line(cx - 18, cy, cx - 8, cy - 12, 2); line(cx - 18, cy, cx - 8, cy + 12, 2);
+            line(cx - 8, cy - 12, cx + 17, cy - 12, 2); line(cx - 8, cy + 12, cx + 17, cy + 12, 2); line(cx + 17, cy - 12, cx + 17, cy + 12, 2);
+            line(cx - 2, cy - 6, cx + 10, cy + 6, 2); line(cx - 2, cy + 6, cx + 10, cy - 6, 2);
+        } else if (k->kind == KBK_ENTER) text_mid(&f_bold, cx, cy + 8, kb_go_label, x1 - x0 - 6);
+        else {   // the 123 layer's arrows
+            int a = kbl_char(kb_layer, k), dx = a == KBA_LEFT ? -1 : a == KBA_RIGHT ? 1 : 0, dy = a == KBA_UP ? -1 : a == KBA_DOWN ? 1 : 0;
+            line(cx - 12 * dx, cy - 12 * dy, cx + 12 * dx, cy + 12 * dy, 3);
+            line(cx + 12 * dx, cy + 12 * dy, cx + 12 * dx - 8 * dx + 8 * dy, cy + 12 * dy - 8 * dy + 8 * dx, 3);
+            line(cx + 12 * dx, cy + 12 * dy, cx + 12 * dx - 8 * dx - 8 * dy, cy + 12 * dy - 8 * dy - 8 * dx, 3);
         }
+        ink_white = 0;
     }
 }
 static void typing_bar(const char* typed) {   // the top bar while typing: the field, Cancel, the close button
@@ -1144,7 +1155,7 @@ static int dump_pgm(const struct doc* d, int page, const char* out) {
     if (page < 0 || page >= npages) { fprintf(stderr, "browse: no page %d (%d pages)\n", page + 1, npages); return 1; }
     render(d, page, NULL);
     const char* kb = getenv("BROWSE_KB");   // testing: the page with the keyboard up and this typed
-    if (kb) { kb_shift = getenv("BROWSE_KB_SHIFT") != NULL; kb_sym = getenv("BROWSE_KB_SYM") != NULL; typing_bar(kb); draw_keyboard(); }
+    if (kb) { const char* l = getenv("BROWSE_KB_LAYER"); kb_reset(l ? atoi(l) : 0); kb_ctrl = getenv("BROWSE_KB_CTRL") != NULL; typing_bar(kb); draw_keyboard(); }
     FILE* f = fopen(out, "wb");
     if (!f) { perror(out); return 1; }
     fprintf(f, "P5\n%d %d\n255\n", W, H);
@@ -1318,7 +1329,7 @@ int main(int argc, char** argv) {
 #define SHOW_TYPING() do { typed[tl] = 0; if (npages) render(&doc, page, NULL); else { memset(fb, 0, FBSZ); nlb = 0; bar_pages = 0; bottom_bar(""); } \
         typing_bar(typed); draw_keyboard(); flush_panel(); } while (0)
     if (prompt) {   // nothing loaded yet: the keyboard on a blank page; Cancel goes back
-        nhist = 0; typing = 1; kb_shift = kb_sym = 0;
+        nhist = 0; typing = 1; kb_reset(KBL_ABC);
         SHOW_TYPING();
     } else {
         normalize(argc > 1 ? argv[1] : "text.npr.org", url, sizeof(url));
@@ -1383,10 +1394,9 @@ int main(int argc, char** argv) {
                 if (close_hit(tapx, tapy)) c = 3;   // the close button: quit, as q does
                 else if (tapy < BAR) c = tapx >= 374 ? 27 : 0;
                 else if (tapy >= KY - 8) {
-                    int k = kb_hit(tapx, tapy);
-                    if (k == K_SHIFT) { kb_shift = !kb_shift; draw_keyboard(); flush_panel(); continue; }
-                    if (k == K_SYM) { kb_sym = !kb_sym; kb_shift = 0; draw_keyboard(); flush_panel(); continue; }
-                    if (kb_shift && k >= 'a' && k <= 'z') { k -= 32; kb_shift = 0; draw_keyboard(); }
+                    int k = kb_tap(tapx, tapy);
+                    if (k < 0) { draw_keyboard(); flush_panel(); continue; }
+                    if (k == '\t') k = 0;
                     c = (unsigned char)k;
                 } else c = 0;
                 if (!c) continue;
@@ -1426,7 +1436,7 @@ int main(int argc, char** argv) {
         } else if (c == 27) { if (nn) { nn = 0; num[0] = 0; redraw = 1; } }
         else if (c == ' ' || c == 'n' || c == 'j') newpage++;
         else if (c == 'b' || c == 'p' || c == 'k') newpage--;
-        else if (c == 'g' || c == '/') { typing = 1; tl = 0; kb_shift = kb_sym = 0; SHOW_TYPING(); continue; }
+        else if (c == 'g' || c == '/') { typing = 1; tl = 0; kb_reset(KBL_ABC); SHOW_TYPING(); continue; }
         else if (c == 'h' || c == 127 || c == 8) {
             if (nn) { nn = 0; num[0] = 0; redraw = 1; }
             else if (nhist > 1) { nhist--; go(hist[nhist - 1], hpage[nhist - 1]); page = npages ? hpage[nhist - 1] : 0; if (page >= npages) page = npages - 1; continue; }
