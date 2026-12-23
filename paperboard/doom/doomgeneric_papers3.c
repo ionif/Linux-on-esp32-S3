@@ -14,7 +14,7 @@
 // When the reports say the panel takes frames at once (ESC G ., per-pixel drive) every rendered
 // frame is converted. Without reports (older firmware) frames are converted every DOOM_FRAME_MS (default 120), and at
 // once after a key or pad event.
-// Touch controls are drawn over it, see-through: a floating thumb stick at the left, FIRE / USE / WPN
+// Touch controls are drawn over it, see-through: a thumb stick at the left (fixed; DOOM_STICK_FLOAT=1 floats), FIRE / USE / WPN
 // at the right, ESC / MAP / OK tabs at the top (layout D in ui-mockups/).
 //
 // Input: stdin (the epd-shell PTY when started from the panel, or the USB console). Core 0 sends
@@ -28,7 +28,7 @@
 // regular 4x4 pattern instead, which is much quicker; standing still gets the sharp error
 // diffusion again. DOOM_DITHER=sharp or fast keeps to one.
 //
-// Environment: DOOM_STICK_DEAD (default 30), DOOM_STICK_RUN (85), DOOM_DETAIL=low, DOOM_SECONDS (quit after that many, for timing), DOOM_GAMMA (default 0.8, after the levels stretch; lower = brighter), DOOM_FRAME_MS,
+// Environment: DOOM_STICK_DEAD (default 30), DOOM_STICK_RUN (85), DOOM_STICK_FLOAT (0), DOOM_DETAIL=low, DOOM_SECONDS (quit after that many, for timing), DOOM_GAMMA (default 0.8, after the levels stretch; lower = brighter), DOOM_FRAME_MS,
 // DOOM_DRIVE_MS, DOOM_HOLD_MS, DOOM_PROFILE (1: per-stage conversion times at exit). At exit Doom prints frame and timing counts to stderr and /tmp/doom.stats.
 // Defaults: without -iwad Doom runs in /home/doom (DOOMWADDIR) and finds the IWAD there; the zone is
 // 2048 KiB in all unless -kb or -mb is given (no MMU: -kb takes it in chunks of up to 1 MB; see
@@ -115,6 +115,8 @@ static int dither_mode;                  // 0 auto, 1 always sharp, 2 always fas
 // The thumb stick (screen pixels; DOOM_STICK_DEAD / DOOM_STICK_RUN try others without rebuilding).
 static int stick_dead=30;   // closer to the centre than this: no movement
 static int stick_run=85;    // pushed further forward or back than this: run as well (not for turning)
+static int stick_float=0;   // DOOM_STICK_FLOAT=1: the stick starts where the thumb lands and follows it
+                            // (the old way); by default it stays where it is drawn
 static uint32_t moved_at;                // last time a movement button was down
 static int ever_moved;
 static struct timespec t_start;
@@ -178,6 +180,7 @@ void DG_Init(void) {
     if((e=getenv("DOOM_SECONDS")))run_seconds=(unsigned)atoi(e);
     if((e=getenv("DOOM_STICK_DEAD")))stick_dead=atoi(e);
     if((e=getenv("DOOM_STICK_RUN")))stick_run=atoi(e);
+    if((e=getenv("DOOM_STICK_FLOAT")))stick_float=atoi(e);
     if((e=getenv("DOOM_DITHER")))dither_mode=!strcmp(e,"sharp")?1:!strcmp(e,"fast")?2:0;
     if((e=getenv("DOOM_GREY"))&&atoi(e)) {
         gfb=calloc(H,sizeof(*gfb));gshown=calloc(H,sizeof(*gshown));sb_gbits=calloc(PIC_H-SB_OUT,sizeof(*sb_gbits));
@@ -769,10 +772,14 @@ static unsigned tab_mask(int x) {
 static unsigned stick_keys(int x,int y) {
     int dx=x-stick_cx, dy=y-stick_cy;
     long d2=(long)dx*dx+(long)dy*dy;
-    if(d2>(long)STICK_R*STICK_R) {   // past the ring: drag the ring along so reversing is quick
+    if(d2>(long)STICK_R*STICK_R) {
         double d=sqrt((double)d2), k=STICK_R/d;
-        stick_cx=x-(int)lrint(dx*k);stick_cy=y-(int)lrint(dy*k);
-        dx=x-stick_cx;dy=y-stick_cy;d2=(long)dx*dx+(long)dy*dy;
+        if(stick_float) {   // past the ring: drag the ring along so reversing is quick
+            stick_cx=x-(int)lrint(dx*k);stick_cy=y-(int)lrint(dy*k);
+            dx=x-stick_cx;dy=y-stick_cy;d2=(long)dx*dx+(long)dy*dy;
+        } else {            // fixed stick: the knob stops at the ring's edge, the push keeps its direction
+            x=stick_cx+(int)lrint(dx*k);y=stick_cy+(int)lrint(dy*k);
+        }
     }
     knob_x=x;knob_y=y;
     if(d2<(long)stick_dead*stick_dead)return 0;
@@ -814,7 +821,7 @@ static void touches(int n,const int* px,const int* py) {
         else if(!CONTROLS_SHOWN()){nf[i].role=F_TAB;nf[i].mask=1u<<ID_ESC;}   // no controls: any tap opens the menu
         else if(y[i]<TAB_H){nf[i].role=F_TAB;nf[i].mask=tab_mask(x[i]);}
         else if(x[i]<SPLIT_X && !had_stick){nf[i].role=F_STICK;nf[i].mask=0;had_stick=1;
-            stick_cx=x[i];stick_cy=y[i];}   // the stick starts where the thumb lands
+            if(stick_float){stick_cx=x[i];stick_cy=y[i];}}   // floating: the stick starts where the thumb lands
         else if(x[i]<SPLIT_X){nf[i].role=F_NONE;nf[i].mask=0;}   // a second thumb on the stick side
         else {nf[i].role=F_BTN;nf[i].mask=0;}
         if(nf[i].role==F_BTN && y[i]>=TAB_H && x[i]>=SPLIT_X-80)nf[i].mask=1u<<nearest_button(x[i],y[i]);

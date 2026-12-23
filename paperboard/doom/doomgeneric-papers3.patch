@@ -12,10 +12,10 @@ index 881d700..efc3766 100644
  	DG_Init();
  
 diff --git a/doomgeneric/i_system.c b/doomgeneric/i_system.c
-index 53ab2c9..86299c7 100644
+index 53ab2c9..7cc020e 100644
 --- a/doomgeneric/i_system.c
 +++ b/doomgeneric/i_system.c
-@@ -130,6 +130,36 @@ static byte *AutoAllocMemory(int *size, int default_ram, int min_ram)
+@@ -130,6 +130,81 @@ static byte *AutoAllocMemory(int *size, int default_ram, int min_ram)
      return zonemem;
  }
  
@@ -25,12 +25,49 @@ index 53ab2c9..86299c7 100644
 +// bytes, only while the kernel keeps some of that size (and everything smaller) for itself. NULL when
 +// there are no more.
 +#include <sys/mman.h>
++// The zone's total so far and its -kb limit (set by I_ZoneBase's first call), shared by both kinds of
++// piece. The small pieces used to ignore the limit: the zone took every small piece the kernel had
++// instead of letting Z_Malloc purge cached blocks, until Linux killed Doom for memory.
++static int zone_total, zone_want = -1;
++
++// Linux's free memory must stay above this after the zone grows (DOOM_FLOOR_KB, default 450): the
++// kernel itself needs pages while Doom runs (file reads, network, its own tables), and when it
++// can't get one it kills the biggest program, Doom. Its emergency floor is ~316 KB. A piece that
++// leaves less free is given back; the zone then reuses its cache like normal Doom.
++static int zone_floor_kb = -1;
++static int I_MemFreeKB (void)
++{
++    char line[64];
++    int kb = -1;
++    FILE *f = fopen("/proc/meminfo", "r");
++    if (f == NULL)
++        return -1;
++    while (fgets(line, sizeof line, f))
++        if (sscanf(line, "MemFree: %d kB", &kb) == 1)
++            break;
++    fclose(f);
++    return kb;
++}
++static int I_ZoneFloorOK (void)
++{
++    int kb;
++    if (zone_floor_kb < 0)
++    {
++        const char *e = getenv("DOOM_FLOOR_KB");
++        zone_floor_kb = e ? atoi(e) : 450;
++    }
++    kb = I_MemFreeKB();
++    return kb < 0 || kb >= zone_floor_kb;
++}
 +byte *I_ZoneSmall (int need, int *size)
 +{
 +    static const struct { int order, keep; } kind[] = { { 2, 6 }, { 3, 1 } };
 +    unsigned n[4] = { 0, 0, 0, 0 };
 +    int i;
-+    FILE *f = fopen("/proc/buddyinfo", "r");
++    FILE *f;
++    if (zone_want >= 0 && zone_total >= zone_want)
++        return NULL;
++    f = fopen("/proc/buddyinfo", "r");
 +    if (f == NULL)
 +        return NULL;
 +    i = fscanf(f, "Node %*d, zone %*s %u %u %u %u", &n[0], &n[1], &n[2], &n[3]);
@@ -43,7 +80,15 @@ index 53ab2c9..86299c7 100644
 +        *size = 4096 << kind[i].order;
 +        p = mmap(NULL, *size, PROT_READ|PROT_WRITE, MAP_PRIVATE|MAP_ANONYMOUS, -1, 0);
 +        if (p != MAP_FAILED)
++        {
++            if (!I_ZoneFloorOK())
++            {
++                munmap(p, *size);
++                return NULL;
++            }
++            zone_total += *size;
 +            return p;
++        }
 +    }
 +    return NULL;
 +}
@@ -52,7 +97,7 @@ index 53ab2c9..86299c7 100644
  byte *I_ZoneBase (int *size)
  {
      byte *zonemem;
-@@ -142,6 +172,43 @@ byte *I_ZoneBase (int *size)
+@@ -142,6 +217,59 @@ byte *I_ZoneBase (int *size)
      // Specify the heap size, in MiB (default 16).
      //
  
@@ -63,7 +108,12 @@ index 53ab2c9..86299c7 100644
 +
 +    if (p > 0)
 +    {
++#ifdef PB_ZONE_SMALL
++#define total zone_total
++#define want zone_want
++#else
 +        static int total, want = -1;
++#endif
 +        static const int sizes[] = { 1020, 508, 252, 124, 60 };
 +        int i;
 +        if (want < 0)
@@ -81,6 +131,13 @@ index 53ab2c9..86299c7 100644
 +                continue;
 +#endif
 +            zonemem = malloc(s);
++            if (zonemem != NULL && total > 0 && !I_ZoneFloorOK())
++            {
++                // the first chunk is always kept: Doom can't start without one
++                free(zonemem);
++                zonemem = NULL;
++                continue;
++            }
 +            if (zonemem != NULL)
 +            {
 +                *size = s;
@@ -92,6 +149,10 @@ index 53ab2c9..86299c7 100644
 +            I_Error("Unable to allocate zone memory (-kb %i)", want / 1024);
 +        return NULL;
 +    }
++#ifdef PB_ZONE_SMALL
++#undef total
++#undef want
++#endif
 +
      p = M_CheckParmWithArgs("-mb", 1);
  
