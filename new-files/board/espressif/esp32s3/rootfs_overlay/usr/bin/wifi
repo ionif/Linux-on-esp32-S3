@@ -19,7 +19,17 @@ raw_scan() {
 				print sig "\t" sec "\t" ssid
 			}'
 	else
-		iw dev "$IFACE" scan 2>/dev/null | awk '
+		# This wpa_supplicant has no control interface (no wpa_cli). While it is not connected it
+		# keeps scanning for its network, and the chip takes one scan at a time, so ours fails with
+		# "busy". Then stop it for the scan; restart_if_stopped starts it again unless a connect follows.
+		# (Connected, it doesn't scan, and the connection is kept.)
+		if ! iw dev "$IFACE" scan >/tmp/.wifi-scan 2>&1 && grep -q busy /tmp/.wifi-scan && pidof wpa_supplicant >/dev/null 2>&1; then
+			killall -q wpa_supplicant 2>/dev/null
+			sleep 1
+			touch /tmp/.wifi-stopped
+			iw dev "$IFACE" scan >/tmp/.wifi-scan 2>/dev/null
+		fi
+		awk '
 			function flush() {
 				if (ssid != "") print sig "\t" sec "\t" ssid
 				ssid = ""; sec = "OPEN"; sig = "-100"
@@ -28,8 +38,14 @@ raw_scan() {
 			/signal:/ { sig = $2 + 0 }
 			/^\tSSID: / { s = $0; sub(/^\tSSID: /, "", s); ssid = s }
 			/RSN:|WPA:/ { sec = "SEC" }
-			END { flush() }'
+			END { flush() }' /tmp/.wifi-scan
+		rm -f /tmp/.wifi-scan
 	fi
+}
+
+# A scan that had to stop wpa_supplicant starts it again unless a connect follows.
+restart_if_stopped() {
+	if [ -e /tmp/.wifi-stopped ]; then rm -f /tmp/.wifi-stopped; ifdown "$IFACE" >/dev/null 2>&1; ifup "$IFACE" >/dev/null 2>&1; fi
 }
 
 scan_list() {
@@ -69,6 +85,7 @@ apply_conf() {
 }
 
 connect() {
+	rm -f /tmp/.wifi-stopped
 	SSID="$1"
 	if [ -z "$SSID" ]; then
 		echo "usage: wifi connect \"SSID\" [password]" >&2
@@ -90,6 +107,7 @@ interactive() {
 	if [ ! -s "$TMP" ]; then
 		echo "No networks found. Is the STA interface working? Try: ip link set $IFACE up"
 		rm -f "$TMP"
+		restart_if_stopped
 		return 1
 	fi
 
@@ -108,6 +126,7 @@ interactive() {
 	read -r choice
 	if [ -z "$choice" ]; then
 		echo "Cancelled."
+		restart_if_stopped
 		rm -f "$TMP"
 		return 0
 	fi
@@ -116,6 +135,7 @@ interactive() {
 	rm -f "$TMP"
 	if [ -z "$line" ]; then
 		echo "Invalid choice." >&2
+		restart_if_stopped
 		return 1
 	fi
 	sec=$(printf '%s' "$line" | cut -f2)
@@ -132,6 +152,7 @@ interactive() {
 		printf "\n"
 		if [ -z "$pass" ]; then
 			echo "No password entered -- aborting." >&2
+			restart_if_stopped
 			return 1
 		fi
 		connect "$ssid" "$pass"
@@ -149,7 +170,8 @@ status() {
 
 case "${1:-}" in
 "")             interactive ;;
-scan|list)      scan_list | awk -F"$TAB" '{printf "  %5s  %-6s  %s\n", $1, ($2=="OPEN"?"open":"lock"), $3}' ;;
+scan|list)      scan_list | awk -F"$TAB" '{printf "  %5s  %-6s  %s\n", $1, ($2=="OPEN"?"open":"lock"), $3}'
+                restart_if_stopped ;;
 connect)        shift; connect "$@" ;;
 status)         status ;;
 disconnect|off) killall -q wpa_supplicant 2>/dev/null; ifdown "$IFACE" 2>/dev/null; echo "STA link down." ;;
