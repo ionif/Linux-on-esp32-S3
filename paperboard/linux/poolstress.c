@@ -289,7 +289,7 @@ static long mem_available_kb(void) {
 }
 static void drop_caches(void) { int fd = open("/proc/sys/vm/drop_caches", O_WRONLY); if (fd >= 0) { if (write(fd, "3\n", 2) < 0) {} close(fd); } sync(); }
 static void t_checksums(void) {
-    const char* files[] = { "/home/doom/doom1.wad", "/bin/bash", "/usr/bin/doom", "/bin/busybox" };
+    const char* files[] = { "/home/doom/doom1.wad", "/bin/bash", "/usr/lib/doom/doom", "/bin/busybox" };
     uint64_t before[4], after[4]; int ok[4], bad = 0;
     for (int i = 0; i < 4; ++i) before[i] = fnv_file(files[i], &ok[i]);
     for (int round = 0; round < 3; ++round) {

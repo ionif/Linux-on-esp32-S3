@@ -109,7 +109,8 @@ def pack(selected, output):
             path.symlink_to('../../bin/busybox')
         install(PROGRAMS / 'epd-shell', tree / 'usr/bin/epd-shell')
         if (PROGRAMS / 'doom').exists():   # doomgeneric for the PaperS3 panel (paperboard/doom)
-            install(PROGRAMS / 'doom', tree / 'usr/bin/doom')
+            install(PROGRAMS / 'doom', tree / 'usr/lib/doom/doom')
+            install(REPO / 'paperboard/doom/doom.sh', tree / 'usr/bin/doom')   # pauses Wi-Fi while Doom runs
             install(PROGRAMS / 'doomgeneric-LICENSE', tree / 'usr/share/licenses/doomgeneric/LICENSE', 0o644)
         if (PROGRAMS / 'quake').exists():   # MG24Quake for the PaperS3 panel (paperboard/quake)
             install(PROGRAMS / 'quake', tree / 'usr/bin/quake')
