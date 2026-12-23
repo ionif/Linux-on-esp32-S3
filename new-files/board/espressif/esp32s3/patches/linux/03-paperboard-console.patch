@@ -68,7 +68,7 @@ diff -Naur a/drivers/net/wireless/espressif/esp32-ng/Makefile b/drivers/net/wire
 diff -Naur a/drivers/net/wireless/espressif/esp32-ng/esp_epd.c b/drivers/net/wireless/espressif/esp32-ng/esp_epd.c
 --- /dev/null
 +++ b/drivers/net/wireless/espressif/esp32-ng/esp_epd.c
-@@ -0,0 +1,143 @@
+@@ -0,0 +1,176 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +// Text stream transport. This is not a framebuffer device.
 +// Writes go to the core-0 panel console; reads return keys from the on-screen keyboard.
@@ -175,9 +175,42 @@ diff -Naur a/drivers/net/wireless/espressif/esp32-ng/esp_epd.c b/drivers/net/wir
 +done:
 +    mutex_unlock(&epd_lock);return ret;
 +}
++// A program that switches the panel to pixel mode (ESC ] pbgfx=N, N not 0) and then dies without
++// switching it back (killed for memory, a crash) left the panel on its last picture, with touches
++// still typed into the shell: it looked frozen. Remember per open file whether pixel mode was left
++// on, and if so switch the panel back to the terminal when the file is closed (the kernel closes it
++// for a killed program too). Programs that end normally already send pbgfx=0 themselves.
++#define EPD_GFX_ON ((void*)1)
++static void epd_track_gfx(struct file *file,const char __user *data,size_t count)
++{
++    static const char key[]="\033]pbgfx=";
++    char buf[64];
++    size_t n=min(count,sizeof(buf)),i;
++    if(count>128)return;   // settings come as short writes; pixel packets are long
++    if(copy_from_user(buf,data,n))return;
++    for(i=0;i+sizeof(key)-1<n;++i)
++        if(!memcmp(buf+i,key,sizeof(key)-1))
++            file->private_data=buf[i+sizeof(key)-1]=='0'?NULL:EPD_GFX_ON;
++}
 +static ssize_t epd_write(struct file *file,const char __user *data,size_t count,loff_t *pos)
 +{
++    epd_track_gfx(file,data,count);
 +    return epd_send(data,NULL,count);
++}
++static int epd_open(struct inode *inode,struct file *file)
++{
++    file->private_data=NULL;   // misc_open set it to the miscdevice; it holds our flag instead
++    return 0;
++}
++static int epd_release(struct inode *inode,struct file *file)
++{
++    // pbgfx=0 also ends touch reports and frame acks; grey mode is a separate setting
++    static const char reset[]="\033]pbgrey=0\007\033]pbgfx=0\007";
++    if(file->private_data==EPD_GFX_ON){
++        pr_info("epd: pixel mode left on by a closed file; back to the terminal\n");
++        epd_send(NULL,reset,sizeof(reset)-1);
++    }
++    return 0;
 +}
 +// PaperS3: the USB console driver (esp32_acm.c) calls this when the host sends its download-mode
 +// sequence: core 0 turns the panel's high voltage off and restarts into the ROM's download mode,
@@ -190,7 +223,7 @@ diff -Naur a/drivers/net/wireless/espressif/esp32-ng/esp_epd.c b/drivers/net/wir
 +    return ret<0?ret:0;
 +}
 +static const struct file_operations epd_ops={
-+    .owner=THIS_MODULE,.write=epd_write,.read=epd_read,.poll=epd_poll,.llseek=no_llseek,
++    .owner=THIS_MODULE,.open=epd_open,.release=epd_release,.write=epd_write,.read=epd_read,.poll=epd_poll,.llseek=no_llseek,
 +};
 +static struct miscdevice epd_device={
 +    .minor=MISC_DYNAMIC_MINOR,.name="epd",.fops=&epd_ops,.mode=0600,
