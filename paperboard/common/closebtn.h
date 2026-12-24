@@ -3,7 +3,7 @@
 // page, a menu -> the shell). Programs draw it with their own pixel function through close_draw's
 // dot(x, y, ink) callback (ink 1 = black, 0 = white) and test taps with close_hit.
 //   close_draw(dot, pressed)        pressed: filled black with a white x, while the finger is on it
-//   close_draw_at(dot, cx, cy, p)   the same button elsewhere (pbgb: the game screen fills the top)
+//   close_draw_at(dot, cx, cy, p)   the same button elsewhere
 //   close_hit(x, y)                 1 if a tap at upright x, y is on it (a finger's width around it)
 #ifndef PB_CLOSEBTN_H
 #define PB_CLOSEBTN_H

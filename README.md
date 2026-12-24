@@ -23,14 +23,21 @@ and I just tested ideas on the board. Expect rough edges, and read the code befo
 - `doom`: Doom dithered for the panel, full screen with the PaperS3 held sideways, touch buttons
   along the top. The game data isn't included: put
   the shareware `doom1.wad` at `/home/doom/doom1.wad`.
-- `browse`: a small reader-mode web browser (text, numbered links, DuckDuckGo search).
+- `home`: a home screen of touch icons (Doom, Blocks, Browse, Chat, Terminal, and a calendar that
+  shows the date). Each app takes over the panel while it runs, and home comes back when it quits.
+- `blocks`: a falling-block puzzle, held upright, with touch buttons. The game logic is
+  [jserv/tetris](https://github.com/jserv/tetris) (MIT).
+- `browse`: a small reader-mode web browser (text, numbered links, DuckDuckGo search), with JPEG,
+  PNG and GIF pictures. `chat` is an IRC client for Libera.Chat.
 - Large programs get their memory from a pool of 64 KB pages, so they can restart without a reboot
   even when RAM is fragmented (see [Memory](#memory)).
 - Text on static pages stays black on white. The panel drive is balanced so the background doesn't
   drift grey.
 - Hands-off flashing from a computer, even while a full-screen program is running (see below).
 
-Not yet: the real-time clock (HTTPS needs an NTP sync after each boot) and the microSD slot.
+The microSD card (FAT) can be mounted at `/mnt`: `mount -t vfat /dev/mmcblk0p1 /mnt`.
+
+Not yet: the real-time clock (HTTPS needs an NTP sync after each boot).
 
 ## Hardware
 
@@ -94,7 +101,7 @@ Open the USB console with any terminal program (the baud rate doesn't matter on 
 as root automatically. Telnet and SSH still need the password, which is `changeme123`: change it
 with `passwd`. Then run `wifi` to join a network.
 
-Things to try: `browse`, `doom`, `termwidth 90`, `off`.
+Things to try: `home`, `blocks`, `browse`, `doom`, `termwidth 90`, `off`.
 
 ## Memory
 
@@ -213,12 +220,6 @@ What was changed:
   `ESC ] pbgfx=1 BEL` gives PaperBoy's centered 480×432 window; `pbgfx=2` the whole 540×432;
   `pbgfx=3` the full 540×960 screen, keyboard area included (a tap types `q`). Its four 65 KB
   planes live in a 256 KB PSRAM slice the kernel reserves for core 0 (`core0-mem`).
-- **Films.** `paperboard/film/make-film.sh` (on a Mac or PC, with ffmpeg) turns a video into a
-  `.pbf` film: ordered dithering, so still areas don't shimmer, and only the bytes that change
-  are stored; `PBF_SIDEWAYS=1` makes a full-screen film for the PaperS3 held sideways (up to
-  960×540). `pbfilm` plays one from a file or a stream, for example
-  `wget -q -O - http://HOST:8000/film.pbf | pbfilm` with `python3 -m http.server` on the other
-  machine. q quits, space pauses.
 - **DC pin.** The i80 bus wants a DC pin that the panel doesn't have. PaperBoy passes GPIO 49,
   which doesn't exist on the ESP32-S3 (a likely boot-loop cause on older ESP-IDF), so we pass
   GPIO 47, the unused microSD CS pin.
@@ -242,6 +243,9 @@ listed at the top of `pb_console.c`).
 - M5Stack: the PaperS3 documentation and [M5GFX](https://github.com/m5stack/M5GFX).
 - id Software ([DOOM](https://github.com/id-Software/DOOM)) and ozkl and contributors
   ([doomgeneric](https://github.com/ozkl/doomgeneric)).
+- jserv and NCKU: [tetris](https://github.com/jserv/tetris) (MIT), the game logic of `blocks`.
+- ChaN (TJpgDec), kikuchan ([pngle](https://github.com/kikuchan/pngle)) and lecram
+  ([gifdec](https://github.com/lecram/gifdec)): the browser's picture decoders.
 
 Licenses are in [NOTICE](NOTICE), section 7 for the PaperS3 parts.
 

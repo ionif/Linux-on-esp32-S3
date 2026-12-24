@@ -131,4 +131,10 @@ component below remains additionally available under its own original license.
    paperboard/browser/roots.pem
                           — a subset of the Mozilla CA Certificate Store (see section 6),
                             Mozilla Public License 2.0.
+   paperboard/browser/img/
+                          — picture decoders, kept as downloaded except where marked PaperS3:
+                            TJpgDec R0.03 by ChaN (elm-chan.org, its notice kept in the source);
+                            pngle by kikuchan (https://github.com/kikuchan/pngle, MIT,
+                            img/pngle/LICENSE) with miniz v1.15 (public domain); gifdec by lecram
+                            (https://github.com/lecram/gifdec, public domain, img/gifdec/README).
 ================================================================================
