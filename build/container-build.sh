@@ -173,6 +173,10 @@ userspace() {
     # sand (paperboard/sand): falling-sand toy, full screen. Built like Doom, for the ESP32-S3 core.
     (source "$exp/programs/env.sh" && "$CC" $CFLAGS -O2 -Wall -Wextra "$repo/paperboard/sand/sim.c" \
         "$repo/paperboard/sand/sand.c" -o "$exp/out/programs/sand" -Wl,--gc-sections,-z,stack-size=32768)
+    # blocks (paperboard/blocks): falling-block puzzle; the game is jserv/tetris (MIT), single-threaded.
+    (source "$exp/programs/env.sh" && "$CC" $CFLAGS -O2 -Wall -Wextra "$repo/paperboard/blocks/game.c" \
+        "$repo/paperboard/blocks/pbblocks.c" -o "$exp/out/programs/blocks" -Wl,--gc-sections,-z,stack-size=32768 \
+        && cp "$repo/paperboard/blocks/LICENSE" "$exp/out/programs/blocks-LICENSE")
     # pbgb (paperboard/gb): Game Boy and Game Boy Color emulator on gnuboy (GPL-2.0, vendored from
     # Retro-Go in paperboard/gb/gnuboy), full screen in grey. 24 ROM banks (384 KB) in memory at most.
     (source "$exp/programs/env.sh" && g="$repo/paperboard/gb/gnuboy" && "$CC" $CFLAGS -O2 -Wall -Wextra \

@@ -119,6 +119,11 @@ component below remains additionally available under its own original license.
                             patched at build time; the image carries its license under
                             /usr/share/licenses/doomgeneric. No Doom game data (WAD) is
                             included.
+   paperboard/blocks/     — game.c and tetris.h are from jserv/tetris (MIT license,
+                            Copyright (c) 2020 National Cheng Kung University, Taiwan,
+                            https://github.com/jserv/tetris, commit e3ba91f), changed to run
+                            in one thread; paperboard/blocks/LICENSE, installed as
+                            /usr/share/licenses/blocks/LICENSE.
    paperboard/browser/fonts.h
                           — glyphs rendered from Noto Sans and Noto Sans Mono, SIL Open Font
                             License 1.1 (paperboard/browser/LICENSE_OFL.txt; installed as
