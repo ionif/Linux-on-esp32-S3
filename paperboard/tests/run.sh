@@ -15,9 +15,6 @@ clang -std=c11 -D_POSIX_C_SOURCE=200809L -Wall -Wextra -Werror -fsyntax-only lin
 clang "${flags[@]}" -I linux tests/test_grey.c -o "$tmp/grey"
 "$tmp/grey"
 clang -std=c11 -Wall -Wextra -Werror -fsyntax-only linux/cpubench.c
-clang "${flags[@]}" -I sand tests/test_sand.c sand/sim.c -o "$tmp/sand" -lm
-"$tmp/sand"
-clang -std=gnu11 -Wall -Wextra -Werror -fsyntax-only sand/sand.c
 clang -std=gnu11 -Wall -Wextra -Werror -fsyntax-only linux/pooltest.c
 
 python3 tests/test_login_mirror.py

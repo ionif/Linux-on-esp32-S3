@@ -170,9 +170,6 @@ userspace() {
         -Os -Wall -Wextra "$repo/paperboard/linux/greytest.c" -o "$exp/out/programs/greytest"
     "$base/crosstool-NG/builds/xtensa-esp32s3-linux-uclibcfdpic/bin/xtensa-esp32s3-linux-uclibcfdpic-gcc" \
         -Os -Wall -Wextra "$repo/paperboard/film/pbfilm.c" -o "$exp/out/programs/pbfilm"
-    # sand (paperboard/sand): falling-sand toy, full screen. Built like Doom, for the ESP32-S3 core.
-    (source "$exp/programs/env.sh" && "$CC" $CFLAGS -O2 -Wall -Wextra "$repo/paperboard/sand/sim.c" \
-        "$repo/paperboard/sand/sand.c" -o "$exp/out/programs/sand" -Wl,--gc-sections,-z,stack-size=32768)
     # blocks (paperboard/blocks): falling-block puzzle; the game is jserv/tetris (MIT), single-threaded.
     (source "$exp/programs/env.sh" && "$CC" $CFLAGS -O2 -Wall -Wextra "$repo/paperboard/blocks/game.c" \
         "$repo/paperboard/blocks/pbblocks.c" -o "$exp/out/programs/blocks" -Wl,--gc-sections,-z,stack-size=32768 \
@@ -183,7 +180,7 @@ userspace() {
         -DGNB_MAX_BANKS=24 "$repo/paperboard/gb/pbgb.c" "$g/cpu.c" "$g/gnuboy.c" "$g/hw.c" "$g/lcd.c" \
         "$g/sound.c" -o "$exp/out/programs/pbgb" -Wl,--gc-sections,-z,stack-size=32768 \
         && cp "$g/COPYING" "$exp/out/programs/gnuboy-COPYING")
-    # games (paperboard/linux/games.c): full-screen menu that starts Doom, sand and Game Boy ROMs.
+    # games (paperboard/linux/games.c): full-screen menu that starts Doom, the other games and Game Boy ROMs.
     (source "$exp/programs/env.sh" && "$CC" $CFLAGS -Os -Wall -Wextra "$repo/paperboard/linux/games.c" \
         -o "$exp/out/programs/games" -Wl,--gc-sections,-z,stack-size=16384)
     "$base/crosstool-NG/builds/xtensa-esp32s3-linux-uclibcfdpic/bin/xtensa-esp32s3-linux-uclibcfdpic-gcc" \

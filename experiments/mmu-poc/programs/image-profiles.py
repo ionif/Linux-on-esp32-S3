@@ -117,7 +117,6 @@ def pack(selected, output):
             install(PROGRAMS / 'mg24quake-LICENSE', tree / 'usr/share/licenses/mg24quake/LICENSE', 0o644)
         install(PROGRAMS / 'gfxdemo', tree / 'usr/bin/gfxdemo')
         install(PROGRAMS / 'greytest', tree / 'usr/bin/greytest')   # 4-level grey test (pbgrey)
-        install(PROGRAMS / 'sand', tree / 'usr/bin/sand')   # falling-sand toy (paperboard/sand)
         if (PROGRAMS / 'blocks').exists():   # falling-block puzzle (paperboard/blocks, jserv/tetris)
             install(PROGRAMS / 'blocks', tree / 'usr/bin/blocks')
             install(PROGRAMS / 'blocks-LICENSE', tree / 'usr/share/licenses/blocks/LICENSE', 0o644)

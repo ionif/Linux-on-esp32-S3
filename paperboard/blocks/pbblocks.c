@@ -31,7 +31,7 @@
 #include "../common/closebtn.h"
 
 // The panel takes landscape rows (960 wide); this program draws upright: upright x, y is landscape
-// x = y, y = 539 - x, and landscape row y goes out as panel column 539 - y (as in sand).
+// x = y, y = 539 - x, and landscape row y goes out as panel column 539 - y.
 #define W 960
 #define H 540
 #define WORDS (W / 32)
@@ -122,7 +122,7 @@ static void cell(int x0, int y0, int size, int t) {
 }
 
 // ---- Output ------------------------------------------------------------------------------------
-// Changed rows go out as panel columns; neighbouring rows share a packet while it fits (as in sand).
+// Changed rows go out as panel columns; neighbouring rows share a packet while it fits.
 static void flush(void) {
     unsigned char pkt[MAXPKT];
     int y = 0, sent = 0;
