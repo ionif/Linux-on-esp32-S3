@@ -25,7 +25,7 @@ and I just tested ideas on the board. Expect rough edges, and read the code befo
   the shareware `doom1.wad` at `/home/doom/doom1.wad`.
 - `browse`: a small reader-mode web browser (text, numbered links, DuckDuckGo search).
 - Large programs get their memory from a pool of 64 KB pages, so they can restart without a reboot
-  even when RAM is fragmented.
+  even when RAM is fragmented (see [Memory](#memory)).
 - Text on static pages stays black on white. The panel drive is balanced so the background doesn't
   drift grey.
 - Hands-off flashing from a computer, even while a full-screen program is running (see below).
@@ -95,6 +95,49 @@ as root automatically. Telnet and SSH still need the password, which is `changem
 with `passwd`. Then run `wifi` to join a network.
 
 Things to try: `browse`, `doom`, `termwidth 90`, `off`.
+
+## Memory
+
+The ESP32-S3 has 8 MB of PSRAM, and Linux gets about 6 MB of it. Without an MMU, every block a
+program asks for must be one physically contiguous run of memory. After a few programs have come
+and gone, there is usually enough memory free, but only in small pieces: a program that needs a
+300 KB block fails to start, even with 2 MB free. On a stock NOMMU kernel only a reboot fixes that.
+The port handles it in a few layers.
+
+- **A page pool built on the chip's memory-mapping hardware.** The S3 maps PSRAM into the address
+  space in 64 KB pages, through a table that ESP-IDF on core 0 looks after. The pool driver
+  ([paperboard/linux/esp32-pagepool.c](paperboard/linux/esp32-pagepool.c)) takes free 64 KB pages
+  wherever they are, asks core 0 to map them side by side in a window of address space that Linux
+  doesn't use (7 MB, 112 slots), and hands the window address back. The program gets contiguous
+  memory without a contiguous block existing anywhere. When the program frees it, the slots are
+  unmapped and the pages go back.
+- **The kernel uses the pool for program memory**
+  ([experiments/mmu-poc/fork/pagepool-nommu.patch](experiments/mmu-poc/fork/pagepool-nommu.patch)
+  and the `-exec` and `-ibus` patches next to it). Program mappings of 64 KB or more always come
+  from the pool. Mappings of 16 to 64 KB try for a contiguous block first, without retrying, and
+  fall back to the pool. Program code loaded from a file, such as a game on the microSD card, runs
+  from the pool through the chip's instruction-bus alias of the same memory. The thresholds are
+  module parameters (`pool_min`, `fallback_min`), so stress tests can change them at run time.
+- **960 KB set aside for the pool.** The pool's 64 KB pages normally come from the same allocator
+  as every small kernel allocation, and enough small allocations split all of them. So the device
+  tree reserves 960 KB (`pagepool-mem@3deb0000`, in
+  [patch 07](new-files/board/espressif/esp32s3/patches/linux/07-esp32-pagepool.patch)) that only
+  the pool uses. It is used first, and Linux's allocator only after that. Core 0's panel engine
+  keeps its pixel planes in a separate 384 KB reserved region at the top, which spares core 0's
+  small internal memory.
+- **Programs leave room for Linux.** Doom grows its memory zone in pieces and gives back any piece
+  that would leave less than 450 KB free (`DOOM_FLOOR_KB`), so the shell, Wi-Fi and the panel
+  keep working while it runs.
+- **Low memory doesn't strand the shell.** If bash can't start a command and less than 900 KB is
+  available, it switches to the much smaller dash and retries
+  ([low-memory-shell.sh](new-files/board/espressif/esp32s3/rootfs_overlay/etc/profile.d/low-memory-shell.sh)).
+  A refused allocation prints one line to the console, and the kernel's full memory report appears
+  at most once a minute
+  ([nommu-quiet-oom.patch](experiments/mmu-poc/fork/nommu-quiet-oom.patch)).
+
+`pooltest` and `poolstress` (in [paperboard/linux](paperboard/linux)) check the pool on the board,
+including injected failures from core 0, and `poolperf.sh` times it. `fork()` itself is upstream's
+work; see [Base system](#base-system).
 
 ## Toolchain note
 
