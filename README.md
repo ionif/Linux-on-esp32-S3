@@ -23,8 +23,6 @@ and I just tested ideas on the board. Expect rough edges, and read the code befo
 - `doom`: Doom dithered for the panel, full screen with the PaperS3 held sideways, touch buttons
   along the top. The game data isn't included: put
   the shareware `doom1.wad` at `/home/doom/doom1.wad`.
-- `home`: a home screen of touch icons (Doom, Blocks, Browse, Chat, Terminal, and a calendar that
-  shows the date). Each app takes over the panel while it runs, and home comes back when it quits.
 - `blocks`: a falling-block puzzle, held upright, with touch buttons. The game logic is
   [jserv/tetris](https://github.com/jserv/tetris) (MIT).
 - `browse`: a small reader-mode web browser (text, numbered links, DuckDuckGo search), with JPEG,
@@ -101,7 +99,7 @@ Open the USB console with any terminal program (the baud rate doesn't matter on 
 as root automatically. Telnet and SSH still need the password, which is `changeme123`: change it
 with `passwd`. Then run `wifi` to join a network.
 
-Things to try: `home`, `blocks`, `browse`, `doom`, `termwidth 90`, `off`.
+Things to try: `blocks`, `browse`, `doom`, `termwidth 90`, `off`.
 
 ## Memory
 

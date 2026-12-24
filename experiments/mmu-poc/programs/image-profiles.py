@@ -125,7 +125,6 @@ def pack(selected, output):
         install(PROGRAMS / 'browse', tree / 'usr/bin/browse')   # reader web browser (paperboard/browser)
         (tree / 'usr/bin/web').symlink_to('browse')   # browse's start page (paperboard/browser/web.c, linked into browse)
         (tree / 'usr/bin/chat').symlink_to('browse')   # IRC on Libera.Chat (paperboard/browser/chat.h, part of browse)
-        (tree / 'usr/bin/home').symlink_to('browse')   # the home screen (paperboard/browser/home.h, part of browse)
         install(REPO / 'paperboard/browser/roots.pem', tree / 'usr/share/browse/roots.pem', 0o644)
         install(REPO / 'paperboard/browser/LICENSE_OFL.txt', tree / 'usr/share/licenses/noto-fonts/OFL.txt', 0o644)
         install(REPO / 'paperboard/browser/img/pngle/LICENSE', tree / 'usr/share/licenses/pngle/LICENSE', 0o644)   # browse's PNG decoder

@@ -69,7 +69,7 @@ def wait_boot(seconds=120):
     """Return once Linux is up. The boot log is often lost (the USB console drops output while the
     host is not reading, and the port goes away during the reset), so after 20 s also ask: a Return
     every 5 s, and a shell prompt in reply means it booted. A Return is harmless to init and to the ROM.
-    From 40 s the Return comes after a Ctrl-C, which leaves the home screen the board boots into."""
+    From 40 s the Return comes after a Ctrl-C, which leaves any full-screen program running on the panel."""
     start = time.time()
     end = start + seconds
     buf = b''
@@ -158,7 +158,7 @@ def run(cmds, per_cmd=20.0):
     for c in cmds:
         if not c.strip():
             continue
-        if c == '^C':   # a bare Ctrl-C: leaves the home screen (or any program) for the shell
+        if c == '^C':   # a bare Ctrl-C: leaves a full-screen program for the shell
             s.write(b'\x03')
             time.sleep(2.0)
             s.write(b'\r')
