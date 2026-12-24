@@ -1,6 +1,8 @@
 # Doom on a 1-bit e-ink window: dithering comparison
 
-![Six dithering methods on the Doom title screen and a demo frame](dither-compare.png)
+The comparison sheet (six dithering methods on the Doom title screen and a demo frame) isn't in the
+repository, because it shows Doom's artwork. `dither_preview.py` below renders it from your own copy
+of the game data.
 
 The PaperS3 panel engine drives pixels black or white only, so each Doom frame (320x200, 256-colour
 palette) is converted to 1 bit and scaled to the 480x300 picture area of the panel window. The sheet
@@ -39,6 +41,6 @@ What the sheet shows:
   `-DCMAP256 -DDOOMGENERIC_RESX=320 -DDOOMGENERIC_RESY=200` and this file instead of a platform file,
   then run it with `-iwad doom1.wad`.
 - `dither_preview.py OUTDIR frameA.raw frameB.raw` (Pillow, NumPy) renders the six rows and writes
-  `OUTDIR/dither-compare.png`. The sheet above used frames 4 and 9 of the shareware v1.9 demo.
+  `OUTDIR/dither-compare.png`. The original sheet used frames 4 and 9 of the shareware v1.9 demo.
 
 The title screen and game frames are from the Doom shareware release (id Software, 1993).
